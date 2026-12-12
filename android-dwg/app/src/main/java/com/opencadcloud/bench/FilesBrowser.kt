@@ -1,0 +1,216 @@
+package com.opencadcloud.bench
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+internal class FilesLocation {
+    var recent by mutableStateOf(false)
+    var folders by mutableStateOf(emptyList<File>())
+
+    fun back(): Boolean =
+        when {
+            recent -> {
+                recent = false
+                true
+            }
+            folders.isNotEmpty() -> {
+                folders = folders.dropLast(1)
+                true
+            }
+            else -> false
+        }
+}
+
+@Composable
+internal fun LibraryRow(name: String, folder: Boolean, detail: String = "", onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(onClick = onClick)
+            .heightIn(min = 54.dp)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Glyph(if (folder) "files" else "file", MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+            if (detail.isNotEmpty())
+                Text(detail, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (folder) {
+            Spacer(Modifier.width(8.dp))
+            Text("›", color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+internal fun LocalLibraryPanel(
+    root: File,
+    location: FilesLocation,
+    onOpen: (LocalDrawing) -> Unit,
+) {
+    val library = remember(root) { DrawingLibrary(root) }
+    val id = location.folders.lastOrNull()?.let(library::id) ?: "root"
+    var entries by remember(id) { mutableStateOf(emptyList<File>()) }
+    var error by remember(id) { mutableStateOf("") }
+    LaunchedEffect(id) {
+        while (true) {
+            val result = withContext(Dispatchers.IO) { runCatching { library.entries(id) } }
+            entries = result.getOrDefault(emptyList())
+            error = if (result.isFailure) ui("Klasör okunamadı. Üst klasöre dönebilirsiniz.") else ""
+            delay(2000)
+        }
+    }
+    if (id != "root")
+        TextButton(onClick = { location.back() }) {
+            Glyph("up")
+            Spacer(Modifier.width(8.dp))
+            Text(location.folders.joinToString(" / ") { it.name })
+        }
+    if (error.isNotEmpty()) Text(uiMessage(error), color = MaterialTheme.colorScheme.error)
+    entries.forEach { file ->
+        LibraryRow(
+            file.name,
+            file.isDirectory,
+            if (file.isFile) "${file.length() / 1024} KB" else "",
+        ) {
+            if (file.isDirectory) location.folders = location.folders + file
+            else onOpen(LocalDrawing(file, file.name, file.length()))
+        }
+    }
+    if (entries.isEmpty() && error.isEmpty())
+        Text(
+            ui("Kaydettiğiniz veya bu klasöre eklediğiniz DWG’ler burada görünür."),
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(8.dp),
+        )
+}
+
+@Composable
+internal fun FilesBarButton(
+    icon: String,
+    label: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val color =
+        if (enabled) MaterialTheme.colorScheme.primary
+        else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f)
+    Column(
+        modifier
+            .clickable(enabled = enabled, onClick = onClick)
+            .semantics { contentDescription = label }
+            .fillMaxHeight(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        DockLabel(icon, label, color)
+    }
+}
+
+/** Shared secondary dock: same frame for Files and Issue, independent of item count. */
+@Composable
+internal fun CompactActions(modifier: Modifier, content: @Composable RowScope.() -> Unit) {
+    val layout = LocalAppLayout.current
+    Glass(
+        modifier.widthIn(max = layout.dockWidth).padding(horizontal = layout.edge).fillMaxWidth(),
+        androidx.compose.foundation.shape.RoundedCornerShape(layout.corner),
+    ) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // Very narrow split windows retain usable touch targets instead of shrinking icons.
+            val contentWidth =
+                maxOf(
+                    maxWidth,
+                    layout.minimumActionWidth * AppLayoutTokens.MaximumActions +
+                        layout.actionInset * 2,
+                )
+            Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                Row(
+                    Modifier.width(contentWidth)
+                        .height(layout.actionHeight)
+                        .padding(horizontal = layout.actionInset),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    content = content,
+                )
+            }
+        }
+    }
+}
+
+/** Independent scroll containers keep long directories usable in a resized window. */
+@Composable
+internal fun BrowserPanes(
+    location: String,
+    navigation: @Composable ColumnScope.() -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val navigationScroll = rememberScrollState()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val preferences = remember { context.getSharedPreferences("browser-scroll", android.content.Context.MODE_PRIVATE) }
+    val contentScroll = rememberSaveable(location, saver = androidx.compose.foundation.ScrollState.Saver) {
+        androidx.compose.foundation.ScrollState(preferences.getInt(location, 0).coerceAtLeast(0))
+    }
+    DisposableEffect(location, contentScroll) {
+        onDispose { preferences.edit().putInt(location, contentScroll.value).apply() }
+    }
+    val gap = LocalAppLayout.current.gap
+    if (LocalAppLayout.current.window == WindowLayout.Expanded) {
+        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+            Column(Modifier.weight(0.3f).fillMaxHeight().verticalScroll(navigationScroll), content = navigation)
+            VerticalDivider()
+            Column(Modifier.weight(0.7f).fillMaxHeight().verticalScroll(contentScroll), content = content)
+        }
+    } else {
+        Column(Modifier.fillMaxSize().verticalScroll(contentScroll), content = content)
+    }
+}
+
+@Composable
+internal fun rememberFilesLocation(): FilesLocation = rememberSaveable(
+    saver = listSaver<FilesLocation, String>(
+        save = { it.folders.map(File::getAbsolutePath) },
+        restore = { paths -> FilesLocation().apply { folders = paths.map(::File).takeWhile { it.isDirectory } } },
+    )
+) { FilesLocation() }
+
+internal val LocalDockSlotWidth = staticCompositionLocalOf<androidx.compose.ui.unit.Dp?> { null }
+
+@Composable
+internal fun AdaptiveDockRow(count: Int, content: @Composable RowScope.() -> Unit) {
+    val layout = LocalAppLayout.current
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // Equal slots bring outer actions inward without shrinking touch targets.
+        val contentWidth = maxOf(maxWidth * AppLayoutTokens.DockContentFraction,
+            AppLayoutTokens.MinimumTouch.dp * count)
+        Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            contentAlignment = Alignment.Center) {
+            CompositionLocalProvider(LocalDockSlotWidth provides (contentWidth / count)) {
+                Row(Modifier.width(contentWidth).height(layout.dockHeight),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically, content = content)
+            }
+        }
+    }
+}

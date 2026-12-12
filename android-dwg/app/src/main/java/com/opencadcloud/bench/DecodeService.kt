@@ -1,0 +1,320 @@
+package com.opencadcloud.bench
+
+import android.app.Service
+import android.content.Intent
+import android.os.*
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
+
+object NativeEngine {
+    init {
+        System.loadLibrary("opencadcloud")
+    }
+
+    @Volatile var onPreview: ((Double, Int) -> Unit)? = null
+
+    @JvmStatic
+    fun previewReady(scale: Double, units: Int) {
+        onPreview?.invoke(scale, units)
+    }
+
+    external fun decode(
+        input: String,
+        output: String,
+        sceneBytes: Long,
+        readerBytes: Long,
+        parallel: Boolean,
+    ): String
+
+    external fun installFileBroker()
+
+    external fun readerBudget(bytes: Long)
+
+    external fun coolMapping(buffer: java.nio.ByteBuffer)
+}
+
+open class DecodeService : Service() {
+    protected open fun createBackend(): DecodeBackend =
+        if (BuildConfig.ACADSHARP_READER) ACadSharpDecodeBackend() else LegacyDecodeBackend
+    private val executor = Executors.newSingleThreadExecutor()
+    private var submitted = false
+    private val messenger =
+        Messenger(
+            object : Handler(Looper.getMainLooper()) {
+                override fun handleMessage(message: Message) {
+                    if (submitted) return
+                    submitted = true
+                    decode(message.data)
+                }
+            }
+        )
+
+    override fun onBind(intent: Intent) = messenger.binder
+
+    private fun decode(job: Bundle) {
+        job.classLoader = javaClass.classLoader
+        @Suppress("DEPRECATION")
+        val receiver = job.getParcelable<ResultReceiver>("receiver") ?: return
+        DecodeFiles.broker = IDecodeFiles.Stub.asInterface(job.getBinder("files")) ?: return
+        val input = job.getString("input") ?: return
+        val output = job.getString("output") ?: return
+        val engine = createBackend()
+        executor.execute {
+            val info = android.app.ActivityManager.MemoryInfo()
+            var lowRam = false
+            fun refreshMemory() {
+                val values = DecodeFiles.broker.memory()
+                info.totalMem = values[0]
+                info.availMem = values[1]
+                info.threshold = values[2]
+                lowRam = values[3] != 0L
+                info.lowMemory = values[4] != 0L
+            }
+            refreshMemory()
+            android.util.Log.i("OpenCadCloudSandbox", "isolated decoder uid=${Process.myUid()}")
+            fun usedBytes(): Long =
+                File("/proc/self/status").useLines { lines ->
+                    lines
+                        .filter { it.startsWith("VmRSS:") || it.startsWith("VmSwap:") }
+                        .sumOf { it.trim().split(Regex("\\s+"))[1].toLong() * 1024L }
+                }
+            // MemAvailable already includes reclaimable file-backed pages. Adding RSS
+            // (or swapped-out bytes) back to it double-counts those pages and ratchets
+            // the budget upwards as the arena spills. Only resident private anonymous
+            // growth reconstructs the RAM consumed by this decoder.
+            fun anonymousBytes(): Long =
+                File("/proc/self/status").useLines { lines ->
+                    lines
+                        .firstOrNull { it.startsWith("RssAnon:") }
+                        ?.trim()
+                        ?.split(Regex("\\s+"))
+                        ?.get(1)
+                        ?.toLong()
+                        ?.times(1024L) ?: 0L
+                }
+            val baseline = usedBytes()
+            val baselineAnon = anonymousBytes()
+            val budgetMb =
+                AtomicInteger(
+                    DecoderMemory.budgetMb(
+                        info.totalMem,
+                        info.availMem,
+                        info.threshold,
+                        baseline,
+                        baseline,
+                        lowRam,
+                    )
+                )
+            val initialBudget = budgetMb.get()
+            android.util.Log.i(
+                "OpenCadCloudMemory",
+                "adaptive initialMb=$initialBudget availableMb=${info.availMem/1048576} baselineMb=${baseline/1048576}",
+            )
+            val monitor = Handler(Looper.getMainLooper())
+            var lastPhase = ""
+            var memorySample = 0
+            val memoryCheck =
+                object : Runnable {
+                    override fun run() {
+                        val phase =
+                            runCatching { DecodeFiles.readText(output + ".phase", 128).trim() }
+                                .getOrDefault("")
+                        if (phase.isNotEmpty() && phase != lastPhase) {
+                            lastPhase = phase
+                            receiver.send(4, Bundle().apply { putString("phase", phase) })
+                        }
+                        val used = usedBytes()
+                        refreshMemory()
+                        budgetMb.set(
+                            if (BuildConfig.RAM_FIRST)
+                                DecoderMemory.ramFirstBudgetMb(
+                                    info.totalMem,
+                                    info.availMem,
+                                    info.threshold,
+                                    baseline,
+                                    baselineAnon,
+                                    anonymousBytes(),
+                                    lowRam,
+                                )
+                            else
+                                DecoderMemory.budgetMb(
+                                    info.totalMem,
+                                    info.availMem,
+                                    info.threshold,
+                                    baseline,
+                                    used,
+                                    lowRam,
+                                )
+                        )
+                        if (BuildConfig.RAM_FIRST)
+                            engine.readerBudget(DecoderMemory.readerBytes(budgetMb.get()))
+                        if (++memorySample % 20 == 0)
+                            android.util.Log.i(
+                                "OpenCadCloudMemory",
+                                "phase=$phase usedMb=${used/1048576} budgetMb=${budgetMb.get()} availableMb=${info.availMem/1048576} lowMemory=${info.lowMemory}",
+                            )
+                        if (info.lowMemory || used > budgetMb.get() * 1024L * 1024L) {
+                            android.util.Log.e(
+                                "OpenCadCloudMemory",
+                                "STOP phase=$phase usedMb=${used/1048576} budgetMb=${budgetMb.get()} availableMb=${info.availMem/1048576} lowMemory=${info.lowMemory}",
+                            )
+                            val phase =
+                                when (
+                                    runCatching { DecodeFiles.readText(output + ".phase", 128) }
+                                        .getOrDefault("")
+                                ) {
+                                    "decode" -> "DWG okuma"
+                                    "geometry" -> "geometri hazırlama"
+                                    "cache" -> "görüntü hazırlama"
+                                    else -> "DWG işlemi"
+                                }
+                            receiver.send(
+                                2,
+                                Bundle().apply {
+                                    putString(
+                                        "error",
+                                        "Cihazı korumak için $phase durduruldu (${budgetMb.get()} MB adaptif bütçe). Diğer uygulamaları kapatıp tekrar deneyin.",
+                                    )
+                                },
+                            )
+                            monitor.postDelayed({ Process.killProcess(Process.myPid()) }, 200)
+                        } else monitor.postDelayed(this, 100)
+                    }
+                }
+            monitor.post(memoryCheck)
+            val timeoutMs =
+                if (DecodeFiles.broker.size(input) > 20L * 1024 * 1024) 300000L else 120000L
+            val timer = Handler(Looper.getMainLooper())
+            val timeout = Runnable {
+                receiver.send(
+                    2,
+                    Bundle().apply {
+                        putString("error", "DWG işlemi ${timeoutMs/1000} saniye sınırını aştı")
+                    },
+                )
+                Process.killProcess(Process.myPid())
+            }
+            timer.postDelayed(timeout, timeoutMs)
+            try {
+                check(!File(input).canRead()) { "Decoder must run under an isolated UID" }
+                check(
+                    checkSelfPermission(android.Manifest.permission.INTERNET) !=
+                        android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    "Decoder must not hold network permission"
+                }
+                val metadataStarted = SystemClock.elapsedRealtime()
+                val metadata =
+                    runCatching {
+                            val path = CadTextGlyphs.sidecar(File(input)).path
+                            if (DecodeFiles.broker.size(path) >= 0)
+                                JSONObject(
+                                        DecodeFiles.readText(path, CadTextGlyphs.MAX_BYTES.toLong())
+                                    )
+                                    .getJSONObject("display")
+                            else JSONObject()
+                        }
+                        .getOrDefault(JSONObject())
+                val metadataMs = SystemClock.elapsedRealtime() - metadataStarted
+                val fontsStarted = SystemClock.elapsedRealtime()
+                NativeText.initialize(assets, File(input), metadata)
+                val fontInitializeMs = SystemClock.elapsedRealtime() - fontsStarted
+                val brokerStarted = SystemClock.elapsedRealtime()
+                engine.installFileBroker()
+                val brokerInitializeMs = SystemClock.elapsedRealtime() - brokerStarted
+                engine.onPreview = { scale, units ->
+                    receiver.send(
+                        3,
+                        Bundle().apply {
+                            putString(
+                                "json",
+                                JSONObject()
+                                    .put("modelScale", scale)
+                                    .put("insunits", units)
+                                    .put("preview", true)
+                                    .toString(),
+                            )
+                        },
+                    )
+                }
+                val nativeStarted = SystemClock.elapsedRealtime()
+                val json =
+                    JSONObject(
+                        engine.decode(
+                            input,
+                            output,
+                            DecoderMemory.sceneBytes(
+                                info.totalMem,
+                                info.availMem,
+                                info.threshold,
+                                lowRam,
+                            ),
+                            if (BuildConfig.RAM_FIRST) DecoderMemory.readerBytes(budgetMb.get())
+                            else 0,
+                            BuildConfig.PARALLEL_PREPARE,
+                        )
+                    )
+                json.put("nativeCallWallMs", SystemClock.elapsedRealtime() - nativeStarted)
+                json.put("metadataReadMs", metadataMs)
+                json.put("fontInitializeMs", fontInitializeMs)
+                json.put("brokerInitializeMs", brokerInitializeMs)
+                json.put("fallbackStyleCount", NativeText.fallbackStyles.size)
+                json.put("webStrokeStyles", NativeText.strokeStyles)
+                json.put("webStrokeGlyphs", NativeText.strokeGlyphsUsed)
+                json.put("fallbackGlyphs", NativeText.fallbackGlyphsUsed)
+                json.put("monochromeOutlineFallbacks", NativeText.monochromeOutlineFallbacks)
+                json.put("bundledStrokeLoads", NativeText.bundledStrokeLoads)
+                json.put("bundledStrokeLoadMs", NativeText.bundledStrokeLoadMs)
+                // Fallback selection does not prove that Android produced a visible outline.
+                json.put("missingGlyphSamples", org.json.JSONArray().apply {
+                    for (sample in NativeText.missingGlyphDiagnostics) put(org.json.JSONObject().apply {
+                        put("codePoint", sample.codePoint)
+                        put("reason", sample.reason)
+                        put("androidHasGlyph", sample.androidHasGlyph)
+                        put("measuredAdvance", sample.measuredAdvance.toDouble())
+                    })
+                })
+                json.put("missingGlyphSamplesTruncated", NativeText.missingGlyphDiagnosticsTruncated)
+                json.put("memoryBudgetMb", budgetMb.get())
+                json.put("initialMemoryBudgetMb", initialBudget)
+                json.put(
+                    "memoryPolicy",
+                    if (BuildConfig.RAM_FIRST && engine.supportsSpill) "ram-first-adaptive-spill"
+                    else if (BuildConfig.RAM_FIRST) "ram-first-adaptive-no-spill"
+                    else "adaptive-70-reserve-lowram45",
+                )
+                json.put(
+                    "nativePeakKb",
+                    File("/proc/self/status")
+                        .readLines()
+                        .firstOrNull { it.startsWith("VmHWM:") }
+                        ?.trim(),
+                )
+                android.util.Log.i("OpenCadCloudDecode", json.toString())
+                receiver.send(1, Bundle().apply { putString("json", json.toString()) })
+            } catch (e: Throwable) {
+                receiver.send(
+                    2,
+                    Bundle().apply { putString("error", e.message ?: "DWG okuma hatası") },
+                )
+            } finally {
+                engine.onPreview = null
+                monitor.removeCallbacks(memoryCheck)
+                timer.removeCallbacks(timeout)
+                runCatching {
+                    DecodeFiles.broker.alter(output + ".raw", null)
+                    DecodeFiles.broker.alter(output + ".phase", null)
+                }
+            }
+        }
+    }
+
+    // Native allocators may retain freed pages. Ending this private process releases them all.
+    override fun onDestroy() {
+        executor.shutdown()
+        super.onDestroy()
+        Process.killProcess(Process.myPid())
+    }
+}

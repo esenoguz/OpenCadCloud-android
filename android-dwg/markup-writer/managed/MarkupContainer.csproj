@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework><OutputType>Library</OutputType>
+    <AssemblyName>cgmarkupcontainer</AssemblyName><PublishAot>true</PublishAot>
+    <RuntimeFrameworkVersion>10.0.14</RuntimeFrameworkVersion>
+    <NativeLib>Shared</NativeLib><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems><GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <InvariantGlobalization>true</InvariantGlobalization><Nullable>disable</Nullable>
+    <NoWarn>1591;0618;SYSLIB0051;SYSLIB0037;SYSLIB0001</NoWarn>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(QualifyAc21)' == 'true'">
+    <DefineConstants>$(DefineConstants);CG_AC21_QUALIFICATION</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <KnownILCompilerPack Update="Microsoft.DotNet.ILCompiler" ILCompilerPackVersion="10.0.14" />
+    <Compile Include="AnnotationUpgrade.cs" />
+    <Compile Include="DraftEditPolicy.cs;DraftListing.cs" />
+    <Compile Include="DraftUpdate.cs" />
+    <Compile Include="DraftCandidate.cs" />
+    <Compile Include="DraftDimensionUpdate.cs" />
+    <Compile Include="DraftRequest.cs;DraftAddition.cs;DraftGeometry.cs;DraftDimension.cs;AnnotationListing.cs;AnnotationAddition.cs;AnnotationGeometry.cs;AnnotationIdentity.cs;AnnotationEditPolicy.cs;AnnotationUpdate.cs;AnnotationDeletion.cs;SourceHandleReservation.cs;SourceRecordSnapshot.cs;AnnotationCandidate.cs" />
+    <Compile Include="ContainerWriter.cs;AnnotationContainer.cs;ManagedAnnotationJob.cs;DonorEnvelope.cs;SelectedDonor.cs;Exports.cs;JobFiles.cs;Ac21*.cs;Ac15Container.cs;Ac15DeletionLinks.cs" />
+    <Compile Include="vendor/ACadSharp/**/*.cs" Exclude="vendor/ACadSharp/obj/**;vendor/ACadSharp/bin/**" />
+    <LinkerArg Include="-Wl,-z,max-page-size=16384" />
+  </ItemGroup>
+  <Import Project="vendor/CSUtilities/CSMath/CSMath.projitems" Label="Shared" />
+  <Import Project="vendor/CSUtilities/CSUtilities/CSUtilities.projitems" Label="Shared" />
+  <ItemGroup>
+    <Compile Remove="Ac21ReedSolomon.cs" />
+    <Compile Include="vendor/ZXing.ReedSolomon/*.cs" />
+  </ItemGroup>
+</Project>

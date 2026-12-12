@@ -1,0 +1,204 @@
+/* Bounded additive drafting donor; existing object bytes are never published from here. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <unistd.h>
+#include "dwg.h"
+#include "dwg_api.h"
+extern int cg_model_json(Dwg_Data *,const char *);
+extern int cg_layer_json(Dwg_Data *,const char *);
+extern int cg_block_json(Dwg_Data *,const char *);
+static dwg_point_3d pt(double x,double y){return (dwg_point_3d){x,y,0};}
+static int segment(Dwg_Object_BLOCK_HEADER *b,double x,double y,double u,double v){
+ dwg_point_3d a=pt(x,y),z=pt(u,v);return dwg_add_LINE(b,&a,&z)!=NULL;
+}
+static char *escaped(const char *s){
+ size_t n=strlen(s);if(n>2048)return NULL;char *r=calloc(n*2+40,1);if(!r)return NULL;
+ strcpy(r,"{\\fArial|b0|i0;\\pxqc;");size_t k=strlen(r);
+ for(;*s;s++){if(*s=='\n'){r[k++]='\\';r[k++]='P';}else{if(*s=='\\'||*s=='{'||*s=='}')r[k++]='\\';r[k++]=*s;}}
+ r[k++]='}';return r;
+}
+/* Entity-local ACAD DSTYLE overrides: do not mutate the drawing's shared style.
+   Same-version donors store the canonical little-endian EED bytes unchanged. */
+static int dimension_style(Dwg_Data *d,Dwg_Object_Entity *e,double height){
+ BITCODE_H app=dwg_find_tablehandle(d,"ACAD","APPID");
+ if(!app || !app->absolute_ref || e->num_eed)return 0;
+ unsigned char raw[128];size_t n=0;
+ raw[n++]=0;raw[n++]=6;raw[n++]=0;
+ const char *name="DSTYLE";for(int i=0;i<6;i++){raw[n++]=name[i];raw[n++]=0;}
+ raw[n++]=2;raw[n++]=0;
+ int keys[]={75,76,142,140,40};double values[]={1,1,height*.5,height,1};
+ for(int i=0;i<5;i++){
+  raw[n++]=70;raw[n++]=keys[i]&255;raw[n++]=(keys[i]>>8)&255;
+  if(i<2){raw[n++]=70;raw[n++]=1;raw[n++]=0;}
+  else {raw[n++]=40;uint64_t bits;memcpy(&bits,&values[i],8);for(int j=0;j<8;j++)raw[n++]=(bits>>(j*8))&255;}
+ }
+ raw[n++]=2;raw[n++]=1;
+ e->eed=calloc(1,sizeof(Dwg_Eed));if(!e->eed)return 0;
+ e->num_eed=1;e->eed[0].size=n;e->eed[0].handle.code=5;e->eed[0].handle.value=app->absolute_ref;
+ for(uint64_t h=app->absolute_ref;h;h>>=8)e->eed[0].handle.size++;
+ e->eed[0].raw=malloc(n);if(!e->eed[0].raw)return 0;memcpy(e->eed[0].raw,raw,n);return 1;
+}
+
+/* Only independent, visible 2-D primitives supported by this editor are selectable. */
+static int editable(Dwg_Data *d,Dwg_Object *o,dwg_point_2d *points,unsigned *n,double *height,int *closed){
+ if(!o || o->supertype!=DWG_SUPERTYPE_ENTITY)return -1;
+ Dwg_Object_Entity *e=o->tio.entity;
+ if(e->num_reactors || (e->xdicobjhandle && e->xdicobjhandle->absolute_ref) || e->has_ds_data || e->has_full_visualstyle || e->has_face_visualstyle || e->has_edge_visualstyle || e->shadow_flags || e->invisible || e->preview_exists || e->color.flag || e->color.index<1 || e->color.index>7)return -1;
+ Dwg_Object *layer=e->layer?dwg_ref_object(d,e->layer):NULL;
+ if(layer && layer->fixedtype==DWG_TYPE_LAYER){Dwg_Object_LAYER *l=layer->tio.object->tio.LAYER;if(l->off||l->frozen||l->locked)return -1;}
+ *closed=0;*height=0;*n=2;
+ if(o->fixedtype==DWG_TYPE_LINE){
+  Dwg_Entity_LINE *v=e->tio.LINE;
+  if(e->num_eed || v->start.z || v->end.z || v->thickness || v->extrusion.x || v->extrusion.y || (v->extrusion.z!=0 && v->extrusion.z!=1))return -1;
+  points[0]=(dwg_point_2d){v->start.x,v->start.y};points[1]=(dwg_point_2d){v->end.x,v->end.y};return 0;
+ }
+ if(o->fixedtype==DWG_TYPE_LWPOLYLINE){
+  Dwg_Entity_LWPOLYLINE *v=e->tio.LWPOLYLINE;
+  if(e->num_eed || v->num_points<2 || v->num_points>256 || v->const_width || v->num_widths || v->num_vertexids || v->elevation || v->thickness || v->extrusion.x || v->extrusion.y || (v->extrusion.z!=0 && v->extrusion.z!=1))return -1;
+  for(unsigned i=0;i<v->num_bulges;i++)if(v->bulges[i])return -1;
+  *n=v->num_points;*closed=(v->flag&512)!=0;memcpy(points,v->points,*n*sizeof(*points));return 1;
+ }
+ if(o->fixedtype==DWG_TYPE_DIMENSION_LINEAR || o->fixedtype==DWG_TYPE_DIMENSION_ALIGNED){
+  if(e->num_eed){
+   const unsigned char prefix[]={0,6,0,'D',0,'S',0,'T',0,'Y',0,'L',0,'E',0,2,0};
+   unsigned char *raw=e->eed[0].raw;
+   if(!raw || e->eed[0].size!=67 || memcmp(raw,prefix,sizeof prefix))return -1;
+   const int keys[]={75,76,142,140,40};size_t at=17;
+   for(int i=0;i<5;i++){if(raw[at++]!=70 || raw[at++]!=keys[i] || raw[at++]!=0)return -1;if(raw[at++]!=(i<2?70:40))return -1;at+=i<2?2:8;}
+   if(raw[at]!=2||raw[at+1]!=1)return -1;
+  }
+  Dwg_DIMENSION_common *v=e->tio.DIMENSION_common;
+  Dwg_Object *block=v->block?dwg_ref_object(d,v->block):NULL;
+  if(!block || block->fixedtype!=DWG_TYPE_BLOCK_HEADER || v->extrusion.x || v->extrusion.y || (v->extrusion.z!=0 && v->extrusion.z!=1))return -1;
+  Dwg_Object_BLOCK_HEADER *b=block->tio.object->tio.BLOCK_HEADER;
+  /* Our dimensions have a private, simple display block; do not rewrite associative CAD dimensions. */
+  if(!b->anonymous || b->num_owned>12 || b->num_owned<4)return -1;
+  unsigned texts=0;
+  for(unsigned i=0;i<b->num_owned;i++){
+   Dwg_Object *child=dwg_ref_object(d,b->entities[i]);if(!child)return -1;
+   if(child->fixedtype==DWG_TYPE_MTEXT){*height=child->tio.entity->tio.MTEXT->text_height;texts++;}
+   else if(child->fixedtype!=DWG_TYPE_LINE)return -1;
+  }
+  if(texts!=1 || !isfinite(*height) || *height<=0)return -1;
+  if(o->fixedtype==DWG_TYPE_DIMENSION_LINEAR){Dwg_Entity_DIMENSION_LINEAR *q=e->tio.DIMENSION_LINEAR;points[0]=(dwg_point_2d){q->xline1_pt.x,q->xline1_pt.y};points[1]=(dwg_point_2d){q->xline2_pt.x,q->xline2_pt.y};return 3;}
+  Dwg_Entity_DIMENSION_ALIGNED *q=e->tio.DIMENSION_ALIGNED;points[0]=(dwg_point_2d){q->xline1_pt.x,q->xline1_pt.y};points[1]=(dwg_point_2d){q->xline2_pt.x,q->xline2_pt.y};return 4;
+ }
+ return -1;
+}
+int cg_edit_list(const char *input,const char *output){
+ Dwg_Data d={0};if(dwg_read_file(input,&d)>=DWG_ERR_CRITICAL)return 1;
+ Dwg_Object *model=dwg_model_space_object(&d);if(!model)return 1;
+ Dwg_Object_BLOCK_HEADER *b=model->tio.object->tio.BLOCK_HEADER;
+ FILE *f=fopen(output,"w");if(!f)return 2;fputs("[",f);unsigned count=0;
+ for(unsigned j=b->num_owned;j>0;j--){
+  Dwg_Object *o=dwg_ref_object(&d,b->entities[j-1]);dwg_point_2d points[256];unsigned n;double height;int closed;
+  int kind=editable(&d,o,points,&n,&height,&closed);if(kind<0)continue;
+  if(count++)fputc(',',f);
+  fprintf(f,"{\"handle\":\"%llX\",\"kind\":%d,\"color\":%d,\"height\":%.17g,\"closed\":%d,\"points\":[",(unsigned long long)o->handle.value,kind,o->tio.entity->color.index,height,closed);
+  for(unsigned i=0;i<n;i++)fprintf(f,"%s[%.17g,%.17g]",i?",":"",points[i].x,points[i].y);
+  fputs("]}",f);
+  if(ftell(f)>16*1024*1024){fclose(f);dwg_free(&d);return 3;}
+ }
+ fputs("]",f);int err=ferror(f);fclose(f);dwg_free(&d);return err?3:0;
+}
+int cg_edit_donor(int argc,char **argv){
+ if(argc!=11 || access(argv[2],F_OK)==0 || !strcmp(argv[1],argv[2]))return 30;
+ int operation=atoi(argv[8]);uint64_t target=strtoull(argv[9],NULL,16);
+ if(operation<3||operation>5||((operation==4||operation==5)&&!target))return 30;
+ int color=atoi(argv[10]);if(color<1||color>7)return 30;
+ /* type, closed, text height, point count, coordinates, newline, optional UTF-8 text. */
+ const char *s=argv[7];char *end;long kind=strtol(s,&end,10);s=end;
+ long closed=strtol(s,&end,10);s=end;double height=strtod(s,&end);s=end;
+ long n=strtol(s,&end,10);s=end;
+ if(kind<0||kind>6||n<2||n>256||!isfinite(height)||height<=0)return 30;
+ if((kind==3||kind==4)?n!=3:kind!=1&&n!=2)return 30;
+ dwg_point_2d points[256];
+ for(int i=0;i<n;i++){points[i].x=strtod(s,&end);if(end==s)return 30;s=end;points[i].y=strtod(s,&end);if(end==s)return 30;s=end;if(!isfinite(points[i].x)||!isfinite(points[i].y))return 30;}
+ if(*s!='\n')return 30;s++;
+ Dwg_Data d={0};if(dwg_read_file(argv[1],&d)>=DWG_ERR_CRITICAL)return 31;
+ if(d.header.version!=R_2010&&d.header.version!=R_2013&&d.header.version!=R_2018)return 31;
+ unsigned count=d.num_objects;Dwg_Object *model=dwg_model_space_object(&d);if(!model)return 31;
+ Dwg_Object_BLOCK_HEADER *b=model->tio.object->tio.BLOCK_HEADER;
+ unsigned originalOwned=b->num_owned;Dwg_Object_Entity *oldEntity=NULL;
+ if(operation>=4){
+  Dwg_Object *old=dwg_resolve_handle(&d,target);dwg_point_2d oldPoints[256];unsigned oldN;double oldH;int oldClosed;
+  if(editable(&d,old,oldPoints,&oldN,&oldH,&oldClosed)!=kind)return 36;
+  unsigned found=0;for(unsigned i=0;i<b->num_owned;i++)if(b->entities[i]&&b->entities[i]->absolute_ref==target)found++;
+  if(found!=1)return 36;oldEntity=old->tio.entity;
+ }
+ char proof[4096];if(strlen(argv[2])+40>=sizeof proof)return 30;
+ snprintf(proof,sizeof proof,"%s.before-model.json",argv[2]);if(cg_model_json(&d,proof))return 31;
+ snprintf(proof,sizeof proof,"%s.before-block.json",argv[2]);if(cg_block_json(&d,proof))return 31;
+ unsigned long long control=0,display=0,primary=0;
+ for(unsigned i=0;i<count;i++)if(d.object[i].fixedtype==DWG_TYPE_BLOCK_CONTROL)control=d.object[i].handle.value;
+ dwg_point_3d a=pt(points[0].x,points[0].y),z=pt(points[1].x,points[1].y);
+ Dwg_Object_Entity *entity=NULL;
+ if(operation==5){unsigned kept=0;for(unsigned i=0;i<b->num_owned;i++)if(b->entities[i]->absolute_ref!=target)b->entities[kept++]=b->entities[i];b->num_owned=kept;goto serialize;}
+ if(kind==0){Dwg_Entity_LINE *v=dwg_add_LINE(b,&a,&z);if(v)entity=v->parent;}
+ if(kind==1){Dwg_Entity_LWPOLYLINE *v=dwg_add_LWPOLYLINE(b,n,points);if(v){if(closed)v->flag|=512;entity=v->parent;}}
+ if(kind==2){double r=hypot(z.x-a.x,z.y-a.y);if(r<=0)return 30;Dwg_Entity_CIRCLE *v=dwg_add_CIRCLE(b,&a,r);if(v)entity=v->parent;}
+ if(kind==6){char *note=escaped(s);if(!note||!*s)return 30;double w=fabs(z.x-a.x);if(w<=0)return 30;a=pt(fmin(a.x,z.x),fmax(a.y,z.y));Dwg_Entity_MTEXT *v=dwg_add_MTEXT(b,&a,w,note);free(note);if(v){v->text_height=height;v->attachment=1;entity=v->parent;}}
+ if(kind>=3&&kind<=5){
+  /* Reuse an existing style; never synthesize or overwrite unrelated tables. */
+  if(!d.header_vars.DIMSTYLE || !dwg_ref_object(&d,d.header_vars.DIMSTYLE) || dwg_ref_object(&d,d.header_vars.DIMSTYLE)->fixedtype!=DWG_TYPE_DIMSTYLE)return 32;
+  double dx=z.x-a.x,dy=z.y-a.y,len=hypot(dx,dy);if(len<=0)return 30;
+  dwg_point_3d loc=kind==5?pt((a.x+z.x)/2,(a.y+z.y)/2):pt(points[2].x,points[2].y);
+  int vertical=kind==3 && fabs(loc.x-(a.x+z.x)/2)>fabs(loc.y-(a.y+z.y)/2);
+  Dwg_DIMENSION_common *dim=NULL;
+  if(kind==3)dim=(Dwg_DIMENSION_common*)dwg_add_DIMENSION_LINEAR(b,&a,&z,&loc,vertical?1.5707963267948966:0);
+  if(kind==4){Dwg_Entity_DIMENSION_ALIGNED *v=dwg_add_DIMENSION_ALIGNED(b,&a,&z,&loc);if(v){v->def_pt.x=loc.x;v->def_pt.y=loc.y;v->def_pt.z=0;}dim=(Dwg_DIMENSION_common*)v;}
+  if(kind==5)dim=(Dwg_DIMENSION_common*)dwg_add_DIMENSION_DIAMETER(b,&a,&z,0);
+  if(!dim)return 33;entity=dim->parent;if(!dimension_style(&d,entity,height))return 33;primary=d.object[entity->objid].handle.value;
+  char name[64];snprintf(name,sizeof name,"*D%llu",primary);
+  Dwg_Object_BLOCK_HEADER *block=dwg_add_BLOCK_HEADER(&d,"*D");if(!block)return 33;
+  block->flag|=1;block->anonymous=1;display=d.object[block->parent->objid].handle.value;
+  if(!dwg_add_BLOCK(block,name))return 33;
+  double ux=dx/len,uy=dy/len,x1=a.x,y1=a.y,x2=z.x,y2=z.y;
+  if(kind==3){ux=vertical?0:1;uy=vertical?1:0;if(vertical)x1=x2=loc.x;else y1=y2=loc.y;}
+  if(kind==4){double offset=(loc.x-a.x)*(-uy)+(loc.y-a.y)*ux;x1=a.x-uy*offset;y1=a.y+ux*offset;x2=z.x-uy*offset;y2=z.y+ux*offset;}
+  double value=hypot(x2-x1,y2-y1);if(value<=0)return 30;
+  ux=(x2-x1)/value;uy=(y2-y1)/value;
+  if(!segment(block,x1,y1,x2,y2))return 33;
+  double tick=height*.5;
+  for(int k=0;k<2;k++){double x=k?x2:x1,y=k?y2:y1;
+   if(!segment(block,x-(ux-uy)*tick,y-(uy+ux)*tick,x+(ux-uy)*tick,y+(uy+ux)*tick))return 33;}
+  char label[128];snprintf(label,sizeof label,kind==5?"\\U+2205%.2f":"%.2f",value);
+  dwg_point_3d mid=pt((x1+x2)/2-uy*height,(y1+y2)/2+ux*height);
+  Dwg_Entity_MTEXT *t=dwg_add_MTEXT(block,&mid,fmax(value,height*12),label);if(!t)return 33;
+  t->text_height=height;t->attachment=5;t->x_axis_dir.x=ux;t->x_axis_dir.y=uy;
+  dim->text_midpt.x=mid.x;dim->text_midpt.y=mid.y;dim->act_measurement=value;
+  dim->ins_scale.x=dim->ins_scale.y=dim->ins_scale.z=1;dim->attachment=5;dim->lspace_style=1;dim->lspace_factor=1;dim->flag1=2;dim->block=dwg_add_handleref(&d,5,display,NULL);
+  if(!dwg_add_ENDBLK(block))return 33;
+ }
+ if(!entity)return 33;if(!primary)primary=d.object[entity->objid].handle.value;
+ if(operation==4){
+  d.object[entity->objid].handle.value=target;primary=target;
+  /* Keep the original owner list and common drawing attributes. Only requested geometry/color changes. */
+  b=dwg_model_space_object(&d)->tio.object->tio.BLOCK_HEADER;b->num_owned=originalOwned;
+  if(kind==3||kind==4)entity->tio.DIMENSION_common->dimstyle=oldEntity->tio.DIMENSION_common->dimstyle;
+  if(kind==1)entity->tio.LWPOLYLINE->flag|=oldEntity->tio.LWPOLYLINE->flag&128;
+  entity->layer=oldEntity->layer;entity->ltype=oldEntity->ltype;entity->ltype_flags=oldEntity->ltype_flags;
+  entity->ltype_scale=oldEntity->ltype_scale;entity->linewt=oldEntity->linewt;
+  entity->plotstyle=oldEntity->plotstyle;entity->plotstyle_flags=oldEntity->plotstyle_flags;
+  entity->material=oldEntity->material;entity->material_flags=oldEntity->material_flags;
+ }
+serialize:
+ if(d.num_objects>count+32)return 33;
+ unsigned long long handles[32];unsigned added=0;uint64_t highest=0;
+ for(unsigned i=0;i<d.num_objects;i++){
+  Dwg_Object *o=&d.object[i];if(o->handle.value>highest)highest=o->handle.value;
+  if(i>=count){if(!(operation==4&&o->handle.value==target))handles[added++]=o->handle.value;if(o->supertype==DWG_SUPERTYPE_ENTITY){o->tio.entity->color.index=color;o->tio.entity->color.rgb=0;o->tio.entity->color.flag=0;if(!(operation==4&&o->handle.value==target))o->tio.entity->linewt=dxf_revcvt_lweight(25);}}
+ }
+ uint64_t seed=highest+1;if(d.header_vars.HANDSEED&&d.header_vars.HANDSEED->absolute_ref>seed)seed=d.header_vars.HANDSEED->absolute_ref;
+ model=dwg_model_space_object(&d);unsigned *types=calloc(d.num_objects,sizeof(unsigned));if(!types)return 33;
+ for(unsigned i=0;i<d.num_objects;i++){Dwg_Object *o=&d.object[i];types[i]=o->type;if(i<count&&o!=model&&!(display&&o->handle.value==control))o->type=DWG_TYPE_UNUSED;}
+ int err=dwg_write_file(argv[2],&d);for(unsigned i=0;i<d.num_objects;i++)d.object[i].type=types[i];free(types);if(err>=DWG_ERR_CRITICAL)return 34;
+ snprintf(proof,sizeof proof,"%s.annotation.json",argv[2]);FILE *f=fopen(proof,"w");if(!f)return 34;
+ fprintf(f,"{\"originalObjects\":%u,\"objects\":%u,\"nextHandle\":%llu,\"layer\":0,\"layerControl\":0,\"layerCreated\":0,\"group\":[0,0,0,0],\"groupCreated\":0,\"oldGrouped\":0,\"blockControl\":%llu,\"drawingBlock\":%llu,\"modelAdded\":%llu,\"drawingAdded\":[",count,d.num_objects,(unsigned long long)seed,control,display,primary);
+ for(unsigned i=0;i<added;i++)fprintf(f,"%s%llu",i?",":"",handles[i]);fprintf(f,"],\"drawingTarget\":%llu}",(unsigned long long)target);fclose(f);dwg_free(&d);
+ Dwg_Data r={0};if(dwg_read_file(argv[2],&r)>=DWG_ERR_CRITICAL)return 35;
+ snprintf(proof,sizeof proof,"%s.after-model.json",argv[2]);err=cg_model_json(&r,proof);
+ if(display){snprintf(proof,sizeof proof,"%s.after-block.json",argv[2]);err|=cg_block_json(&r,proof);}dwg_free(&r);return err?35:0;
+}
