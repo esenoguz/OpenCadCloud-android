@@ -445,6 +445,46 @@ internal fun Entry(
     }
 }
 
+// Keep only the empty home screen and its menu. An unplaced child cannot draw or receive taps.
+@Composable
+private fun BoxScope.RetainedPanel(
+    visible: () -> Boolean,
+    retain: Boolean = true,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    if (!retain) {
+        content()
+        return
+    }
+    androidx.compose.ui.layout.Layout(content = { Box(Modifier.fillMaxSize(), content = content) }) {
+        children, constraints ->
+        val child = children.single().measure(constraints)
+        layout(child.width, child.height) {
+            if (visible()) child.placeWithLayer(0, 0)
+        }
+    }
+}
+
+@Composable
+private fun NavigationBackHandler(enabled: () -> Boolean, onBack: () -> Unit) {
+    BackHandler(enabled(), onBack)
+}
+
+@Composable
+private fun BoxScope.DockPanels(
+    page: String,
+    retain: Boolean,
+    menuVisible: () -> Boolean,
+    content: @Composable BoxScope.(String) -> Unit,
+) {
+    if (retain) {
+        RetainedPanel({ !menuVisible() }) { content("viewer") }
+        RetainedPanel(menuVisible) { content("hub") }
+    } else {
+        content(page)
+    }
+}
+
 @Composable
 internal fun PocketUi(
     filename: String,
@@ -492,7 +532,14 @@ internal fun PocketUi(
     val Muted = MaterialTheme.colorScheme.onSurfaceVariant
     val Edge = MaterialTheme.colorScheme.outline
     var viewer by remember { mutableStateOf<DrawingView?>(null) }
-    var page by rememberSaveable { mutableStateOf("viewer") }
+    var route by rememberSaveable { mutableStateOf("viewer") }
+    // Once visited, switch the two empty-home panels during placement, not screen composition.
+    val canRetain = !loaded && !busy && recentFiles.isEmpty() && status == "DWG seçerek başlayın"
+    val page by remember(canRetain) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            if (canRetain && route == "hub") "viewer" else route
+        }
+    }
     var history by rememberSaveable { mutableStateOf(listOf<String>()) }
     val layout = LocalAppLayout.current
     val scope = rememberCoroutineScope()
@@ -867,23 +914,26 @@ internal fun PocketUi(
             }
         }
     }
+    var menuVisited by remember(canRetain, page) { mutableStateOf(route == "hub") }
+    val retainMenu = canRetain && page == "viewer" && menuVisited
     fun navigate(next: String) {
         if (recordSaving) return
-        if (page != next) {
-            history = history + page
-            page = next
+        if (route != next) {
+            if (next == "hub") menuVisited = true
+            history = history + route
+            route = next
         }
         tool = ""
         points = emptyList()
     }
     fun back() {
         if (recordSaving) return
-        page = "viewer"
+        route = "viewer"
         history = emptyList()
         tool = ""
         points = emptyList()
     }
-    BackHandler(page != "viewer" || history.isNotEmpty() || tool.isNotEmpty() || popup) { back() }
+    NavigationBackHandler({ route != "viewer" || history.isNotEmpty() || tool.isNotEmpty() || popup }) { back() }
     CompositionLocalProvider(LocalContentColor provides Ink) {
         Box(Modifier.fillMaxSize().background(Base)) {
             AndroidView(
@@ -891,9 +941,13 @@ internal fun PocketUi(
                 modifier = Modifier.fillMaxSize(),
             )
             if (!loaded) Box(Modifier.fillMaxSize().background(Base))
-            if (page == "viewer") DrawingDotBackground(viewer, Accent.copy(alpha = .24f))
-            if (page == "viewer" && !loaded && !busy)
-                RecentDrawingsPanel(recentFiles, onOpen) { file -> onLocalOpen(file) }
+            if (page == "viewer") {
+                RetainedPanel({ route == "viewer" }, retain = canRetain) {
+                    DrawingDotBackground(viewer, Accent.copy(alpha = .24f))
+                    if (!loaded && !busy)
+                        RecentDrawingsPanel(recentFiles, onOpen) { file -> onLocalOpen(file) }
+                }
+            }
             if (page == "viewer" && tool == "edit")
                 viewer?.let { view ->
                     DraftOverlay(
@@ -981,7 +1035,11 @@ internal fun PocketUi(
                         onLocalOpen(file)
                     }
                 }
-            if (page != "viewer" && page != "recent")
+            val panelPage = if (retainMenu) "hub" else page
+            if (panelPage != "viewer" && panelPage != "recent") RetainedPanel(
+                visible = { route != "viewer" },
+                retain = retainMenu,
+            ) {
                 Column(
                     Modifier.align(Alignment.TopCenter)
                         .widthIn(max = layout.contentWidth)
@@ -990,7 +1048,15 @@ internal fun PocketUi(
                         .background(Base)
                         .then(
                             if (page == "files" || page == "cloud") Modifier
-                            else Modifier.verticalScroll(rememberScrollState())
+                            else {
+                                val scroll = rememberScrollState()
+                                if (retainMenu) LaunchedEffect(scroll) {
+                                    snapshotFlow { route }.collect {
+                                        if (it == "viewer" && scroll.value != 0) scroll.scrollTo(0)
+                                    }
+                                }
+                                Modifier.verticalScroll(scroll)
+                            }
                         )
                         .padding(
                             start = layout.edge * 1.8f,
@@ -1001,7 +1067,7 @@ internal fun PocketUi(
                 ) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            when (page) {
+                            when (panelPage) {
                                 "hub" -> "OpenCadCloud"
                                 "files" -> ui("Dosyalarım")
                                 "cloud" -> ui("Bulut")
@@ -1073,7 +1139,7 @@ internal fun PocketUi(
                             modifier = Modifier.padding(top = 10.dp),
                         )
                     Spacer(Modifier.height(18.dp))
-                    when (page) {
+                    when (panelPage) {
                         "hub" -> {
                             Glass(Modifier.fillMaxWidth(), RoundedCornerShape(17.dp)) {
                                 Row(
@@ -1249,7 +1315,7 @@ internal fun PocketUi(
                         "connect" -> {
                             GatewayLogin(gateway) {
                                 history = listOf("viewer")
-                                page = "cloud"
+                                route = "cloud"
                                 tool = ""
                             }
                         }
@@ -1442,6 +1508,7 @@ internal fun PocketUi(
                         }
                     }
                 }
+            }
             if (page == "viewer" && (popup || tool == "fileActions"))
                 Box(Modifier.fillMaxSize().pointerInput(tool) { detectTapGestures { tool = "" } })
             if (backgroundDialog)
@@ -1544,7 +1611,7 @@ internal fun PocketUi(
                         tool == "area" ||
                         tool == "cloudMarkup" ||
                         tool == "edit"))
-            )
+            ) DockPanels(page, retainMenu, { route == "hub" }) { dockPage ->
                 Glass(
                     Modifier.align(Alignment.BottomCenter)
                         .widthIn(max = layout.dockWidth)
@@ -1554,15 +1621,15 @@ internal fun PocketUi(
                     AdaptiveDockRow(
                         when {
                             tool == "pin" -> 3
-                            page == "viewer" -> if (loaded) 7 else 5
-                            page == "new" -> 3
-                            page == "files" -> 4
-                            page == "cloud" -> 3
+                            dockPage == "viewer" -> if (loaded) 7 else 5
+                            dockPage == "new" -> 3
+                            dockPage == "files" -> 4
+                            dockPage == "cloud" -> 3
                             else -> 2
                         }
                     ) {
                         when {
-                            tool == "pin" && page == "viewer" -> {
+                            tool == "pin" && dockPage == "viewer" -> {
                                 DockButton("close", ui("Araçtan çık")) {
                                     tool = ""
                                     points = emptyList()
@@ -1614,7 +1681,7 @@ internal fun PocketUi(
                                     }
                                 }
                             }
-                            page == "new" -> {
+                            dockPage == "new" -> {
                                 DockButton("back", ui("Geri")) { back() }
                                 TextButton(
                                     modifier =
@@ -1669,7 +1736,7 @@ internal fun PocketUi(
                                 }
                                 DockButton("menu", ui("Menü")) { navigate("hub") }
                             }
-                            page == "viewer" -> {
+                            dockPage == "viewer" -> {
                                 if (loaded)
                                     DockButton(
                                         "measure",
@@ -1718,11 +1785,11 @@ internal fun PocketUi(
                                     navigate("hub")
                                 }
                             }
-                            page in listOf("issues", "tasks", "notes") -> {
+                            dockPage in listOf("issues", "tasks", "notes") -> {
                                 DockButton("back", ui("Geri")) { back() }
                                 val kind =
-                                    if (page == "tasks") "Görev"
-                                    else if (page == "issues") "Issue" else "Not"
+                                    if (dockPage == "tasks") "Görev"
+                                    else if (dockPage == "issues") "Issue" else "Not"
                                 TextButton(
                                     onClick = {
                                         draftKind = kind
@@ -1750,7 +1817,7 @@ internal fun PocketUi(
                                 }
                                 DockButton("menu", ui("Menü")) { navigate("hub") }
                             }
-                            page == "files" -> {
+                            dockPage == "files" -> {
                                 DockButton("back", ui("Geri"), modifier = Modifier.weight(1f)) {
                                     back()
                                 }
@@ -1781,7 +1848,7 @@ internal fun PocketUi(
                                 DockButton("back", ui("Geri"), modifier = Modifier.weight(1f)) {
                                     back()
                                 }
-                                if (page == "cloud")
+                                if (dockPage == "cloud")
                                     DockButton(
                                         "up",
                                         ui("Üst klasöre git"),
@@ -1793,7 +1860,7 @@ internal fun PocketUi(
                                 DockButton(
                                     "menu",
                                     ui("Menü"),
-                                    page == "hub",
+                                    dockPage == "hub",
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     navigate("hub")
@@ -1802,6 +1869,7 @@ internal fun PocketUi(
                         }
                     }
                 }
+            }
             SnackbarHost(
                 snackbar,
                 Modifier.align(Alignment.BottomCenter)
