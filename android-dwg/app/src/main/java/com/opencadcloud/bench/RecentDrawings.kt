@@ -32,8 +32,10 @@ class RecentDrawings(root: File) {
                 .filter { item -> aliases.any { it.canonicalFile == item.file.canonicalFile } }
                 .sortedByDescending { it.file.lastModified() }
         val target = known.firstOrNull()?.file ?: return remember(name, source, hash)
-        if (CadTextGlyphs.sha256(target) != hash) {
-            MarkupCommit.replaceFile(target, source, CadTextGlyphs.sha256(target), hash)
+        // Keep the original observation for both conflict checks in replaceFile.
+        val previousHash = CadTextGlyphs.sha256(target)
+        if (previousHash != hash) {
+            MarkupCommit.replaceFile(target, source, previousHash, hash)
             File(target.path + ".edited").writeText("markup")
         }
         CadTextGlyphs.copySidecar(source, target)

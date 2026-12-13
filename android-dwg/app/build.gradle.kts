@@ -1,3 +1,6 @@
+import java.io.DataOutputStream
+import kotlin.math.abs
+
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id("org.jetbrains.kotlin.plugin.compose") }
 val acadSharpPreview = false
 android {
@@ -74,4 +77,55 @@ val buildMarkupWriter by tasks.registering(Exec::class) {
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }
  .configureEach { dependsOn(buildMarkupWriter) }
 
-
+// Keep the canonical font JSON and notices in source. Ship the exact float
+// payload used by the renderer, without a second copy of the JSON in the APK.
+val strokeSource = layout.projectDirectory.file("src/main/assets/fonts/cad-strokes.json")
+val strokeAssets = layout.buildDirectory.dir("generated/strokeAssets")
+val compileStrokes by tasks.registering {
+    val source = strokeSource.asFile
+    val target = strokeAssets.get().file("fonts/cad-strokes.bin").asFile
+    inputs.file(source)
+    outputs.file(target)
+    doLast {
+        val bundle = groovy.json.JsonSlurper().parse(source, "UTF-8") as Map<*, *>
+        val styles = bundle["textGlyphs"] as Map<*, *>
+        var total = 0
+        target.parentFile.mkdirs()
+        DataOutputStream(target.outputStream().buffered()).use { out ->
+            out.writeInt(0x43475331) // CGS1
+            out.writeInt(styles.size)
+            for ((name, family) in styles) {
+                val glyphs = (family as Map<*, *>)["glyphs"] as Map<*, *>
+                out.writeUTF(name as String)
+                out.writeInt(glyphs.size)
+                for ((key, value) in glyphs) {
+                    val char = key as String
+                    require(char.codePointCount(0, char.length) == 1)
+                    val glyph = value as Map<*, *>
+                    val advance = (glyph["advance"] as Number).toDouble()
+                    require(abs(advance) <= 1e6)
+                    val segments = glyph["segments"] as List<*>
+                    require(segments.size % 4 == 0 && segments.size <= 32768)
+                    total += segments.size
+                    require(total <= 4000000)
+                    out.writeInt(char.codePointAt(0))
+                    out.writeFloat(advance.toFloat())
+                    out.writeInt(segments.size)
+                    for (item in segments) {
+                        val coordinate = (item as Number).toDouble()
+                        require(abs(coordinate) <= 1e9)
+                        out.writeFloat(coordinate.toFloat())
+                    }
+                }
+            }
+        }
+    }
+}
+android.sourceSets.getByName("main").assets.srcDir(strokeAssets)
+android.androidResources.ignoreAssetsPatterns.add("cad-strokes.json")
+tasks.named("preBuild").configure { dependsOn(compileStrokes) }
+tasks.withType<Test>().configureEach {
+    dependsOn(compileStrokes)
+    inputs.dir(strokeAssets)
+    systemProperty("strokeAssets", strokeAssets.get().asFile.absolutePath)
+}

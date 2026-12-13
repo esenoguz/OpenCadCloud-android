@@ -1,7 +1,7 @@
 package com.opencadcloud.bench
 
 import java.io.File
-import java.io.RandomAccessFile
+
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
@@ -18,12 +18,19 @@ class BlockMeshes(
     val placements: List<BlockPlacement>,
     val fillMeshes: List<ByteBuffer> = emptyList(),
 ) {
+    // Only the file reader can supply this immutable, file-backed mapping.
+    private var backing: ByteBuffer? = null
+
+    internal fun releaseUploadedPages(cool: (ByteBuffer) -> Unit) {
+        backing?.let(cool)
+    }
+
     val groups = placements.filter { it.flags and 1 != 0 }.groupBy { it.mesh }
 
     companion object {
-        fun read(file: File): BlockMeshes {
-            if (!file.isFile) return BlockMeshes(emptyList(), emptyList())
-            return RandomAccessFile(file, "r").use { f ->
+        fun read(file: File, source: SceneInput? = null): BlockMeshes {
+            if (source == null && !file.isFile) return BlockMeshes(emptyList(), emptyList())
+            return (source ?: SceneInput()).reader(file).use { f ->
                 // Read metadata from one mapping instead of issuing four file reads for
                 // every int/float. Mesh slices keep the mapping alive without vertex copies.
                 val mapped =
@@ -99,7 +106,7 @@ class BlockMeshes(
                         )
                     }
                 require(position() == f.length())
-                BlockMeshes(meshes, places, fills)
+                BlockMeshes(meshes, places, fills).also { it.backing = mapped }
             }
         }
     }

@@ -4,15 +4,13 @@ import android.content.Context
 import android.view.SurfaceView
 import android.widget.FrameLayout
 
-/** Stable UI contract; the retained renderer is preferred, GL preserves compatibility. */
+/** Stable UI contract for the Vulkan drawing surface. */
 class DrawingView(
     context: Context,
-    val report: (String) -> Unit,
-    val firstFrame: (RenderScene) -> Unit,
+    failed: (Throwable) -> Unit,
+    firstFrame: (RenderScene) -> Unit,
 ) : FrameLayout(context) {
-    private var gl: GlDrawingView? = null
-    private var vk: VulkanDrawingView? = null
-    private var current: RenderScene? = null
+    private val vk = VulkanDrawingView(context, firstFrame, failed)
     private var light = false
     private var background: Int? = null
     var snapIndex: SnapIndex? = null
@@ -25,104 +23,77 @@ class DrawingView(
     }
 
     val transform: DrawingTransform
-        get() = gl?.transform ?: vk?.transform ?: DrawingTransform()
+        get() = vk.transform
 
     val renderSurface: SurfaceView
-        get() = gl ?: vk!!
-
-    internal val rendererName: String
-        get() = if (gl != null) "OpenGL" else "Vulkan"
+        get() = vk
 
     private fun clearColor() = background ?: if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
 
-    private fun fallback(reason: Throwable? = null) {
-        if (gl != null) return
-        val old = transform
-        val center = old.model(old.width / 2f, old.height / 2f)
-        val restore =
-            if (old.width > 1 && old.height > 1) Triple(center.x, center.y, old.zoom) else null
-        if (reason != null)
-            android.util.Log.w(
-                "OpenCadCloudRenderer",
-                "Vulkan unavailable; preserving scene in OpenGL",
-                reason,
-            )
-        vk?.let { removeView(it) }
-        vk = null
-        val replacement = GlDrawingView(context, report, firstFrame)
-        gl = replacement
-        replacement.onCameraChanged = ::cameraChanged
-        replacement.setLight(light)
-        replacement.setDrawingBackground(background)
-        addView(replacement, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        current?.let { replacement.scene(it, false, restore) }
-    }
-
     init {
         setBackgroundColor(clearColor())
-        if (
-            context.packageManager.hasSystemFeature("android.hardware.vulkan.version", 0x00401000)
-        ) {
-            vk = VulkanDrawingView(context, firstFrame) { fallback(it) }
-            vk!!.onCameraChanged = ::cameraChanged
-            addView(vk, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        } else fallback()
+        vk.onCameraChanged = ::cameraChanged
+        addView(vk, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
+
+    internal fun grid(ink: Int, density: Float) = vk.grid(ink, density)
+
+    fun retry() = vk.retry()
 
     fun scene(
         data: RenderScene,
         resetCamera: Boolean = true,
         restore: Triple<Double, Double, Float>? = null,
     ) {
-        current = data
-        gl?.scene(data, resetCamera, restore) ?: vk!!.scene(data, resetCamera, restore)
+        vk.scene(data, resetCamera, restore)
     }
 
+    internal fun scene(data: RenderScene, reset: Boolean, restore: Triple<Double, Double, Float>?, early: VulkanScene?) =
+        vk.scene(data, reset, restore, early)
+
     fun clear() {
-        current = null
         snapIndex = null
-        gl?.clear() ?: vk!!.clear()
+        vk.clear()
     }
 
     fun setLight(value: Boolean) {
         light = value
         setBackgroundColor(clearColor())
-        gl?.setLight(value) ?: vk!!.setLight(value)
+        vk.setLight(value)
     }
 
     fun setDrawingBackground(value: Int?) {
         background = value
         setBackgroundColor(clearColor())
-        gl?.setDrawingBackground(value) ?: vk!!.setDrawingBackground(value)
+        vk.setDrawingBackground(value)
     }
 
     fun fit() {
-        gl?.fit() ?: vk!!.fit()
+        vk.fit()
     }
 
     fun requestRender() {
-        gl?.requestRender() ?: vk!!.requestRender()
+        vk.requestRender()
     }
 
     fun onPause() {
-        gl?.onPause() ?: vk!!.onPause()
+        vk.onPause()
     }
 
     fun onResume() {
-        gl?.onResume() ?: vk!!.onResume()
+        vk.onResume()
     }
 
     fun finishGesture() {
-        gl?.finishGesture() ?: vk!!.finishGesture()
+        vk.finishGesture()
     }
 
     fun releaseMarkupCamera() {
-        gl?.releaseMarkupCamera() ?: vk!!.releaseMarkupCamera()
+        vk.releaseMarkupCamera()
     }
 
     fun markupCamera(center: MeasurePoint, x: Float, y: Float, pixelsPerUnit: Float) {
-        gl?.markupCamera(center, x, y, pixelsPerUnit)
-            ?: vk!!.markupCamera(center, x, y, pixelsPerUnit)
+        vk.markupCamera(center, x, y, pixelsPerUnit)
     }
 
     fun transformGesture(
@@ -133,7 +104,6 @@ class DrawingView(
         py: Float,
         twoFinger: Boolean = false,
     ) {
-        gl?.transformGesture(dx, dy, factor, px, py, twoFinger)
-            ?: vk!!.transformGesture(dx, dy, factor, px, py, twoFinger)
+        vk.transformGesture(dx, dy, factor, px, py, twoFinger)
     }
 }

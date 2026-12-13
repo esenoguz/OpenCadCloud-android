@@ -13,6 +13,6 @@ Root LICENSE: Copyright (c) 2020 Manfred Moitzi
 
 This pin records the reference inspected during the 2026-11-18 audit; the
 original reference revision used to create cad_sab.h is not established.
-This notice does not assign authorship or a license to CADGateway's source,
+This notice does not assign authorship or a license to OpenCadCloud's source,
 claim that the full ezdxf library is linked into the Android app, or resolve
 the remaining provenance review of the historical native implementation.

@@ -71,7 +71,23 @@ EXPORT void log_text32 (const unsigned int minlevel, const BITCODE_TU wstr);
 #define HANDLER fprintf
 #define OUTPUT stderr
 
-#define LOG(level, ...) logger (DWG_LOGLEVEL_##level, __VA_ARGS__)
+#if defined(__ANDROID__) && defined(CG_DWG_ALLOCATOR) && defined(NDEBUG) \
+    && !defined(USE_TRACING)
+/* The OpenCadCloud release reader never requests field traces. Preserve
+   argument side effects, including bit reads, even for discarded calls.
+   Keep the normal error, warning and information paths. */
+static inline void ATTRIBUTE_FORMAT (1, 2)
+    occ_discard_trace (const char *fmt, ...)
+{
+  (void)fmt;
+}
+#  define LOG(level, ...)                                                     \
+    (DWG_LOGLEVEL_##level >= DWG_LOGLEVEL_TRACE                              \
+         ? occ_discard_trace (__VA_ARGS__)                                   \
+         : logger (DWG_LOGLEVEL_##level, __VA_ARGS__))
+#else
+#  define LOG(level, ...) logger (DWG_LOGLEVEL_##level, __VA_ARGS__)
+#endif
 #ifndef LOG_ERROR
 #  define LOG_ERROR(...) log_error (__VA_ARGS__)
 #endif

@@ -20,6 +20,7 @@ size_t cg_arena_bytes(void);
 size_t cg_arena_requested(void);
 int cg_arena_owns(const void* ptr);
 void* cg_malloc(size_t n);
+void* cg_new_handle(size_t size);
 void* cg_calloc(size_t n,size_t size);
 void* cg_realloc(void* ptr,size_t n);
 char* cg_strdup(const char* text);

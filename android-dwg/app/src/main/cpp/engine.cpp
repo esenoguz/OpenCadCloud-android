@@ -1,11 +1,17 @@
+// Keep clipping, tessellation and degenerate-face decisions consistent across
+// ARM64 and x86_64. An implicit fused multiply-add changes near-zero tests.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 #include <sys/resource.h>
 #include <future>
+#include <array>
 #include <thread>
 #include "engine_host.h"
 #include "snap_geometry.h"
 #include "platform_log.h"
 #include "dwg_arena.h"
-#include "paged_vector.h"
+#include "fill_spool.h"
 #include "reader_paging.h"
 #include "source_archive.h"
 extern "C" {
@@ -16,6 +22,7 @@ extern "C" {
 #include "polygon_fill.h"
 #include "hatch_pattern.h"
 #include "spline_geometry.h"
+#include "nested_spline.h"
 #include "cad_projection.h"
 #include "cad_clip.h"
 #include "cad_masks.h"
@@ -50,18 +57,23 @@ extern "C" {
 #include "codepages.h"
 char *bit_convert_TU(const BITCODE_TU);
 }
+#include "placement_style.h"
 using Clock=std::chrono::steady_clock;
-struct RawLine {double p[4];uint32_t ink;uint64_t order=0;};
+#include "line_spool.h"
+#include "arc_directions.h"
 struct RenderVertex {float x,y;uint32_t rgba;};
 static_assert(sizeof(RenderVertex)==12);
 struct Snap {double x,y;int kind;uint64_t order=0;};
 struct CachedLine {double x,y,u,v;uint32_t color;};
-struct FilledTriangle {double p[6];uint32_t ink;bool text=false;uint64_t order=0;};
+
 struct BlockTemplate {std::vector<CachedLine> lines;std::vector<Snap> snaps;std::vector<FilledTriangle> fills;std::map<std::string,int> skipped;};
 struct TextTemplate {std::vector<float> outline;std::vector<FilledTriangle> fills;};
-struct CacheFull {};
+#include "block_capture.h"
 #include "block_instances.inc"
+#include "hatch_reuse.h"
 struct Scene {
+ HatchReuse hatchReuse;
+ NestedSpline nestedSpline;
  std::vector<CadClip> activeClips;unsigned clippedInserts=0;
  std::map<unsigned long long,std::vector<double>> clipDefinitions;
  bool pushClip(unsigned long long handle,Mat m){
@@ -77,33 +89,34 @@ struct Scene {
 
  std::map<unsigned long long,std::map<unsigned long long,unsigned long long>> drawOrder;bool orderLoaded=false;
  std::vector<CadMask> masks;uint64_t order=0;
- PagedVector<FilledTriangle> fills;
+ FillSpool fills;
  bool snapExcluded=false;bool leaderCrossing=false;
  bool textFill=false,textFillEnabled=true;
  CadEngineHost* host=nullptr;unsigned textCount=0;std::set<uint64_t> registeredTextStyles;
  std::map<std::tuple<std::string,std::string,double,double>,TextTemplate> textTemplates;
  std::map<std::tuple<std::string,std::string,double,double,uint32_t>,std::shared_ptr<BlockTemplate>> textMeshes;
+ size_t hatchLines=0,patternLines=0,hatchCount=0;
  size_t textMeshBytes=0;
  size_t textTemplateBytes=0;unsigned textTemplateHits=0;
  std::map<std::tuple<unsigned,uint32_t,uintptr_t>,std::shared_ptr<BlockTemplate>> templates;
  std::map<unsigned,bool> leafBlocks;
  std::set<std::tuple<unsigned,uint32_t,uintptr_t>> uncachedTemplates;
  BlockTemplate* capture=nullptr;size_t templateBudget=0,templateBytes=0;unsigned templateHits=0;
- void checkTemplate(){if(capture&&(capture->lines.size()*sizeof(CachedLine)+capture->snaps.size()*sizeof(Snap)+capture->fills.size()*sizeof(FilledTriangle)>templateBudget-templateBytes))throw CacheFull{};}
+ BlockCapture captureBudget;
 
  std::vector<BlockInstance> instances;
  std::vector<Snap> snaps;size_t endpointSnaps=0,featureSnaps=0;
- void snap(Mat m,double x,double y,int kind){if(snapExcluded||kind==3)return;double u=m.a*x+m.c*y+m.x,v=m.b*x+m.d*y+m.y;if(!std::isfinite(u)||!std::isfinite(v))return;if(capture){capture->snaps.push_back({u,v,kind,order});checkTemplate();}else {auto& used=kind==0?endpointSnaps:featureSnaps;if(used<1000000&&std::all_of(activeClips.begin(),activeClips.end(),[&](const auto& clip){return clip.contains({u,v});})){snaps.push_back({u,v,kind,order});++used;}}}
+ void snap(Mat m,double x,double y,int kind){if(snapExcluded||kind==3)return;double u=m.a*x+m.c*y+m.x,v=m.b*x+m.d*y+m.y;if(!std::isfinite(u)||!std::isfinite(v))return;if(capture){if(captureBudget.accept<Snap>())capture->snaps.push_back({u,v,kind,order});}else {auto& used=kind==0?endpointSnaps:featureSnaps;if(used<1000000&&std::all_of(activeClips.begin(),activeClips.end(),[&](const auto& clip){return clip.contains({u,v});})){snaps.push_back({u,v,kind,order});++used;}}}
  void straight(Mat m,double x,double y,double u,double v){line(m,x,y,u,v);snap(m,x,y,0);snap(m,u,v,0);snap(m,(x+u)/2,(y+v)/2,1);}
- Dwg_Data* dwg; std::ofstream spool;size_t segments=0,maxSegments=0;double minx=0,miny=0,maxx=0,maxy=0; uint32_t ink=0x1ffffff; std::map<std::string,int> skipped; std::set<unsigned> stack; unsigned visited=0;
+ Dwg_Data* dwg; std::ofstream spool;line_spool::Writer packedLines{spool};size_t segments=0,maxSegments=0;double minx=0,miny=0,maxx=0,maxy=0; uint32_t ink=0x1ffffff; std::map<std::string,int> skipped; std::set<unsigned> stack; unsigned visited=0;
  void line(Mat m,double x,double y,double u,double v){
   double q[]={m.a*x+m.c*y+m.x,m.b*x+m.d*y+m.y,m.a*u+m.c*v+m.x,m.b*u+m.d*v+m.y};
   for(double n:q)if(!std::isfinite(n)||std::abs(n)>1e15){skipped["invalid_coordinates"]++;return;}
-  if(capture){capture->lines.push_back({q[0],q[1],q[2],q[3],ink|(snapExcluded?(leaderCrossing?0x4000000u:0x2000000u):0u)});checkTemplate();return;}
+  if(capture){if(captureBudget.accept<CachedLine>())capture->lines.push_back({q[0],q[1],q[2],q[3],ink|(snapExcluded?(leaderCrossing?0x4000000u:0x2000000u):0u)});return;}
   auto emit=[&](Edge2 part){
   if(segments==0){minx=maxx=part.x;miny=maxy=part.y;}
   minx=std::min({minx,part.x,part.u});miny=std::min({miny,part.y,part.v});maxx=std::max({maxx,part.x,part.u});maxy=std::max({maxy,part.y,part.v});
-  RawLine row{{part.x,part.y,part.u,part.v},ink|(snapExcluded?(leaderCrossing?0x4000000u:0x2000000u):0u),++order};spool.write((char*)&row,sizeof(row));if(!spool)throw std::runtime_error("Temporary geometry write failed; check free storage");segments++;
+  RawLine row{{part.x,part.y,part.u,part.v},ink|(snapExcluded?(leaderCrossing?0x4000000u:0x2000000u):0u),++order};packedLines.push(row);segments++;
   };
   if(activeClips.empty()){emit({q[0],q[1],q[2],q[3]});return;}
   std::vector<Edge2> pieces{{q[0],q[1],q[2],q[3]}};
@@ -114,6 +127,53 @@ struct Scene {
  Mat ocs(Mat m,BITCODE_BE e){return e.z<0?mul(m,Mat{-1,0,0,1,0,0}):m;}
  bool validExtrusion(BITCODE_BE e){double n=hypot(hypot(e.x,e.y),e.z);return std::isfinite(n)&&n>1e-15;}
  Mat projectedOcs(Mat m,BITCODE_BE e,double elevation){auto a=cadAxes({e.x,e.y,e.z});return mul(m,basis(a.x,a.y,a.z,{a.z.x*elevation,a.z.y*elevation,a.z.z*elevation}));}
+ ArcDirections directions;
+ // Each shared endpoint of a connected run needs only one transform.
+ // Keep clipping and template capture on the original per-edge path.
+ template<class Sample> void curveRun(const Mat& m,int n,Sample sample){
+  auto first=sample(0);
+  if(capture || !activeClips.empty()){
+   for(int i=1;i<=n;++i){
+    auto next=sample(i);
+    line(m,first.x,first.y,next.x,next.y);
+    if(captureBudget.full())return;
+    first=next;
+   }
+   return;
+  }
+  auto project=[&](auto p){
+   return ArcDirections::Point{m.a*p.x+m.c*p.y+m.x,m.b*p.x+m.d*p.y+m.y};
+  };
+  auto valid=[](auto p){return std::abs(p.x)<=1e15 && std::abs(p.y)<=1e15;};
+  auto include=[&](auto p){
+   minx=std::min(minx,p.x);miny=std::min(miny,p.y);
+   maxx=std::max(maxx,p.x);maxy=std::max(maxy,p.y);
+  };
+  const uint32_t color=ink|(snapExcluded?(leaderCrossing?0x4000000u:0x2000000u):0u);
+  auto prev=project(first);
+  bool ok=valid(prev),included=false;
+  for(int i=1;i<=n;++i){
+   auto next=project(sample(i));
+   bool good=valid(next);
+   if(ok && good){
+    if(!included){
+     if(!segments){minx=maxx=prev.x;miny=maxy=prev.y;}
+     else include(prev);
+    }
+    include(next);
+    ++order;
+    if(included)packedLines.extend(next.x,next.y);
+    else packedLines.push({{prev.x,prev.y,next.x,next.y},color,order});
+    ++segments;
+    included=true;
+   }else{
+    ++skipped["invalid_coordinates"];
+    included=false;
+   }
+   prev=next;
+   ok=good;
+  }
+ }
  void arc(Mat m,double x,double y,double r,double a,double sweep,int minimum=1){
   if(!std::isfinite(r)||!std::isfinite(a)||!std::isfinite(sweep)||r<=0){skipped["invalid_arc"]++;return;}
   snap(m,x,y,2);
@@ -121,7 +181,21 @@ struct Scene {
   if(!circle){snap(m,x+r*cos(a),y+r*sin(a),0);snap(m,x+r*cos(a+sweep),y+r*sin(a+sweep),0);snap(m,x+r*cos(a+sweep/2),y+r*sin(a+sweep/2),1);}
   if(circle)for(int i=0;i<4;i++)snap(m,x+r*cos(i*M_PI/2),y+r*sin(i*M_PI/2),3);
   int n=std::clamp((int)std::floor(std::abs(sweep)/(M_PI/90)),minimum,512);
-  for(int i=0;i<n;i++){double t=a+sweep*i/n,z=a+sweep*(i+1)/n;line(m,x+r*cos(t),y+r*sin(t),x+r*cos(z),y+r*sin(z));}
+  // Reuse adjacent endpoints and the exact 2-degree unit circle samples.
+  static const auto unit=[]{
+   std::array<std::pair<double,double>,181> samples{};
+   for(int i=0;i<=180;++i){double t=2*M_PI*i/180;samples[i]={cos(t),sin(t)};}
+   return samples;
+  }();
+  const bool standard=n==180 && a==0 && sweep==2*M_PI;
+  const auto* cached=standard?nullptr:directions.lookup(a,sweep,n);
+  curveRun(m,n,[&](int i)->ArcDirections::Point{
+   if(!i)return {x+r*cos(a),y+r*sin(a)};
+   if(standard)return {x+r*unit[i].first,y+r*unit[i].second};
+   if(cached)return {x+r*cached[i-1].x,y+r*cached[i-1].y};
+   const double z=a+sweep*i/n;
+   return {x+r*cos(z),y+r*sin(z)};
+  });
  }
  void edge(Mat m,double x,double y,double u,double v,double bulge){
   double chord=hypot(u-x,v-y);
@@ -135,25 +209,29 @@ struct Scene {
   if((p->flag&512)&&cadPolylineCenter(p->num_points,[&](size_t i){return p->points[i];},[&](size_t i){return p->bulges&&i<p->num_bulges?p->bulges[i]:0;},x,y))snap(m,x,y,6);
  }
  void triangle(Mat m,double x,double y,double u,double v,double a,double b){
-  
+
   if(std::abs((u-x)*(b-y)-(a-x)*(v-y))<1e-15)return;
   FilledTriangle source{{m.a*x+m.c*y+m.x,m.b*x+m.d*y+m.y,m.a*u+m.c*v+m.x,m.b*u+m.d*v+m.y,m.a*a+m.c*b+m.x,m.b*a+m.d*b+m.y},ink,textFill};
   for(double n:source.p)if(!std::isfinite(n)||std::abs(n)>1e15){skipped["invalid_fill"]++;return;}
-  if(capture){capture->fills.push_back(source);checkTemplate();return;}
+  if(capture){if(captureBudget.accept<FilledTriangle>())capture->fills.push_back(source);return;}
   if(activeClips.empty()){
-   
+
    source.order=++order;fills.push_back(source);return;
   }
   std::vector<ClipPolygon> pieces{{{source.p[0],source.p[1]},{source.p[2],source.p[3]},{source.p[4],source.p[5]}}};
   for(auto& clip:activeClips){std::vector<ClipPolygon> next;for(auto& p:pieces){auto clipped=clip.fill(p);next.insert(next.end(),clipped.begin(),clipped.end());}pieces=std::move(next);if(pieces.empty())return;}
   for(auto& p:pieces)for(size_t i=2;i<p.size();i++){
    if(std::abs(clipCross(p[0],p[i-1],p[i]))<1e-15)continue;
-   
+
    fills.push_back({{p[0].x,p[0].y,p[i-1].x,p[i-1].y,p[i].x,p[i].y},ink,textFill,++order});
   }
  }
  void hatch(Dwg_Entity_HATCH* p,Mat m){
   if(!validExtrusion(p->extrusion)||!p->paths||p->num_paths>10000||p->style>2){skipped["HATCH_special"]++;return;}m=projectedOcs(m,p->extrusion,p->elevation);
+  auto emitFace=[&](double x,double y,double u,double v,double a,double b){triangle(m,x,y,u,v,a,b);};
+  auto emitEdge=[&](double x,double y,double u,double v){line(m,x,y,u,v);};
+  const bool nested=stack.size()>2;
+  if(nested)if(auto mesh=hatchReuse.find(p)){mesh->replay(emitFace,emitEdge);return;}
   std::vector<Edge2> edges;
   // A valid hatch may combine many individually bounded loops/curve samples.
   // Keep all boundary edges; the isolated decoder's adaptive memory watchdog
@@ -169,7 +247,13 @@ struct Scene {
   for(unsigned i:paths){auto& path=p->paths[i];if(path.num_segs_or_paths>100000){skipped["HATCH_invalid"]++;return;}
    if(path.flag&2){if(!path.polyline_paths)continue;for(unsigned j=0;j<path.num_segs_or_paths;j++){auto& a=path.polyline_paths[j];auto& b=path.polyline_paths[(j+1)%path.num_segs_or_paths];double bulge=a.bulge,x=a.point.x,y=a.point.y,u=b.point.x,v=b.point.y;
     if(std::abs(bulge)<1e-10)add(x,y,u,v);else{double k=(1-bulge*bulge)/(4*bulge),cx=(x+u)/2-(v-y)*k,cy=(y+v)/2+(u-x)*k,r=hypot(x-cx,y-cy);curve(cx,cy,r,0,0,r,atan2(y-cy,x-cx),4*atan(bulge));}
-   }}else{if(!path.segs)continue;for(unsigned j=0;j<path.num_segs_or_paths;j++){auto& e=path.segs[j];if(e.curve_type==1)add(e.first_endpoint.x,e.first_endpoint.y,e.second_endpoint.x,e.second_endpoint.y);else if(e.curve_type==2||e.curve_type==3){double sweep=e.end_angle-e.start_angle;if(e.is_ccw&&sweep<=0)sweep+=2*M_PI;if(!e.is_ccw&&sweep>=0)sweep-=2*M_PI;double ux=e.curve_type==2?e.radius:e.endpoint.x,uy=e.curve_type==2?0:e.endpoint.y,ratio=e.curve_type==2?1:e.minor_major_ratio;curve(e.center.x,e.center.y,ux,uy,-uy*ratio,ux*ratio,e.start_angle,sweep);}else if(e.curve_type==4){
+   }}else{if(!path.segs)continue;for(unsigned j=0;j<path.num_segs_or_paths;j++){auto& e=path.segs[j];if(e.curve_type==1)add(e.first_endpoint.x,e.first_endpoint.y,e.second_endpoint.x,e.second_endpoint.y);else if(e.curve_type==2||e.curve_type==3){
+     // HATCH angles advance in the edge's own direction. A clockwise
+     // boundary mirrors both parameters, including arcs crossing zero.
+     double start=e.start_angle, sweep=e.end_angle-start;
+     if(sweep<=0 && sweep>-2*M_PI) sweep+=2*M_PI;
+     if(!e.is_ccw){start=-start;sweep=-sweep;}
+     double ux=e.curve_type==2?e.radius:e.endpoint.x,uy=e.curve_type==2?0:e.endpoint.y,ratio=e.curve_type==2?1:e.minor_major_ratio;curve(e.center.x,e.center.y,ux,uy,-uy*ratio,ux*ratio,start,sweep);}else if(e.curve_type==4){
  std::vector<SplinePoint> cp;std::vector<double> knots;int degree=e.degree;
  if(e.control_points&&e.knots&&e.num_control_points<=100000&&e.num_knots==e.num_control_points+degree+1){for(unsigned k=0;k<e.num_control_points;k++)cp.push_back({e.control_points[k].point.x,e.control_points[k].point.y,e.is_rational?e.control_points[k].weight:1});knots.assign(e.knots,e.knots+e.num_knots);}
  else if(e.fitpts&&e.num_fitpts<=128){std::vector<SplinePoint> fit;for(unsigned k=0;k<e.num_fitpts;k++)fit.push_back({e.fitpts[k].x,e.fitpts[k].y,1});interpolateSpline(fit,degree,knots,cp);}
@@ -178,11 +262,19 @@ struct Scene {
  }else{skipped["HATCH_unknown_boundary"]++;return;}}}
   }
   if(edges.empty())return;
-  if(p->is_solid_fill){fillPolygon(edges,[&](double x,double y,double u,double v,double a,double b){triangle(m,x,y,u,v,a,b);});for(auto e:edges)line(m,e.x,e.y,e.u,e.v);return;}
+  HatchReuse::Builder builder(hatchReuse,p,nested?templateBudget/8:0);
+  if(p->is_solid_fill){
+   fillPolygon(edges,[&](double x,double y,double u,double v,double a,double b){
+    builder.face({x,y,u,v,a,b});emitFace(x,y,u,v,a,b);
+   });
+   for(auto e:edges){builder.edge(e);emitEdge(e.x,e.y,e.u,e.v);}
+   builder.finish();return;
+  }
   if(!p->deflines||p->num_deflines>128){skipped["HATCH_pattern"]++;return;}
   for(unsigned i=0;i<p->num_deflines;i++)cadHatchPattern(edges,p->deflines[i],
-   [&](double x,double y,double u,double v){line(m,x,y,u,v);},
-   [&](const char* reason){skipped[reason]++;});
+   [&](double x,double y,double u,double v){builder.edge({x,y,u,v});emitEdge(x,y,u,v);},
+   [&](const char* reason){builder.cancel();skipped[reason]++;});
+  builder.finish();
  }
  void text(void* entity,const char* type,const char* field,Mat m,double x,double y,double height,double angle,double width,int ha,int va,double wrap=0,double fitSpan=0,const char* supplied=nullptr,BITCODE_H suppliedStyle=nullptr,bool frame=false,int background=0,uint32_t backgroundColor=0,double padding=.1){
   if(!std::isfinite(height)||height<=0||!std::isfinite(width)||width==0){skipped["invalid_text"]++;return;}
@@ -228,6 +320,7 @@ struct Scene {
   for(size_t i=4;i+5<length;i+=6){
    int color=(int)p[i+4];if(color!=runColor){flush();runColor=color;}
    ink=colorInk(color);if(capture||!activeClips.empty())line(t,p[i],p[i+1],p[i+2],p[i+3]);
+   if(captureBudget.full()){ink=inheritedInk;return;}
    if(!cached){if(p[i+5]!=0)outline.push_back({p[i],p[i+1],p[i+2],p[i+3]});else flush();}
   }
   flush();
@@ -261,20 +354,9 @@ struct Scene {
   double span=fit?hypot(dx,dy):0;double angle=span>1e-12?atan2(dy,dx):p->rotation;
   text(p,type,field,m,at.x,at.y,p->height,angle,p->width_factor?p->width_factor:1,ha,va,0,span,overrideText,p->style);
  }
- uint32_t resolve(const Dwg_Color& c,uint32_t layer,uint32_t blockColor,bool followBook=true){
-  if(followBook&&(c.flag&0x40)&&c.handle){auto o=dwg_ref_object(dwg,c.handle);if(o&&o->fixedtype==DWG_TYPE_DBCOLOR)return resolve(o->tio.object->tio.DBCOLOR->color,layer,blockColor,false);}
-  if(c.flag&0x80)return c.rgb&0xffffff; // ENC explicit RGB, including black.
-  if(c.method==DWG_COLOR_METHOD_ACI)return c.rgb&0xffffff; // Library CMC wire method 0xc2.
-  if(c.method==DWG_COLOR_METHOD_BYLAYER)return layer;
-  if(c.method==DWG_COLOR_METHOD_BYBLOCK)return blockColor;
-  // Wire method 0xc3 stores an ACI index, despite LibreDWG's enum name.
-  // bit_read_CMC recalculates c.index from RGB, so use the original low byte.
-  if(c.method==DWG_COLOR_METHOD_TRUECOLOR){auto index=c.rgb&0xffff;return index==256?layer:index==0?blockColor:index==7?0x1ffffff:dwg_rgb_palette_index(index);}
-  if(c.method==DWG_COLOR_METHOD_FGCOLOR)return 0x1ffffff;
-  if(c.index==256)return layer;
-  if(c.index==0)return blockColor;
-  if(c.index==7)return 0x1ffffff; // ACI 7 follows the background; explicit white does not.
-  return dwg_rgb_palette_index(std::abs((int)c.index));
+ uint32_t resolve(const Dwg_Color& c,uint32_t layer,uint32_t blockColor){
+  const auto& color=placementBookColor(c,[&](BITCODE_H ref){return dwg_ref_object(dwg,ref);});
+  return placementColor(color,layer,blockColor,dwg_rgb_palette_index);
  }
  bool zeroLayer(Dwg_Object_LAYER* l){
   if(!l||!l->name)return false;
@@ -300,14 +382,14 @@ struct Scene {
   if(stack.size()>=32||!stack.insert(b->index).second){skipped["recursive_block"]++;return;}
   if(!orderLoaded){orderLoaded=true;for(unsigned n=0;n<dwg->num_objects;n++){auto& o=dwg->object[n];if(o.fixedtype!=DWG_TYPE_SORTENTSTABLE)continue;auto table=o.tio.object->tio.SORTENTSTABLE;if(!table->block_owner||!table->ents||!table->sort_ents||table->num_ents>dwg->num_objects)continue;auto& map=drawOrder[table->block_owner->absolute_ref];for(unsigned k=0;k<table->num_ents;k++)if(table->ents[k]&&table->sort_ents[k])map[table->ents[k]->absolute_ref]=table->sort_ents[k]->absolute_ref;}}
   auto walk=[&](Mat transform){auto foundOrder=drawOrder.find(b->handle.value);auto o=get_first_owned_entity(b);unsigned guard=0;
-   if(foundOrder==drawOrder.end()){while(o&&guard++<=dwg->num_objects){entity(o,transform,blockColor,inherited);o=get_next_owned_entity(b,o);}return;}
-   std::vector<Dwg_Object*> entities;while(o&&guard++<=dwg->num_objects){entities.push_back(o);o=get_next_owned_entity(b,o);}auto rank=[&](Dwg_Object* e){auto it=foundOrder->second.find(e->handle.value);return it==foundOrder->second.end()?e->handle.value:it->second;};std::stable_sort(entities.begin(),entities.end(),[&](auto a,auto b){return rank(a)<rank(b);});for(auto e:entities)entity(e,transform,blockColor,inherited);
+   if(foundOrder==drawOrder.end()){while(o&&guard++<=dwg->num_objects){entity(o,transform,blockColor,inherited);if(captureBudget.full())return;o=get_next_owned_entity(b,o);}return;}
+   std::vector<Dwg_Object*> entities;while(o&&guard++<=dwg->num_objects){entities.push_back(o);o=get_next_owned_entity(b,o);}auto rank=[&](Dwg_Object* e){auto it=foundOrder->second.find(e->handle.value);return it==foundOrder->second.end()?e->handle.value:it->second;};std::stable_sort(entities.begin(),entities.end(),[&](auto a,auto b){return rank(a)<rank(b);});for(auto e:entities){entity(e,transform,blockColor,inherited);if(captureBudget.full())return;}
   };
   const auto key=std::make_tuple(b->index,blockColor|(snapExcluded?(leaderCrossing?0x4000000u:0x2000000u):0u),(uintptr_t)inherited);
   auto found=templates.find(key);
   if(found!=templates.end()&&std::abs(m.e)<1e-12&&std::abs(m.f)<1e-12){
    templateHits++;replay(found->second,m);for(auto& p:found->second->skipped)skipped[p.first]+=p.second;
-  }else if(stack.size()>1&&!capture&&!uncachedTemplates.count(key)&&templateBytes<templateBudget&&std::abs(m.e)<1e-12&&std::abs(m.f)<1e-12){
+  }else if(stack.size()>1&&!capture&&!uncachedTemplates.count(key)&&templateBudget-templateBytes>=sizeof(Snap)&&std::abs(m.e)<1e-12&&std::abs(m.f)<1e-12){
    auto leaf=leafBlocks.find(b->index);
    if(leaf==leafBlocks.end()){
     bool value=true;auto o=get_first_owned_entity(b);unsigned guard=0;
@@ -316,9 +398,18 @@ struct Scene {
    }
    if(leaf->second){
     auto t=std::make_shared<BlockTemplate>();auto before=skipped;capture=t.get();
-    try{walk({});capture=nullptr;for(auto& p:skipped){int delta=p.second-before[p.first];if(delta)t->skipped[p.first]=delta;}
+    captureBudget.reset(templateBudget-templateBytes);
+    walk({});capture=nullptr;
+    if(!captureBudget.full()){
+     for(auto& p:skipped){int delta=p.second-before[p.first];if(delta)t->skipped[p.first]=delta;}
      templateBytes+=t->lines.size()*sizeof(CachedLine)+t->snaps.size()*sizeof(Snap)+t->fills.size()*sizeof(FilledTriangle);templates.emplace(key,t);replay(t,m);
-    }catch(const CacheFull&){capture=nullptr;skipped=before;uncachedTemplates.insert(key);walk(m);}
+    }else{
+     captureBudget.reset(0);
+     t.reset();
+     skipped=std::move(before);
+     uncachedTemplates.insert(key);
+     walk(m);
+    }
    }else walk(m);
   }else walk(m);
   stack.erase(b->index);
@@ -339,10 +430,10 @@ struct Scene {
   if(e->invisible){skipped["hidden_entity"]++;return;}
   auto lo=dwg_ref_object(dwg,e->layer);
   auto layer=lo&&lo->fixedtype==DWG_TYPE_LAYER?lo->tio.object->tio.LAYER:nullptr;
-  if(inherited&&zeroLayer(layer))layer=inherited;
+  layer=placementLayer(layer,inherited,inherited&&zeroLayer(layer));
   // Off/frozen layers and invisible INSERT parents never produce geometry,
   // fills or snap points; layer 0 inherits the containing INSERT layer above.
-  if(layer&&(layer->off||layer->frozen||layer->color.index<0)){skipped["hidden_layer"]++;return;}
+  if(placementHidden(layer)){skipped["hidden_layer"]++;return;}
   ink=resolve(e->color,layer?resolve(layer->color,0x1ffffff,0x1ffffff):0x1ffffff,blockColor);
   switch(o->fixedtype){
    case DWG_TYPE_OLE2FRAME:ole(e->tio.OLE2FRAME,m);break;
@@ -352,14 +443,32 @@ struct Scene {
    case DWG_TYPE__3DFACE:{auto p=e->tio._3DFACE;face(m,{p->corner1,p->corner2,p->corner3,p->corner4});break;}
    case DWG_TYPE_TRACE:{auto p=e->tio.TRACE;if(!validExtrusion(p->extrusion)){skipped["TRACE_invalid_extrusion"]++;break;}auto t=projectedOcs(m,p->extrusion,p->elevation);triangle(t,p->corner1.x,p->corner1.y,p->corner2.x,p->corner2.y,p->corner3.x,p->corner3.y);triangle(t,p->corner2.x,p->corner2.y,p->corner4.x,p->corner4.y,p->corner3.x,p->corner3.y);break;}
    case DWG_TYPE_POLYLINE_MESH:case DWG_TYPE_POLYLINE_PFACE:mesh(o,m);break;
-   case DWG_TYPE_SPLINE:{auto p=e->tio.SPLINE;int degree=p->degree;std::vector<double> knots;std::vector<SplinePoint> cp;
+   case DWG_TYPE_SPLINE:{
+    auto replayCurve=[&](const NestedSpline::Samples& mesh){
+     for(size_t j=0;j<mesh.count;j++)curveRun(m,32,[&](int i){return mesh.spans[j][i];});
+    };
+    const bool nested=stack.size()>2 && !capture;
+    if(nested)if(auto mesh=nestedSpline.find(o)){replayCurve(*mesh);break;}
+    auto p=e->tio.SPLINE;int degree=p->degree;std::vector<double> knots;std::vector<SplinePoint> cp;
     if(p->ctrl_pts&&p->knots&&p->num_ctrl_pts>degree&&degree>0&&degree<=15&&p->num_knots==p->num_ctrl_pts+degree+1&&p->num_ctrl_pts<100000){
      knots.assign(p->knots,p->knots+p->num_knots);for(unsigned i=0;i<p->num_ctrl_pts;i++)cp.push_back({p->ctrl_pts[i].x,p->ctrl_pts[i].y,p->weighted?p->ctrl_pts[i].w:1});
     }else if(p->fit_pts){std::vector<SplinePoint> fit;for(unsigned i=0;i<p->num_fit_pts;i++)fit.push_back({p->fit_pts[i].x,p->fit_pts[i].y,1});SplinePoint start{p->beg_tan_vec.x,p->beg_tan_vec.y},end{p->end_tan_vec.x,p->end_tan_vec.y};if(!cadFit(fit,[&](auto a,auto b){line(m,a.x,a.y,b.x,b.y);},&start,&end))skipped["SPLINE_invalid_fit"]++;break;
     }else{skipped["SPLINE_invalid"]++;break;}
     if(!std::all_of(cp.begin(),cp.end(),[](auto p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.w)&&p.w>0;})){skipped["SPLINE_invalid_control"]++;break;}
     if(!std::is_sorted(knots.begin(),knots.end())||!std::all_of(knots.begin(),knots.end(),[](double v){return std::isfinite(v);})){skipped["SPLINE_invalid_knots"]++;break;}
-    for(size_t j=degree;j<cp.size();j++){double a=knots[j],b=knots[j+1];if(b<=a)continue;auto prev=splineAt(a,degree,knots,cp);for(int i=1;i<=32;i++){auto next=splineAt(a+(b-a)*i/32,degree,knots,cp);line(m,prev.x,prev.y,next.x,next.y);prev=next;}}break;
+    auto sample=[&](size_t j,int i){
+     double a=knots[j],b=knots[j+1];
+     return splineAt(i?a+(b-a)*i/32:a,degree,knots,cp,int(j));
+    };
+    if(nested && nestedSpline.repeated(o->index)){
+     const size_t budget=std::min<size_t>(4*1024*1024,templateBudget/32);
+     if(auto mesh=nestedSpline.prepare(o,budget,degree,cp.size(),knots,sample)){
+      replayCurve(*mesh);break;
+     }
+    }
+    for(size_t j=degree;j<cp.size();j++)if(knots[j+1]>knots[j])
+     curveRun(m,32,[&](int i){return sample(j,i);});
+    break;
    }
    case DWG_TYPE_MLINE:mline(e->tio.MLINE,m,blockColor);break;
    case DWG_TYPE_ATTDEF:{auto p=e->tio.ATTDEF;if(!(p->flags&2)||(p->flags&1))break;singleText(p,"ATTDEF","default_value",m);break;}
@@ -367,7 +476,14 @@ struct Scene {
    case DWG_TYPE_REGION:case DWG_TYPE__3DSOLID:case DWG_TYPE_BODY:solidWires(e->tio._3DSOLID,m);break;
    case DWG_TYPE_PROXY_ENTITY:{auto p=e->tio.PROXY_ENTITY;proxy(p->proxy_data,p->proxy_data_size,m,layer,blockColor,p);break;}
    case DWG_TYPE_WIPEOUT:wipeout(e->tio.WIPEOUT,m);break;
-   case DWG_TYPE_HATCH:hatch(e->tio.HATCH,m);break;
+   case DWG_TYPE_HATCH:{
+    const size_t before=segments;
+    hatch(e->tio.HATCH,m);
+    ++hatchCount;
+    hatchLines+=segments-before;
+    if(!e->tio.HATCH->is_solid_fill)patternLines+=segments-before;
+    break;
+   }
    case DWG_TYPE_SOLID:{auto p=e->tio.SOLID;if(!validExtrusion(p->extrusion)){skipped["SOLID_invalid_extrusion"]++;break;}m=projectedOcs(m,p->extrusion,p->elevation);triangle(m,p->corner1.x,p->corner1.y,p->corner2.x,p->corner2.y,p->corner3.x,p->corner3.y);triangle(m,p->corner2.x,p->corner2.y,p->corner4.x,p->corner4.y,p->corner3.x,p->corner3.y);line(m,p->corner1.x,p->corner1.y,p->corner2.x,p->corner2.y);line(m,p->corner3.x,p->corner3.y,p->corner4.x,p->corner4.y);break;}
    case DWG_TYPE_POINT:snap(m,e->tio.POINT->x,e->tio.POINT->y,7);break;
    case DWG_TYPE_TEXT:{auto p=e->tio.TEXT;singleText(p,"TEXT","text_value",m);break;}
@@ -377,11 +493,11 @@ struct Scene {
     auto b=dwg_ref_object(dwg,p->block);
     if(b)block(b,m,ink,layer);else skipped["dimension_without_display_block"]++;break;
    }
-   case DWG_TYPE_ELLIPSE:{auto p=e->tio.ELLIPSE;snap(m,p->center.x,p->center.y,2);if(!validExtrusion(p->extrusion)){skipped["ELLIPSE_invalid_extrusion"]++;break;}double a=p->start_angle,sweep=p->end_angle-a;if(sweep<=0)sweep+=2*M_PI;auto normal=normalized({p->extrusion.x,p->extrusion.y,p->extrusion.z});auto minor=cross(normal,{p->sm_axis.x,p->sm_axis.y,p->sm_axis.z});double ux=p->sm_axis.x,uy=p->sm_axis.y,vx=minor.x*p->axis_ratio,vy=minor.y*p->axis_ratio;int n=std::clamp((int)floor(sweep/(M_PI/90)),1,512);for(int i=0;i<n;i++){double t=a+sweep*i/n,z=a+sweep*(i+1)/n;line(m,p->center.x+ux*cos(t)+vx*sin(t),p->center.y+uy*cos(t)+vy*sin(t),p->center.x+ux*cos(z)+vx*sin(z),p->center.y+uy*cos(z)+vy*sin(z));}break;}
+   case DWG_TYPE_ELLIPSE:{auto p=e->tio.ELLIPSE;snap(m,p->center.x,p->center.y,2);if(!validExtrusion(p->extrusion)){skipped["ELLIPSE_invalid_extrusion"]++;break;}double a=p->start_angle,sweep=p->end_angle-a;if(sweep<=0)sweep+=2*M_PI;auto normal=normalized({p->extrusion.x,p->extrusion.y,p->extrusion.z});auto minor=cross(normal,{p->sm_axis.x,p->sm_axis.y,p->sm_axis.z});double ux=p->sm_axis.x,uy=p->sm_axis.y,vx=minor.x*p->axis_ratio,vy=minor.y*p->axis_ratio;int n=std::clamp((int)floor(sweep/(M_PI/90)),1,512);curveRun(m,n,[&](int i){double t=a+sweep*i/n;return ArcDirections::Point{p->center.x+ux*cos(t)+vx*sin(t),p->center.y+uy*cos(t)+vy*sin(t)};});break;}
    case DWG_TYPE_LINE:{auto p=e->tio.LINE;straight3(m,p->start,p->end);break;}
    case DWG_TYPE_CIRCLE:{auto p=e->tio.CIRCLE;if(!validExtrusion(p->extrusion)){skipped["CIRCLE_invalid_extrusion"]++;break;}m=projectedOcs(m,p->extrusion,p->center.z);arc(m,p->center.x,p->center.y,p->radius,0,2*M_PI);break;}
    case DWG_TYPE_ARC:{auto p=e->tio.ARC;if(!validExtrusion(p->extrusion)){skipped["ARC_invalid_extrusion"]++;break;}m=projectedOcs(m,p->extrusion,p->center.z);double s=p->end_angle-p->start_angle;if(s<=0)s+=2*M_PI;arc(m,p->center.x,p->center.y,p->radius,p->start_angle,s);break;}
-   case DWG_TYPE_LWPOLYLINE:{auto p=e->tio.LWPOLYLINE;auto normal=p->extrusion;if(!(p->flag&1))normal={0,0,1};if(!validExtrusion(normal)){skipped["LWPOLYLINE_invalid_extrusion"]++;break;}m=projectedOcs(m,normal,p->elevation);if(!p->points||p->num_points>4000000){skipped["invalid_polyline"]++;break;}polyCenter(m,p);for(unsigned i=0;i<p->num_points;i++){unsigned j=i+1;if(j==p->num_points){if(!(p->flag&512))break;j=0;}edge(m,p->points[i].x,p->points[i].y,p->points[j].x,p->points[j].y,p->bulges&&i<p->num_bulges?p->bulges[i]:0);}break;}
+   case DWG_TYPE_LWPOLYLINE:{auto p=e->tio.LWPOLYLINE;auto normal=p->extrusion;if(!(p->flag&1))normal={0,0,1};if(!validExtrusion(normal)){skipped["LWPOLYLINE_invalid_extrusion"]++;break;}m=projectedOcs(m,normal,p->elevation);if(!p->points||p->num_points>4000000){skipped["invalid_polyline"]++;break;}polyCenter(m,p);for(unsigned i=0;i<p->num_points&&!captureBudget.full();i++){unsigned j=i+1;if(j==p->num_points){if(!(p->flag&512))break;j=0;}edge(m,p->points[i].x,p->points[i].y,p->points[j].x,p->points[j].y,p->bulges&&i<p->num_bulges?p->bulges[i]:0);}break;}
    case DWG_TYPE_POLYLINE_3D:{auto p=e->tio.POLYLINE_3D;auto v=get_first_owned_subentity(o);std::vector<BITCODE_3BD> vs;unsigned guard=0;while(v&&guard++<=dwg->num_objects){if(v->fixedtype==DWG_TYPE_VERTEX_3D)vs.push_back(v->tio.entity->tio.VERTEX_3D->point);v=get_next_owned_subentity(o,v);}for(size_t i=0;i<vs.size();i++){size_t j=i+1;if(j==vs.size()){if(!(p->flag&1))break;j=0;}straight3(m,vs[i],vs[j]);}break;}
    case DWG_TYPE_POLYLINE_2D:{auto p=e->tio.POLYLINE_2D;if(!validExtrusion(p->extrusion)){skipped["POLYLINE_2D_invalid_extrusion"]++;break;}m=projectedOcs(m,p->extrusion,p->elevation);auto v=get_first_owned_subentity(o);std::vector<Dwg_Entity_VERTEX_2D*> vs;unsigned guard=0;while(v&&guard++<=dwg->num_objects){if(v->fixedtype==DWG_TYPE_VERTEX_2D)vs.push_back(v->tio.entity->tio.VERTEX_2D);v=get_next_owned_subentity(o,v);}double gx,gy;if((p->flag&1)&&cadPolylineCenter(vs.size(),[&](size_t i){return vs[i]->point;},[&](size_t i){return vs[i]->bulge;},gx,gy))snap(m,gx,gy,6);for(size_t i=0;i<vs.size();i++){size_t j=i+1;if(j==vs.size()){if(!(p->flag&1))break;j=0;}edge(m,vs[i]->point.x,vs[i]->point.y,vs[j]->point.x,vs[j]->point.y,vs[i]->bulge);}break;}
    case DWG_TYPE_INSERT:{auto p=e->tio.INSERT;if(!validExtrusion(p->extrusion)){skipped["INSERT_invalid_extrusion"]++;break;}auto parent=m;auto b=dwg_ref_object(dwg,p->block_header);if(!b||b->fixedtype!=DWG_TYPE_BLOCK_HEADER){skipped["missing_block"]++;break;}auto base=b->tio.object->tio.BLOCK_HEADER->base_pt;m=projectedOcs(m,p->extrusion,p->ins_pt.z-base.z*p->scale.z);double c=cos(p->rotation),s=sin(p->rotation);Mat t{c*p->scale.x,s*p->scale.x,-s*p->scale.y,c*p->scale.y,p->ins_pt.x,p->ins_pt.y};t.i=p->scale.z;t.x-=t.a*base.x+t.c*base.y;t.y-=t.b*base.x+t.d*base.y;const bool clipped=pushClip(o->handle.value,mul(m,t));block(b,mul(m,t),ink,layer);if(p->has_attribs){auto a=get_first_owned_subentity(o);unsigned guard=0;while(a&&guard++<=dwg->num_objects){entity(a,parent,blockColor,inherited);a=get_next_owned_subentity(o,a);}}if(clipped)activeClips.pop_back();break;}
@@ -402,18 +518,48 @@ std::string cadDecode(CadEngineHost& host,const char* in,const char* out,int64_t
   auto cpuMicros=[](const rusage& r){return int64_t(r.ru_utime.tv_sec+r.ru_stime.tv_sec)*1000000+r.ru_utime.tv_usec+r.ru_stime.tv_usec;};
   const auto readerCpuMs=(cpuMicros(readerEnd)-cpuMicros(readerStart))/1000;
   if(error>=DWG_ERR_CRITICAL)throw std::runtime_error("DWG decode failed: "+std::to_string(error));
-  stage("geometry");std::vector<char> spoolBuffer(1024*1024);Scene scene{};scene.host=&host;scene.oleImageBudget=std::max<int64_t>(0,sceneBytes)/4;scene.fills.open(std::string(out)+".fillspool");scene.maxSegments=(INT32_MAX-8)/24;scene.templateBudget=host.templateCacheBytes(std::max<int64_t>(0,sceneBytes)/8);scene.dwg=&dwg;
-  scene.spool.rdbuf()->pubsetbuf(spoolBuffer.data(),spoolBuffer.size());
-  scene.spool.open(raw,std::ios::binary);if(!scene.spool)throw std::runtime_error("Cannot create temporary geometry");scene.block(dwg_model_space_object(&dwg),{});
-  CadMaskIndex instanceMasks(scene.masks);std::vector<BlockInstance> shared;
-  for(auto& instance:scene.instances){
-   if(instanceMasks.candidates(instance.l,instance.b,instance.r,instance.t,instance.order).empty())shared.push_back(instance);
-   else {scene.order=instance.order;for(auto l:instance.mesh->lines){scene.ink=l.color;scene.line(instance.m,l.x,l.y,l.u,l.v);}instance.sharedLines=false;instance.sharedFills=false;shared.push_back(instance);}
+  stage("geometry");Scene scene{};scene.host=&host;scene.oleImageBudget=std::max<int64_t>(0,sceneBytes)/4;scene.fills.open(std::string(out)+".fillspool");scene.maxSegments=(INT32_MAX-8)/24;scene.templateBudget=host.templateCacheBytes(std::max<int64_t>(0,sceneBytes)/8);scene.dwg=&dwg;
+
+  // The broker uses the same storage class for both private scratch streams.
+  // Reserve predictive coding for RAM-backed opens.
+  const bool compactLines=scene.fills.memoryBacked();
+  scene.packedLines.setCompact(compactLines);
+  scene.spool.open(raw,std::ios::binary);if(!scene.spool)throw std::runtime_error("Cannot create temporary geometry");
+  auto* model=dwg_model_space_object(&dwg);
+#ifdef __ANDROID__
+  // This read-only traversal uses the resolved entity handles and object_map.
+  // Only discard the bulk resolution vector after all reader workers joined.
+  // Never free its elements, or touch a reader that still needs resolution.
+  if(model && !dwg.dirty_refs && !dwg.object_ordered_ref && dwg.object_ref &&
+     dwg.num_object_refs>=131072 && cg_arena_owns(dwg.object_ref)){
+    const size_t bytes=size_t(dwg.num_object_refs)*sizeof(*dwg.object_ref);
+    cg_free(dwg.object_ref);
+    dwg.object_ref=nullptr;
+    dwg.num_object_refs=0;
+    __android_log_print(ANDROID_LOG_INFO,"OccGeometry","resolvedVectorBytes=%zu",bytes);
   }
-  scene.instances=std::move(shared);scene.spool.close();auto traversed=Clock::now();
+#endif
+  scene.block(model,{});
+  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","nestedHatchHits=%zu",scene.hatchReuse.hits);
+  __android_log_print(ANDROID_LOG_INFO,"OccNest","splineHits=%zu segments=%zu bytes=%zu",
+    scene.nestedSpline.hits,scene.nestedSpline.reusedSegments,scene.nestedSpline.bytes());
+  scene.nestedSpline.clear();
+  scene.hatchReuse.clear();
+  CadMaskIndex maskIndex(scene.masks);
+  for(auto& instance:scene.instances){
+   if(!maskIndex.intersects(instance.l,instance.b,instance.r,instance.t,instance.order))continue;
+   scene.order=instance.order;
+   for(const auto& l:instance.mesh->lines){scene.ink=l.color;scene.line(instance.m,l.x,l.y,l.u,l.v);}
+   instance.sharedLines=false;
+   instance.sharedFills=false;
+  }
+  scene.packedLines.flush();
+  scene.spool.close();
+  if(!scene.spool)throw std::runtime_error("Temporary geometry close failed");
+  auto traversed=Clock::now();
+  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","spoolBytes=%llu fillBytes=%llu",(unsigned long long)scene.packedLines.bytes(),(unsigned long long)scene.fills.bytes());
   __android_log_print(ANDROID_LOG_INFO,"OpenCadCloudStage","rawLines=%zu rawFills=%zu visited=%u bounds=%g,%g,%g,%g",scene.segments,scene.fills.size(),scene.visited,scene.minx,scene.miny,scene.maxx,scene.maxy);
   if(scene.segments==0&&scene.instances.empty()&&scene.fills.size()==0&&scene.oleImages.empty())throw std::runtime_error("No supported model-space geometry (prototype subset)");
-  CadMaskIndex maskIndex(scene.masks);
   if(scene.segments==0&&!scene.instances.empty()){scene.minx=scene.instances[0].l;scene.miny=scene.instances[0].b;scene.maxx=scene.instances[0].r;scene.maxy=scene.instances[0].t;}
   for(auto& i:scene.instances){scene.minx=std::min(scene.minx,i.l);scene.miny=std::min(scene.miny,i.b);scene.maxx=std::max(scene.maxx,i.r);scene.maxy=std::max(scene.maxy,i.t);}
   for(auto& image:scene.oleImages)for(auto& poly:image.polygons)for(auto p:poly){scene.minx=std::min(scene.minx,p.x);scene.miny=std::min(scene.miny,p.y);scene.maxx=std::max(scene.maxx,p.x);scene.maxy=std::max(scene.maxy,p.y);}
@@ -434,24 +580,83 @@ std::string cadDecode(CadEngineHost& host,const char* in,const char* out,int64_t
   // millions of cold CAD fields solely to free them. This decoder process exits
   // after delivering its result and never reuses the invalidated Dwg_Data.
   const auto templateCount=scene.templates.size();const auto templateHits=scene.templateHits;const auto textTemplateHits=scene.textTemplateHits;scene.textTemplates.clear();scene.textMeshes.clear();scene.templates.clear();scene.leafBlocks.clear();const auto units=dwg.header_vars.INSUNITS;const auto arenaBytes=cg_arena_bytes();const auto spilledBytes=cg_arena_spilled();cg_arena_end();dwg={};scene.dwg=nullptr;auto released=Clock::now();stage("cache");
-  DirectSections sections(out,cx,cy,scale);
+  // Only copied geometry crosses worker boundaries after reader teardown.
+  const bool pipeline=parallel && scene.segments>=262144 && sceneBytes>=64*1024*1024 &&
+      std::thread::hardware_concurrency()>=2;
+  DirectSections sections(out,cx,cy,scale,pipeline);
   double left=INFINITY,bottom=INFINITY,right=-INFINITY,top=-INFINITY;
   auto include=[&](double x,double y){left=std::min(left,x);bottom=std::min(bottom,y);right=std::max(right,x);top=std::max(top,y);};
   for(auto& i:scene.instances)if(i.sharedLines||i.sharedFills){include(i.l,i.b);include(i.r,i.t);}
   for(auto& image:scene.oleImages)for(auto& poly:image.polygons)for(auto& part:maskIndex.fill(poly,image.order))for(auto p:part)include(p.x,p.y);
-  size_t emitted=0;std::vector<char> readBuffer(1024*1024);std::ifstream inputGeometry;inputGeometry.rdbuf()->pubsetbuf(readBuffer.data(),readBuffer.size());inputGeometry.open(raw,std::ios::binary);
-  std::vector<RawLine> rows(8192);
+  size_t emitted=0;std::unique_ptr<FILE,decltype(&std::fclose)> inputGeometry(std::fopen(raw.c_str(),"rb"),std::fclose);
+  if(!inputGeometry)throw std::runtime_error("Temporary geometry open failed");
+#ifdef __ANDROID__
+  line_spool::ReclaimPrefix reclaim(inputGeometry.get());
+#endif
+  // Keep mask clipping on the producer. One ordered consumer owns preview
+  // deduplication and feeds the existing tile writer without reordering edges.
+  using VisibleLine=DirectSections::NormalizedLine;
+  auto queueLine=[&](const VisibleLine& line){sections.line(line);};
+  const bool splitLines=pipeline && sceneBytes>=128LL*1024*1024 &&
+      scene.segments>=1048576 && std::thread::hardware_concurrency()>=4;
+  OrderedBatch<VisibleLine,decltype(queueLine)> visible(splitLines,queueLine);
+  line_spool::Reader packedReader(compactLines);
+  std::vector<RawLine> rows(line_spool::rows);
   for(size_t base=0;base<scene.segments;base+=rows.size()){
-   auto count=std::min(rows.size(),scene.segments-base);inputGeometry.read((char*)rows.data(),count*sizeof(RawLine));if(!inputGeometry)throw std::runtime_error("Temporary geometry read failed");
+   auto count=std::min(rows.size(),scene.segments-base);packedReader.read(inputGeometry.get(),rows.data(),count);
+#ifdef __ANDROID__
+   reclaim.advance(packedReader.consumed());
+#endif
    for(size_t i=0;i<count;i++){auto& row=rows[i];auto& q=row.p;
-    auto emit=[&](Edge2 e){sections.line(e.x,e.y,e.u,e.v,row.ink);include(e.x,e.y);include(e.u,e.v);emitted++;};
+    auto emit=[&](Edge2 e){visible.push(sections.normalize(e.x,e.y,e.u,e.v,row.ink));include(e.x,e.y);include(e.u,e.v);emitted++;};
     if(!maskIndex.intersects(std::min(q[0],q[2]),std::min(q[1],q[3]),std::max(q[0],q[2]),std::max(q[1],q[3]),row.order))emit({q[0],q[1],q[2],q[3]});
     else for(auto e:maskIndex.line({q[0],q[1],q[2],q[3]},row.order))emit(e);
    }
-  }inputGeometry.close();std::remove(raw.c_str());auto normalized=Clock::now();auto snapped=normalized;
-  uint64_t fillCount=0,sharedFillCount=0;
+  }
+#ifdef __ANDROID__
+  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","reclaimedBytes=%llu",(unsigned long long)reclaim.bytes());
+#endif
+  visible.finish();
+  sections.finishLines();
+  inputGeometry.reset();std::remove(raw.c_str());auto normalized=Clock::now();auto snapped=normalized;
+  auto writeSnaps=[&](){
+   scene.snaps.erase(std::remove_if(scene.snaps.begin(),scene.snaps.end(),[&](auto p){return maskIndex.hides({p.x,p.y},p.order);}),scene.snaps.end());
+   std::sort(scene.snaps.begin(),scene.snaps.end(),[](const Snap& a,const Snap& b){return a.x!=b.x?a.x<b.x:(a.y!=b.y?a.y<b.y:a.kind<b.kind);});
+   scene.snaps.erase(std::unique(scene.snaps.begin(),scene.snaps.end(),[](const Snap& a,const Snap& b){return a.x==b.x&&a.y==b.y&&a.kind==b.kind;}),scene.snaps.end());
+   struct SnapRecord { float x,y; int32_t kind; };
+   static_assert(sizeof(SnapRecord)==12);
+   std::ofstream sf(std::string(out)+".snap",std::ios::binary);
+   std::array<SnapRecord,1024> records;
+   size_t used=0;
+   auto flush=[&]{
+    sf.write(reinterpret_cast<const char*>(records.data()),used*sizeof(SnapRecord));
+    if(!sf)throw std::runtime_error("Snap write failed");
+    used=0;
+   };
+   for(const auto& p:scene.snaps){
+    records[used++]={float((p.x-cx)/scale),float((p.y-cy)/scale),int32_t(p.kind)};
+    if(used==records.size())flush();
+   }
+   if(used)flush();
+   sf.close();
+   if(!sf)throw std::runtime_error("Snap close failed");
+  };
+  // Respect the available scene budget and reserve two slots for snaps and sections.
+  const unsigned cores=std::max(1u,std::thread::hardware_concurrency());
+  const unsigned workers=parallel?std::min(cores,sceneBytes>=256LL*1024*1024?4u:sceneBytes>=96LL*1024*1024?3u:sceneBytes>=32LL*1024*1024?2u:1u):1u;
+  auto writeBlocks=[&](){writeBlockInstances(std::string(out)+".blocks",scene.instances,cx,cy,scale,workers>=4);};
+  // With a saved viewport the final transform is already known. Once the
+  // line scratch is released, overlap independent snap and mesh output with
+  // ordered fills. Neither worker touches the reader or the fill stream.
+  const unsigned prepareThreads=std::min(3u,workers);
+  std::future<void> snapsJob,blocksJob;
+  if(savedView && !compactLines && prepareThreads>=2){
+   if(prepareThreads==3)snapsJob=std::async(std::launch::async,writeSnaps);
+   blocksJob=std::async(std::launch::async,writeBlocks);
+  }
+  uint64_t fillCount=0,sharedFillCount=0,textFaces=0;
   auto fill=[&](const FilledTriangle& f){
-   auto emit=[&](ClipPoint a,ClipPoint b,ClipPoint c){if(std::abs(clipCross(a,b,c))<1e-15)return;double p[]{a.x,a.y,b.x,b.y,c.x,c.y};sections.triangle(p,f.ink);include(a.x,a.y);include(b.x,b.y);include(c.x,c.y);fillCount++;};
+   auto emit=[&](ClipPoint a,ClipPoint b,ClipPoint c){if(std::abs(clipCross(a,b,c))<1e-15)return;double p[]{a.x,a.y,b.x,b.y,c.x,c.y};textFaces+=f.text;sections.triangle(p,f.ink);include(a.x,a.y);include(b.x,b.y);include(c.x,c.y);fillCount++;};
    auto& p=f.p;
    if(!maskIndex.intersects(std::min({p[0],p[2],p[4]}),std::min({p[1],p[3],p[5]}),std::max({p[0],p[2],p[4]}),std::max({p[1],p[3],p[5]}),f.order))emit({p[0],p[1]},{p[2],p[3]},{p[4],p[5]});
    else for(auto& poly:maskIndex.fill({{p[0],p[1]},{p[2],p[3]},{p[4],p[5]}},f.order))for(size_t k=2;k<poly.size();k++)emit(poly[0],poly[k-1],poly[k]);
@@ -459,37 +664,28 @@ std::string cadDecode(CadEngineHost& host,const char* in,const char* out,int64_t
   std::vector<size_t> fillInstances;for(size_t i=0;i<scene.instances.size();i++)if(!scene.instances[i].mesh->fills.empty())fillInstances.push_back(i);
   std::stable_sort(fillInstances.begin(),fillInstances.end(),[&](size_t a,size_t b){return scene.instances[a].fillOrder<scene.instances[b].fillOrder;});
   auto emitInstance=[&](size_t id){auto& i=scene.instances[id];
-   if(i.sharedFills&&std::abs(i.m.a*i.m.d-i.m.b*i.m.c)>1e-15){sections.instance(id);fillCount+=i.mesh->fills.size();sharedFillCount+=i.mesh->fills.size();}
+   if(i.sharedFills&&std::abs(i.m.a*i.m.d-i.m.b*i.m.c)>1e-15){for(const auto &face:i.mesh->fills)textFaces+=face.text;sections.instance(id);fillCount+=i.mesh->fills.size();sharedFillCount+=i.mesh->fills.size();}
    else{uint64_t order=i.fillOrder;for(auto f:i.mesh->fills){for(int k=0;k<3;k++){double x=f.p[k*2],y=f.p[k*2+1];f.p[k*2]=i.m.a*x+i.m.c*y+i.m.x;f.p[k*2+1]=i.m.b*x+i.m.d*y+i.m.y;}f.order=order++;fill(f);}}
   };
-  size_t next=0;for(auto& f:scene.fills){while(next<fillInstances.size()&&scene.instances[fillInstances[next]].fillOrder<f.order)emitInstance(fillInstances[next++]);fill(f);}while(next<fillInstances.size())emitInstance(fillInstances[next++]);
-  scene.fills.clear();auto filled=Clock::now();
-  if(std::isfinite(left)){cx=(left+right)/2;cy=(bottom+top)/2;scale=std::max({right-left,top-bottom,1e-9})/2;}
-  if(savedView){cx=viewX;cy=viewY;scale=viewScale;}
-  auto writeSnaps=[&](){
-  scene.snaps.erase(std::remove_if(scene.snaps.begin(),scene.snaps.end(),[&](auto p){return maskIndex.hides({p.x,p.y},p.order);}),scene.snaps.end());
-  std::sort(scene.snaps.begin(),scene.snaps.end(),[](const Snap& a,const Snap& b){return a.x!=b.x?a.x<b.x:(a.y!=b.y?a.y<b.y:a.kind<b.kind);});
-  scene.snaps.erase(std::unique(scene.snaps.begin(),scene.snaps.end(),[](const Snap& a,const Snap& b){return a.x==b.x&&a.y==b.y&&a.kind==b.kind;}),scene.snaps.end());
-  std::ofstream sf(std::string(out)+".snap",std::ios::binary);for(auto p:scene.snaps){float x=(p.x-cx)/scale,y=(p.y-cy)/scale;int32_t kind=p.kind;sf.write((char*)&x,4);sf.write((char*)&y,4);sf.write((char*)&kind,4);}if(!sf)throw std::runtime_error("Snap write failed");sf.close();
-  };
-  auto writeBlocks=[&](){writeBlockInstances(std::string(out)+".blocks",scene.instances,cx,cy,scale);};
-  // Disjoint inputs/output files; no reader, JNI, allocator or drawing-order
-  // state is shared by these workers. Commit the scene only after all succeed.
-  const unsigned prepareThreads=parallel?std::max(1u,std::min(3u,std::thread::hardware_concurrency())):1;
+  size_t next=0;scene.fills.consume([&](const FilledTriangle& f){while(next<fillInstances.size()&&scene.instances[fillInstances[next]].fillOrder<f.order)emitInstance(fillInstances[next++]);fill(f);});while(next<fillInstances.size())emitInstance(fillInstances[next++]);
+  auto filled=Clock::now();
+  if(!savedView && std::isfinite(left)){cx=(left+right)/2;cy=(bottom+top)/2;scale=std::max({right-left,top-bottom,1e-9})/2;}
+
   stage("tiles");
-  if(prepareThreads==3){
-   auto snapsJob=std::async(std::launch::async,writeSnaps);
-   auto blocksJob=std::async(std::launch::async,writeBlocks);
-   sections.finish(cx,cy,scale);snapsJob.get();blocksJob.get();
-  }else if(prepareThreads==2){
-   auto blocksJob=std::async(std::launch::async,writeBlocks);
-   writeSnaps();sections.finish(cx,cy,scale);blocksJob.get();
-  }else{writeSnaps();writeBlocks();sections.finish(cx,cy,scale);}
+  if(prepareThreads==3 && !snapsJob.valid())snapsJob=std::async(std::launch::async,writeSnaps);
+  if(prepareThreads>=2 && !blocksJob.valid())blocksJob=std::async(std::launch::async,writeBlocks);
+  if(!snapsJob.valid())writeSnaps();
+  if(!blocksJob.valid())writeBlocks();
+  sections.finish(cx,cy,scale);
+  if(snapsJob.valid())snapsJob.get();
+  if(blocksJob.valid())blocksJob.get();
   scene.writeOleImages(std::string(out)+".images",cx,cy,scale,maskIndex);
   uint64_t n=emitted*4,fn=fillCount*3;std::ofstream marker(out,std::ios::binary);int32_t zero=0;marker.write((char*)&zero,4);if(!marker)throw std::runtime_error("Cannot commit scene marker");marker.close();
   std::ostringstream scaleText;scaleText<<std::setprecision(17)<<scale;
   auto end=Clock::now();auto ms=[](auto a,auto b){return std::chrono::duration_cast<std::chrono::milliseconds>(b-a).count();};
   result="{\"readerCpuMs\":"+std::to_string(readerCpuMs)+",\"readerMajorFaults\":"+std::to_string(readerEnd.ru_majflt-readerStart.ru_majflt)+",\"readerMinorFaults\":"+std::to_string(readerEnd.ru_minflt-readerStart.ru_minflt)+",\"readerInputBlocks\":"+std::to_string(readerEnd.ru_inblock-readerStart.ru_inblock)+",\"savedWorkingView\":"+std::string(savedView?"true":"false")+",\"sharedBlockInstances\":"+std::to_string(scene.instances.size())+",\"sharedBlockSegments\":"+std::to_string([&](){size_t n=0;for(auto& i:scene.instances)if(i.sharedLines)n+=i.mesh->lines.size();return n;}())+",\"sharedFillTriangles\":"+std::to_string(sharedFillCount)+",\"readerArenaBytes\":"+std::to_string(arenaBytes)+",\"pagedReaderBytes\":"+std::to_string(cg_paged_bytes())+",\"maskCount\":"+std::to_string(scene.masks.size())+",\"clippedInserts\":"+std::to_string(scene.clippedInserts)+",\"textCacheHits\":"+std::to_string(textTemplateHits)+",\"fillTriangles\":"+std::to_string(fn/3)+",\"textOutlines\":"+std::to_string(scene.textCount)+",\"fontFallback\":"+(scene.textCount?std::string("true"):std::string("false"))+",\"blockTemplates\":"+std::to_string(templateCount)+",\"blockCacheHits\":"+std::to_string(templateHits)+",\"decodeMs\":"+std::to_string(ms(t,decoded))+",\"geometryMs\":"+std::to_string(ms(decoded,end))+",\"segments\":"+std::to_string(n/4)+",\"readerFlags\":"+std::to_string(error)+",\"traversalMs\":"+std::to_string(ms(decoded,traversed))+",\"releaseMs\":"+std::to_string(ms(traversed,released))+",\"normalizeMs\":"+std::to_string(ms(released,normalized))+",\"snapMs\":"+std::to_string(ms(normalized,snapped))+",\"fillMs\":"+std::to_string(ms(snapped,filled))+",\"tilesMs\":"+std::to_string(ms(filled,end))+",\"skipped\":{";
+  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","workerLimit=%u textFaces=%llu otherFaces=%llu",workers,(unsigned long long)textFaces,(unsigned long long)(fillCount-textFaces));
+  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","pipeline=%d hatches=%zu hatchLines=%zu patternLines=%zu rawLines=%zu",int(pipeline),scene.hatchCount,scene.hatchLines,scene.patternLines,scene.segments);
   bool first=true;for(auto& p:scene.skipped){if(!first)result+=",";first=false;result+="\""+p.first+"\":"+std::to_string(p.second);}result+="},\"modelScale\":"+scaleText.str()+",\"insunits\":"+std::to_string(units)+"}";
   bool nativeComplete=true;for(const auto& item:scene.skipped)if(item.second&&item.first!="hidden_entity"&&item.first!="hidden_layer")nativeComplete=false;
   std::ostringstream origin;origin<<",\"nativeComplete\":"<<(nativeComplete?"true":"false");origin<<std::setprecision(17)<<",\"modelOriginX\":"<<cx<<",\"modelOriginY\":"<<cy;result.pop_back();result+=origin.str();result+=",\"readerSpilledBytes\":"+std::to_string(spilledBytes)+",\"prepareThreads\":"+std::to_string(prepareThreads)+"}";

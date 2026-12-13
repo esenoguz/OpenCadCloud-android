@@ -37,8 +37,19 @@ object DecoderMemory {
         val consumed = (used - base).coerceAtLeast(0)
         // Reconstruct the pool before decoding: allocating RAM must not expand the budget.
         val pool = (available.coerceAtLeast(0) + consumed - reserve).coerceAtLeast(0)
-        val fraction = if (lowRam || total < 3500 * MB) .45 else .70
+        // Use the reconstructed pool so the reader does not ratchet its own limit down.
+        // Ramp from 60% at 25% headroom to 85% at 75%, preserving low-RAM protection.
+        val headroom = pool.toDouble() / total.coerceAtLeast(1)
+        val fraction = if (lowRam || total < 3500 * MB) .45
+            else (.60 + (headroom - .25) * .5).coerceIn(.60, .85)
         return ((base + pool * fraction) / MB).toLong().coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    fun gpuBytes(total: Long, available: Long, threshold: Long): Long {
+        val reserve = maxOf(512 * MB, threshold * 2)
+        val usable = (available - reserve).coerceAtLeast(0)
+        // Never allocate into the reserve, including when available memory is very low.
+        return minOf(total / 5, usable / 2, 768 * MB)
     }
 
     /** Allow mapped vertices, driver upload and GPU copy, plus snap/index workspace. */

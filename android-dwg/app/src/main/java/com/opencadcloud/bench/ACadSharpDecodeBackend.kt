@@ -10,7 +10,6 @@ internal object ACadSharpNative {
 /** Preview backend; the existing service enforces isolation, RSS and timeout stops. */
 internal class ACadSharpDecodeBackend : DecodeBackend {
     override val supportsSpill = false
-    override var onPreview: ((Double, Int) -> Unit)? = null
     @Volatile private var latestReaderBudget = Long.MAX_VALUE
     override fun readerBudget(bytes: Long) { latestReaderBudget = bytes.coerceAtLeast(0) }
     override fun installFileBroker() = ACadSharpNative.installFileBroker()

@@ -4,7 +4,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /** Immutable, painter-ordered packets. No geometry is simplified or discarded. */
-internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emptySet(), cancelled: () -> Boolean = { false }) {
+internal class ScenePackets(
+    val scene: RenderScene,
+    fillBarriers: Set<Int> = emptySet(),
+    private val splitPlacements: Boolean = true,
+    cancelled: () -> Boolean = { false },
+) {
     private val sourceFillBarriers = (fillBarriers + scene.imageFillBoundaries.orEmpty()).toSortedSet()
     sealed class OrderedCommand {
         data class Vector(val packet: Packet) : OrderedCommand()
@@ -73,7 +78,7 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
         // Spend the fixed duplication budget on the most commands per byte, not the first
         // fills in file order. The resulting commands themselves are never reordered.
         val costs = java.util.TreeMap<Int, Long>()
-        for (c in scene.renderFillCommands) if (c.instance >= 0) {
+        for (c in commands) if (c.instance >= 0) {
             val n = scene.blocks.fillMeshes[scene.blocks.placements[c.instance].mesh].limit() / 12
             if (n in 1..1536) costs[n] = (costs[n] ?: 0L) + n * 16L
         }
@@ -89,7 +94,7 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
         val fillTransforms =
             ByteBuffer.allocateDirect(
                     minOf(
-                            scene.renderFillCommands.count { it.instance >= 0 }.toLong() * 24,
+                            commands.count { it.instance >= 0 }.toLong() * 24,
                             (8L * 1024 * 1024 -
                                     scene.blocks.groups.values.sumOf { it.size.toLong() } * 24)
                                 .coerceAtLeast(0),
@@ -151,26 +156,41 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
         }
         val run = ArrayList<BlockPlacement>()
         var source = -1
+        var runVertices = 0
+        // Reuse one bounded scratch array. Copy packed XY/ink words in bulk
+        // before interleaving the palette id, preserving exact float bits.
+        var scratch = IntArray(0)
         fun flush() {
             if (run.isEmpty()) return
-            val vertices = run.sumOf { scene.blocks.fillMeshes[it.mesh].limit() / 12 }
+            val vertices = runVertices
             if (run.size > 1) {
                 val data = ByteBuffer.allocateDirect(vertices * 16).order(ByteOrder.nativeOrder())
                 val matrices = FloatArray(PALETTE_SIZE * 9)
+                if (scratch.size < vertices * 4) scratch = IntArray(vertices * 4)
+                var word = 0
                 var box: FrameCoverage? = null
                 run.forEachIndexed { index, p ->
                     p.matrix.copyInto(matrices, index * 9)
                     val mesh = scene.blocks.fillMeshes[p.mesh]
-                    for (at in 0 until mesh.limit() step 12) {
-                        data.putFloat(mesh.getFloat(at))
-                        data.putFloat(mesh.getFloat(at + 4))
-                        data.putInt(mesh.getInt(at + 8))
-                        data.putFloat(index.toFloat())
+                    val count = mesh.limit() / 12
+                    val base = word
+                    mesh.duplicate().order(mesh.order()).apply { position(0) }
+                        .asIntBuffer().get(scratch, base, count * 3)
+                    val palette = index.toFloat().toRawBits()
+                    // Expand backwards so unread vertices are never overwritten.
+                    for (i in count - 1 downTo 0) {
+                        val src = base + i * 3
+                        val dst = base + i * 4
+                        scratch[dst + 3] = palette
+                        scratch[dst + 2] = scratch[src + 2]
+                        scratch[dst + 1] = scratch[src + 1]
+                        scratch[dst] = scratch[src]
                     }
+                    word += count * 4
                     val pb = bounds(p.bounds, IDENTITY)
                     box = box?.union(pb) ?: pb
                 }
-                data.flip()
+                data.asIntBuffer().put(scratch, 0, word)
                 output.add(Packet(data, 0, vertices, 16, true, source--, IDENTITY, box!!, matrices))
                 batchBytes += vertices * 16
                 batchedCommands += run.size
@@ -191,6 +211,7 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
                 )
             }
             run.clear()
+            runVertices = 0
         }
         var segmentStart = 0
         var stamped = 0
@@ -230,7 +251,10 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
                 val n = mesh.limit() / 12
                 if (n == 0) continue
                 if (
-                    n > paletteVertexLimit &&
+                    // Even small consecutive copies can share one mesh and transform stream.
+                    (n > paletteVertexLimit || repeated.lastOrNull()?.mesh == p.mesh ||
+                        (commandIndex + 1 !in barriers && commands.getOrNull(commandIndex + 1)?.instance
+                            ?.takeIf { it >= 0 }?.let { scene.blocks.placements[it].mesh } == p.mesh)) &&
                         mesh.limit() <= GpuPageLayout.WHOLE_FILL_BYTES &&
                         fillTransforms.remaining() >= (repeated.size + 1) * 24
                 ) {
@@ -247,16 +271,17 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
                 if (
                     n <= paletteVertexLimit &&
                         batchBytes +
-                            (run.sumOf { scene.blocks.fillMeshes[it.mesh].limit() / 12 } + n) *
+                            (runVertices + n) *
                                 16 <= BATCH_BYTES
                 ) {
                     if (
                         run.size == PALETTE_SIZE ||
-                            run.sumOf { scene.blocks.fillMeshes[it.mesh].limit() / 12 } + n >
+                            runVertices + n >
                                 DrawRuns.PAGE_VERTICES
                     )
                         flush()
                     run.add(p)
+                    runVertices += n
                 } else {
                     flush()
                     output.add(
@@ -425,6 +450,20 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
         return size
     }
 
+    // Conservative upper bound for all three Vulkan command lists. One extra
+    // packet per page boundary, at worst one placement per block page.
+    private val canSplit by lazy(LazyThreadSafetyMode.NONE) {
+        fun cost(list: List<Packet>) = list.sumOf { p ->
+            if (p.transforms != null) p.instances.toLong()
+            else 2L + p.count / MAX_VERTICES + p.count / DrawRuns.PAGE_VERTICES
+        }
+        val blocks = scene.blocks.groups.entries.sumOf { (id, group) ->
+            val count = scene.blocks.meshes[id].limit() / 12
+            group.size.toLong() * ((count + 32765) / 32766)
+        }
+        blocks + cost(fills) + (lines.maxOfOrNull { cost(it) } ?: 0L) < 1_000_000 / 3
+    }
+
     private fun blockPackets(view: FrameCoverage): Sequence<Packet> = sequence {
         blockViews[view]?.let {
             yieldAll(it)
@@ -433,6 +472,9 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
         val result = ArrayList<Packet>()
         var size = 0L
         var retain = true
+        // Spend a bounded number of extra commands on expensive line meshes.
+        // Smaller placement groups allow offscreen copies to be culled.
+        var extraPages = if (splitPlacements && scene.blocks.groups.isNotEmpty() && canSplit) 1024 else 0
         // Match the legacy 1024-instance / 32766-vertex page ordering exactly.
         // Split instances *inside* each page, never pages inside each instance chunk.
         for ((meshId, group) in scene.blocks.groups) {
@@ -465,7 +507,14 @@ internal class ScenePackets(val scene: RenderScene, fillBarriers: Set<Int> = emp
             if (compact != null) size += compact.limit()
             for (windowStart in visible.indices step 1024) {
                 val window = visible.subList(windowStart, minOf(windowStart + 1024, visible.size))
-                val batchSize = (131040 / minOf(32766, count)).coerceIn(1, 128)
+                val pageSize = minOf(32766, count)
+                val defaultSize = (131040 / pageSize).coerceIn(1, 128)
+                val tighterSize = (16384 / pageSize).coerceIn(1, 128)
+                val extra = (window.size - 1) / tighterSize * ((count + 32765) / 32766)
+                val batchSize = if (extra in 1..extraPages && tighterSize < defaultSize) {
+                    extraPages -= extra
+                    tighterSize
+                } else defaultSize
                 val chunks = ArrayList<Packet>()
                 var at = 0
                 while (at < window.size) {

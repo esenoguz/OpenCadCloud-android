@@ -1,6 +1,7 @@
 // File capability bridge for Android's isolated UID decoder.
 // Renderer calls in the main process keep the ordinary libc implementation.
 #include <jni.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,16 @@
 namespace {
 JavaVM* vm = nullptr;
 jclass files = nullptr;
+#ifdef OCC_TRACK_STORAGE
+// One job per isolated process. A stream may flush on a tile worker or only
+// during close, well before the caller observes the generic stream failure.
+std::atomic<bool> storageFull{false};
+void recordWriteError() {
+    if (files && (errno == ENOSPC || errno == EDQUOT))
+        storageFull.store(true, std::memory_order_relaxed);
+}
+
+#endif
 jmethodID openMethod = nullptr, temporaryMethod = nullptr, alterMethod = nullptr;
 struct Environment {
     JNIEnv* env = nullptr;
@@ -53,6 +64,9 @@ int capabilityAlter(const char* source, const char* destination) {
 }
 }
 extern "C" JNIEXPORT void JNICALL Java_com_opencadcloud_bench_NativeEngine_installFileBroker(JNIEnv* env, jobject) {
+#ifdef OCC_TRACK_STORAGE
+    storageFull.store(false, std::memory_order_relaxed);
+#endif
     env->GetJavaVM(&vm);
     auto local = env->FindClass("com/opencadcloud/bench/DecodeFiles");
     if (!local) return;
@@ -116,3 +130,48 @@ extern "C" int __wrap_stat64(const char* path, struct stat64* data) {
     if (fd < 0) return -1;
     int value = fstat64(fd, data); close(fd); return value;
 }
+#include <sys/syscall.h>
+
+// Android API 26 also supports kernels with memfd_create. Fail closed if
+// unavailable rather than creating a disk file in a volatile session.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_opencadcloud_bench_NativeEngine_memoryFile(JNIEnv*, jobject) {
+    return static_cast<jint>(syscall(SYS_memfd_create, "occ-scene", 3U /* MFD_CLOEXEC | MFD_ALLOW_SEALING */));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_opencadcloud_bench_NativeEngine_sealMemory(JNIEnv*, jobject, jint fd) {
+    return fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) == 0;
+}
+
+#ifdef OCC_TRACK_STORAGE
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_opencadcloud_bench_NativeEngine_storageFull(JNIEnv*, jobject) {
+    return storageFull.load(std::memory_order_relaxed);
+}
+
+extern "C" size_t __real_fwrite(const void*, size_t, size_t, FILE*);
+extern "C" int __real_fflush(FILE*);
+extern "C" int __real_fclose(FILE*);
+extern "C" int __real_ftruncate(int, off_t);
+extern "C" size_t __wrap_fwrite(const void* data, size_t size, size_t count, FILE* stream) {
+    const auto done = __real_fwrite(data, size, count, stream);
+    if (size && done < count) recordWriteError();
+    return done;
+}
+extern "C" int __wrap_fflush(FILE* stream) {
+    const int value = __real_fflush(stream);
+    if (value) recordWriteError();
+    return value;
+}
+extern "C" int __wrap_fclose(FILE* stream) {
+    const int value = __real_fclose(stream);
+    if (value) recordWriteError();
+    return value;
+}
+extern "C" int __wrap_ftruncate(int fd, off_t length) {
+    const int value = __real_ftruncate(fd, length);
+    if (value) recordWriteError();
+    return value;
+}
+#endif

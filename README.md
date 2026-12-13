@@ -1,6 +1,6 @@
 # OpenCadCloud Android 1.0.0
 
-Android DWG viewer and markup client. The production reader uses patched GNU LibreDWG 0.14. Vulkan rendering includes an OpenGL fallback. The managed markup writer uses ACadSharp and CSUtilities.
+Android DWG viewer and markup client. The production reader uses patched GNU LibreDWG 0.14. Drawing rendering requires Vulkan 1.1 or later, including graphics, compute and presentation on one queue family. The managed markup writer uses ACadSharp and CSUtilities.
 
 ## Build
 

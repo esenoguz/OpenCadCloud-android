@@ -1,11 +1,11 @@
-# Active CADGateway stroke substitutes — 2026-11-18
+# Active OpenCadCloud stroke substitutes — 2026-11-18
 
 This notice describes the current cad-strokes.json, SHA256
-429a87531fbd6d4710d2d04f5e399b692a83707b9bf0cc69101c40678bf96912.
+9b5f97158addfc61e8af4ba3803d32980088fbd1add54d324c04fc09f4b673ad.
 
 Romans, Simplex and Standard derive from Relief SingleLine, copyright 2022
 The Relief SingleLine Project Authors. The modified family name is
-CADGatewaySingleLineCandidate. These derived font data remain under SIL OFL1.1;
+OpenCadCloudSingleLineCandidate. These derived font data remain under SIL OFL1.1;
 the full original license and author attribution are in Relief-OFL.txt and
 Relief-AUTHORS.txt. Source commit:
 01dfc5779ec1e9e4b288d96c6c96c23bfccbaf9d at

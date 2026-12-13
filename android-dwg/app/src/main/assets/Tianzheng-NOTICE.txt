@@ -1,7 +1,7 @@
 # Tianzheng compatibility research
 
 The legacy AC1018 inline decoder and shared dimension layout were implemented
-for CADGateway. Research references: ACadSharp pull requests
+for OpenCadCloud. Research references: ACadSharp pull requests
 [1275](https://github.com/DomCR/ACadSharp/pull/1275) and
 [1310](https://github.com/DomCR/ACadSharp/pull/1310), MIT licensed,
 Copyright (c) 2021 Albert Domenech. The upstream modern UTF-16 stream reader is

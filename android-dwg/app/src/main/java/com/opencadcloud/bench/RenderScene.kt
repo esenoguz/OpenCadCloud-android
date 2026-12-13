@@ -1,7 +1,7 @@
 package com.opencadcloud.bench
 
 import java.io.File
-import java.io.RandomAccessFile
+
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
@@ -29,12 +29,21 @@ class RenderScene(
     val fills: ByteBuffer? = null,
     val stride: Int = 12,
     val blocks: BlockMeshes = BlockMeshes(emptyList(), emptyList()),
-    cool: (ByteBuffer) -> Unit = {},
+    private val cool: (ByteBuffer) -> Unit = {},
     val rootMatrix: FloatArray = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f),
     providedFills: List<FillCommand>? = null,
     images: List<EmbeddedImage> = emptyList(),
     imageFillBoundaries: List<Int>? = null,
+    val volatileStorage: Boolean = false,
 ) {
+    // Only the file reader supplies a page-release callback for mapped buffers.
+    internal fun releaseUploadedBlocks() = blocks.releaseUploadedPages(cool)
+
+    internal fun releaseUploadedPages() {
+        if (vertices.isReadOnly) cool(vertices)
+        fills?.let { if (it.isReadOnly) cool(it) }
+    }
+
     val images: List<EmbeddedImage> = java.util.Collections.unmodifiableList(ArrayList(images))
     val fillTiles: List<RenderTile> =
         providedFills?.filter { it.instance < 0 }?.map { it.tile }
@@ -90,8 +99,8 @@ class RenderScene(
         require(it.all { boundary -> boundary in 0..fillCommands.size }) { "Invalid source image boundary" }
         java.util.Collections.unmodifiableList(ArrayList(it))
     }
-    val renderFillCommands = FillBatchOrder.reorder(fillCommands, blocks)
-    val fillVisibility = FillVisibility(renderFillCommands, blocks)
+    val renderFillCommands by lazy { FillBatchOrder.reorder(fillCommands, blocks) }
+    val fillVisibility by lazy { FillVisibility(renderFillCommands, blocks) }
     private val orderedImageIndices = this.imageFillBoundaries?.let { boundaries ->
         boundaries.indices.sortedWith(compareBy<Int> { boundaries[it] }.thenBy { it })
     }
@@ -109,6 +118,8 @@ class RenderScene(
     }
 
     companion object {
+        internal const val MIN_SCENE_BYTES = 8L * 1024 * 1024
+
         fun level(pixelsPerModelUnit: Float): Int =
             when {
                 pixelsPerModelUnit <= 512f -> 0
@@ -116,8 +127,9 @@ class RenderScene(
                 else -> 2
             }
 
-        fun read(file: File, allowedBytes: Long, cool: (ByteBuffer) -> Unit = {}): RenderScene =
-            RandomAccessFile(file, "r").use { f ->
+        fun read(file: File, allowedBytes: Long, cool: (ByteBuffer) -> Unit = {},
+                 source: SceneInput? = null): RenderScene =
+            (source ?: SceneInput()).reader(file).use { f ->
                 val head = ByteArray(16)
                 f.readFully(head)
                 val h = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
@@ -144,14 +156,14 @@ class RenderScene(
                 val matrix = floatArrayOf(rootScale, 0f, 0f, 0f, rootScale, 0f, rootX, rootY, 1f)
                 val offset = if (version == 2) 32L else 16L + tiles * tileSize.toLong()
                 val bytes = vertices * stride.toLong()
-                if (allowedBytes < 8 * 1024 * 1024) throw SceneMemoryException()
+                if (allowedBytes < MIN_SCENE_BYTES) throw SceneMemoryException()
                 require(bytes <= Int.MAX_VALUE - 8L) {
                     "Görüntü boyutu desteklenen aralığı aşıyor."
                 }
                 require(f.length() == offset + bytes)
                 val raw =
                     if (version == 2)
-                        File(file.path.substringBeforeLast('.') + ".tileindex").readBytes().also {
+                        (source ?: SceneInput()).bytes(File(file.path.substringBeforeLast('.') + ".tileindex"), tiles.toLong() * tileSize).also {
                             require(it.size == tiles * tileSize)
                         }
                     else ByteArray(tiles * tileSize).also { f.readFully(it) }
@@ -191,8 +203,8 @@ class RenderScene(
                 }
                 val fillFile = File(file.path.substringBeforeLast('.') + ".fill")
                 val fills =
-                    if (fillFile.isFile)
-                        RandomAccessFile(fillFile, "r").use { input ->
+                    if (source != null || fillFile.isFile)
+                        (source ?: SceneInput()).reader(fillFile).use { input ->
                             val count = Integer.reverseBytes(input.readInt())
                             val size = count * stride.toLong()
                             require(
@@ -211,11 +223,11 @@ class RenderScene(
                                     .order(ByteOrder.nativeOrder())
                         }
                     else null
-                val blocks = BlockMeshes.read(File(file.path.substringBeforeLast('.') + ".blocks"))
+                val blocks = BlockMeshes.read(File(file.path.substringBeforeLast('.') + ".blocks"), source)
                 val commands =
                     if (version == 2) {
                         val raw =
-                            File(file.path.substringBeforeLast('.') + ".fillorder").readBytes()
+                            (source ?: SceneInput()).bytes(File(file.path.substringBeforeLast('.') + ".fillorder"))
                         require(raw.size % 28 == 0)
                         val data = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
                         List(raw.size / 28) {
@@ -266,7 +278,8 @@ class RenderScene(
                     cool,
                     matrix,
                     commands,
-                    EmbeddedImage.read(File(file.path.substringBeforeLast('.') + ".images")),
+                    EmbeddedImage.read(File(file.path.substringBeforeLast('.') + ".images"), source),
+                    volatileStorage = source != null,
                 )
             }
     }

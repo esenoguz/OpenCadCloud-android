@@ -560,7 +560,7 @@ internal class DrawingSync(
         val session =
             CloudSessionStore(context).load()
                 ?: error("Link paylaşmak için önce buluta giriş yapın.")
-        val client = GatewayClient("https://cadgateway.com")
+        val client = GatewayClient(CLOUD_ORIGIN)
         client.restoreSession(session)
         check(networkAllowed()) {
             "Link paylaşmak için internet bağlantısı ve eşitleme izni gerekiyor."
@@ -832,7 +832,7 @@ class DrawingSyncService : JobService() {
             try {
                 val snapshot = CloudSessionStore(this).load()
                 if (snapshot != null && SyncNetworkPolicy.allows(this)) {
-                    val client = GatewayClient("https://cadgateway.com")
+                    val client = GatewayClient(CLOUD_ORIGIN)
                     client.restoreSession(snapshot)
                     retry =
                         DrawingSync(this).synchronize(client) {

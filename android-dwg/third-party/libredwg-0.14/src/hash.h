@@ -36,9 +36,16 @@ typedef struct _inthash
 {
   struct _hashbucket *array; /* of key, value pairs */
   uint64_t size;
-  uint64_t elems; // to get the fill rate
+  uint64_t elems; // to get the fill rate of the probing table
+#if defined(__ANDROID__) && defined(CG_DWG_ALLOCATOR)
+  uint64_t *direct;
+  uint64_t direct_size;
+#endif
 } dwg_inthash;
 
+#if defined(__ANDROID__) && defined(CG_DWG_ALLOCATOR)
+void cg_hash_direct (dwg_inthash *hash, uint64_t count);
+#endif
 dwg_inthash *hash_new (uint64_t size);
 uint64_t hash_get (dwg_inthash *hash, uint64_t key);
 int hash_set (dwg_inthash *hash, uint64_t key, uint64_t value);

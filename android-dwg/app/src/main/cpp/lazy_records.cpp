@@ -1,6 +1,7 @@
 #include "lazy_records.h"
 #include "source_archive_view.h"
 #include <deque>
+#include <memory>
 #include <vector>
 #include <cstdint>
 #include <limits>
@@ -11,7 +12,16 @@ extern "C" int dwg_decode_eed(Bit_Chain*,Dwg_Object_Object*);
 namespace {
 struct Index {uint32_t eed=0,unknown=0;};
 struct Source {unsigned char* base;size_t bytes;};
-thread_local std::vector<Index> recordIndex;
+// Deferred records are sparse, and object ids can be far apart. Do not
+// allocate an Index for every intervening DWG entity. Reads never allocate.
+constexpr unsigned perPage = 64;
+struct IndexPage { Index entries[perPage]; };
+thread_local std::vector<std::unique_ptr<IndexPage>> recordIndex;
+Index* lookup(unsigned id) {
+  const auto page = id / perPage;
+  if (page >= recordIndex.size() || !recordIndex[page]) return nullptr;
+  return &recordIndex[page]->entries[id % perPage];
+}
 thread_local std::deque<Bit_Chain> eeds,unknowns;
 thread_local std::vector<Source> sources;
 thread_local bool replay=false;
@@ -22,9 +32,14 @@ bool covered(const Bit_Chain& dat){
  for(auto s:sources){auto base=reinterpret_cast<uintptr_t>(s.base);if(begin>=base&&begin+dat.size<=base+s.bytes)return true;}
  return false;
 }
-Index& slot(unsigned id){if(recordIndex.size()<=id)recordIndex.resize(size_t(id)+1);return recordIndex[id];}
+Index& slot(unsigned id) {
+  const auto page = id / perPage;
+  if (recordIndex.size() <= page) recordIndex.resize(page + 1);
+  if (!recordIndex[page]) recordIndex[page] = std::make_unique<IndexPage>();
+  return recordIndex[page]->entries[id % perPage];
 }
-extern "C" void cg_lazy_reset(){cg_archive_reset();recordIndex={};std::vector<Index>().swap(recordIndex);eeds.clear();unknowns.clear();sources.clear();retained=0;replay=false;}
+}
+extern "C" void cg_lazy_reset(){cg_archive_reset();decltype(recordIndex)().swap(recordIndex);eeds.clear();unknowns.clear();sources.clear();retained=0;replay=false;}
 extern "C" void cg_lazy_register_stream(unsigned char* p,size_t n){if(CG_STREAM_READER && p&&n)sources.push_back({p,n});}
 extern "C" int cg_lazy_pin_stream(void* p){
  if(!CG_STREAM_READER || (eeds.empty()&&unknowns.empty()))return 0;
@@ -70,35 +85,37 @@ extern "C" int cg_lazy_defer_unknown(Bit_Chain* dat,Dwg_Object* obj,size_t bits)
  obj->unknown_bits=nullptr;return 1;
 }
 extern "C" int cg_lazy_materialize_eed(Dwg_Object_Object* obj){
- if(!obj||obj->objid>=recordIndex.size())return 0;
- auto id=recordIndex[obj->objid].eed;if(!id)return 0;
+ auto* entry=obj?lookup(obj->objid):nullptr;if(!entry)return 0;
+ auto id=entry->eed;if(!id)return 0;
  Bit_Chain dat=eeds[id-1];std::vector<unsigned char> scratch;
  if(!cg_archive_read(dat,scratch))return DWG_ERR_INVALIDDWG;
- recordIndex[obj->objid].eed=0;
+ entry->eed=0;
  bool previous=replay;replay=true;
  int result=dwg_decode_eed(&dat,obj);replay=previous;
  return result;
 }
 extern "C" int cg_lazy_materialize_unknown(Dwg_Object* obj){
- if(!obj||obj->index>=recordIndex.size())return 0;
- auto id=recordIndex[obj->index].unknown;if(!id)return 0;
+ auto* entry=obj?lookup(obj->index):nullptr;if(!entry)return 0;
+ auto id=entry->unknown;if(!id)return 0;
  Bit_Chain dat=unknowns[id-1];
  std::vector<unsigned char> scratch;if(!cg_archive_read(dat,scratch))return DWG_ERR_INVALIDDWG;
  auto bytes=bit_read_bits(&dat,obj->num_unknown_bits);
  if(!bytes)return DWG_ERR_OUTOFMEM;
- obj->unknown_bits=bytes;recordIndex[obj->index].unknown=0;return 0;
+ obj->unknown_bits=bytes;entry->unknown=0;return 0;
 }
 extern "C" size_t cg_lazy_eed_count(){return eeds.size();}
 extern "C" size_t cg_lazy_unknown_count(){return unknowns.size();}
 extern "C" size_t cg_lazy_source_bytes(){return retained;}
 
 bool cg_lazy_unknown_descriptor(Dwg_Object* obj,std::vector<uint64_t>& out){
- if(!obj||obj->fixedtype!=DWG_TYPE_UNKNOWN_OBJ||obj->num_unknown_rest||obj->index>=recordIndex.size())return false;
- auto id=recordIndex[obj->index].unknown;
+ if(!obj||obj->fixedtype!=DWG_TYPE_UNKNOWN_OBJ||obj->num_unknown_rest)return false;
+ auto* entry=lookup(obj->index);if(!entry)return false;
+ auto id=entry->unknown;
  return id&&cg_archive_descriptor(unknowns[id-1],obj->num_unknown_bits,out);
 }
 bool cg_lazy_unknown_slice(Dwg_Object* obj,Bit_Chain& out,std::vector<unsigned char>& scratch){
- if(!obj||obj->fixedtype!=DWG_TYPE_UNKNOWN_OBJ||obj->num_unknown_rest||obj->index>=recordIndex.size())return false;
- auto id=recordIndex[obj->index].unknown;if(!id)return false;
+ if(!obj||obj->fixedtype!=DWG_TYPE_UNKNOWN_OBJ||obj->num_unknown_rest)return false;
+ auto* entry=lookup(obj->index);if(!entry)return false;
+ auto id=entry->unknown;if(!id)return false;
  out=unknowns[id-1];return cg_archive_read(out,scratch);
 }

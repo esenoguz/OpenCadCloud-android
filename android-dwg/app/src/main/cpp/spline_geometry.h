@@ -11,15 +11,27 @@ inline std::vector<double> splineBasis(double t,int degree,const std::vector<dou
  for(int d=1;d<=degree;d++)for(int i=0;i<count+degree-d;i++){double l=knots[i+d]-knots[i],r=knots[i+d+1]-knots[i+1];b[i]=(l>0?(t-knots[i])/l*b[i]:0)+(r>0?(knots[i+d+1]-t)/r*b[i+1]:0);}
  return std::vector<double>(b.begin(),b.begin()+count);
 }
-inline SplinePoint splineAt(double t,int degree,const std::vector<double>& knots,const std::vector<SplinePoint>& cp){
- // Local de Boor evaluation: work depends on degree, not total control points.
- const int count=cp.size();if(degree<1||degree>15||count<=degree||knots.size()!=cp.size()+degree+1)throw std::runtime_error("Invalid spline structure");
- t=std::clamp(t,knots[degree],knots[count]);
- int span=t>=knots[count]?count-1:int(std::upper_bound(knots.begin()+degree,knots.begin()+count+1,t)-knots.begin())-1;
- struct H {double x,y,w;};H d[16];
+template<int Fixed>
+inline SplinePoint splineEvaluate(double t,int span,int dynamicDegree,const std::vector<double>& knots,const std::vector<SplinePoint>& cp){
+ const int degree=Fixed?Fixed:dynamicDegree;
+ struct H {double x,y,w;};H d[Fixed?Fixed+1:16];
  for(int j=0;j<=degree;j++){auto p=cp[span-degree+j];d[j]={p.x*p.w,p.y*p.w,p.w};}
  for(int r=1;r<=degree;r++)for(int j=degree;j>=r;j--){int i=span-degree+j;double denominator=knots[i+degree-r+1]-knots[i];double alpha=denominator>0?(t-knots[i])/denominator:0;d[j]={(1-alpha)*d[j-1].x+alpha*d[j].x,(1-alpha)*d[j-1].y+alpha*d[j].y,(1-alpha)*d[j-1].w+alpha*d[j].w};}
  const auto p=d[degree];if(!std::isfinite(p.w)||std::abs(p.w)<1e-14)throw std::runtime_error("Invalid spline weights");return {p.x/p.w,p.y/p.w,1};
+}
+inline SplinePoint splineAt(double t,int degree,const std::vector<double>& knots,const std::vector<SplinePoint>& cp,int hint=-1){
+ // Local de Boor evaluation: work depends on degree, not total control points.
+ const int count=cp.size();if(degree<1||degree>15||count<=degree||knots.size()!=cp.size()+degree+1)throw std::runtime_error("Invalid spline structure");
+ t=std::clamp(t,knots[degree],knots[count]);
+ // Accept a hint only inside a nonempty half-open knot interval.
+ // At a repeated knot or the final endpoint preserve upper_bound semantics.
+ int span=hint>=degree && hint<count && knots[hint]<=t && t<knots[hint+1] ? hint :
+          t>=knots[count]?count-1:int(std::upper_bound(knots.begin()+degree,knots.begin()+count+1,t)-knots.begin())-1;
+ // Specialize the common degrees so the optimizer can keep the entire
+ // de Boor triangle in registers. Preserve the rational weight calculation.
+ if(degree==3)return splineEvaluate<3>(t,span,degree,knots,cp);
+ if(degree==2)return splineEvaluate<2>(t,span,degree,knots,cp);
+ return splineEvaluate<0>(t,span,degree,knots,cp);
 }
 // Chord-length global interpolation for fit-only splines without explicit tangents.
 inline bool interpolateSpline(const std::vector<SplinePoint>& fit,int& degree,std::vector<double>& knots,std::vector<SplinePoint>& control){

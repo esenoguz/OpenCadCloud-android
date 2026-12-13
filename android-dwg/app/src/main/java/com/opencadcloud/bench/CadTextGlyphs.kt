@@ -34,6 +34,36 @@ object CadTextGlyphs {
     fun matches(file: File, hash: String): Boolean =
         runCatching { read(file).getString("sourceSha256") == hash }.getOrDefault(false)
 
+    // Only the build-generated, bundled substitute uses CGS1. External
+    // metadata still goes through the original JSON and source-hash checks.
+    internal fun bundled(input: java.io.InputStream): Map<String, Map<String, Glyph>> {
+        val data = java.io.DataInputStream(input.buffered(65536))
+        require(data.readInt() == 0x43475331)
+        val result = mutableMapOf<String, Map<String, Glyph>>()
+        var remaining = 4000000
+        val scratch = java.nio.ByteBuffer.allocate(32768 * 4)
+        repeat(data.readInt().also { require(it in 1..256) }) {
+            val name = data.readUTF().uppercase(Locale.ROOT)
+            val glyphs = mutableMapOf<String, Glyph>()
+            repeat(data.readInt().also { require(it in 0..65536) }) {
+                val key = String(Character.toChars(data.readInt()))
+                val advance = data.readFloat()
+                require(kotlin.math.abs(advance) <= 1e6f)
+                val count = data.readInt()
+                require(count in 0..minOf(remaining, 32768) && count % 4 == 0)
+                remaining -= count
+                val points = FloatArray(count)
+                data.readFully(scratch.array(), 0, count * 4)
+                scratch.asFloatBuffer().get(points)
+                require(points.all { kotlin.math.abs(it) <= 1e9f })
+                require(glyphs.put(key, Glyph(points, advance)) == null)
+            }
+            require(result.put(name, glyphs) == null)
+        }
+        require(data.read() == -1)
+        return result
+    }
+
     fun parse(display: JSONObject): Map<String, Map<String, Glyph>> {
         val styles = display.optJSONObject("textGlyphs") ?: return emptyMap()
         val result = mutableMapOf<String, Map<String, Glyph>>()

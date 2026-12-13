@@ -61,7 +61,7 @@ void simplify(const Segment* src,size_t n,int resolution,const std::string& path
  if(!result)throw std::runtime_error("Preview working storage full");
 }
 }
-void prepareRenderTiles(const char* scenePath,int64_t budgetBytes,const std::function<void()>& previewReady){
+void prepareRenderTiles(const char* scenePath,int64_t budgetBytes){
  Mapping source(scenePath);if(source.size<4)throw std::runtime_error("Invalid scene");
  int32_t coordinates;std::memcpy(&coordinates,source.data,4);
  if(coordinates<0||coordinates%4||source.size!=4+int64_t(coordinates)*6)throw std::runtime_error("Invalid scene size");
@@ -96,7 +96,7 @@ void prepareRenderTiles(const char* scenePath,int64_t budgetBytes,const std::fun
    std::memcpy(h+4,tiles.data(),tiles.size()*sizeof(Tile));if(msync(output.data,output.size,MS_SYNC)||rename(temp.c_str(),path.c_str()))throw std::runtime_error("Cannot commit render cache");
   }catch(...){unlink(temp.c_str());throw;}
  };
- if(coarseCount){write(std::string(scenePath)+".preview",{static_cast<const Segment*>(coarse.data)},{coarseCount});previewReady();}
+
  simplify(src,count,4096,finePath);auto fineCount=ensureFile(finePath);Mapping fine(finePath.c_str());
  write(std::string(scenePath)+".tiles",{static_cast<const Segment*>(coarse.data),static_cast<const Segment*>(fine.data),src},{coarseCount,fineCount,count});
 }

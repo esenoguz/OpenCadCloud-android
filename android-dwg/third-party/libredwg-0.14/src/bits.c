@@ -157,11 +157,52 @@ bit_reset_chain (Bit_Chain *dat)
       return retval;                                                          \
     }
 
+#if defined(CG_DWG_ALLOCATOR) && defined(__ANDROID__) && defined(__clang__) \
+    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+// OpenCadCloud: shift the MSB-first window as one word, then restore LE
+// byte order. Keep the original cursor/error path near either limit.
+#  define CG_READ_WINDOW(type, swap)                                        \
+    do                                                                      \
+      {                                                                     \
+        const size_t width = sizeof (type);                                 \
+        if (dat->bit < 8 && dat->byte < MAX_MEM_ALLOC - width               \
+            && dat->byte + width < dat->size)                               \
+          {                                                                 \
+            type word;                                                      \
+            const unsigned char *p = dat->chain + dat->byte;                \
+            memcpy (&word, p, width);                                       \
+            if (dat->bit)                                                   \
+              {                                                             \
+                const unsigned shift = dat->bit;                            \
+                word = swap (word);                                         \
+                word = (word << shift) | (p[width] >> (8 - shift));          \
+                word = swap (word);                                         \
+              }                                                             \
+            dat->byte += width;                                             \
+            return word;                                                    \
+          }                                                                 \
+      }                                                                     \
+    while (0)
+#else
+#  define CG_READ_WINDOW(type, swap) ((void)0)
+#endif
+
 /** Read 1 bit.
  */
 BITCODE_B
 bit_read_B (Bit_Chain *dat)
 {
+#if defined(CG_DWG_ALLOCATOR) && defined(__ANDROID__) && defined(__clang__)
+  /* One bit always fits inside a validated current byte. */
+  if (dat->bit < 8 && dat->byte < dat->size && dat->byte < MAX_MEM_ALLOC)
+    {
+      const unsigned bit = dat->bit;
+      const unsigned value = dat->chain[dat->byte] >> (7 - bit);
+      dat->byte += (bit + 1) >> 3;
+      dat->bit = (bit + 1) & 7;
+      return value & 1;
+    }
+#endif
   unsigned char result;
   unsigned char byte;
 
@@ -194,6 +235,18 @@ bit_write_B (Bit_Chain *dat, unsigned char value)
 BITCODE_BB
 bit_read_BB (Bit_Chain *dat)
 {
+#if defined(CG_DWG_ALLOCATOR) && defined(__ANDROID__) && defined(__clang__)
+  /* Leave the final byte to the checked path, including straddling reads. */
+  if (dat->bit < 8 && dat->byte < MAX_MEM_ALLOC && dat->byte + 1 < dat->size)
+    {
+      const unsigned bit = dat->bit;
+      const unsigned char *p = dat->chain + dat->byte;
+      const unsigned pair = ((unsigned)p[0] << 8) | p[1];
+      dat->byte += (bit + 2) >> 3;
+      dat->bit = (bit + 2) & 7;
+      return (pair >> (14 - bit)) & 3;
+    }
+#endif
   unsigned char result;
   unsigned char byte;
 
@@ -274,6 +327,14 @@ bit_write_4BITS (Bit_Chain *dat, unsigned char value)
 BITCODE_RC
 bit_read_RC (Bit_Chain *dat)
 {
+#if defined(CG_DWG_ALLOCATOR) && defined(__ANDROID__) && defined(__clang__)
+  if (dat->bit < 8 && dat->byte < MAX_MEM_ALLOC && dat->byte + 1 < dat->size)
+    {
+      const unsigned char *p = dat->chain + dat->byte++;
+      return (unsigned char)(((unsigned)p[0] << dat->bit)
+                             | (p[1] >> (8 - dat->bit)));
+    }
+#endif
   unsigned char result;
   unsigned char byte;
 
@@ -330,6 +391,7 @@ bit_write_RC (Bit_Chain *dat, unsigned char value)
 BITCODE_RS
 bit_read_RS (Bit_Chain *dat)
 {
+  CG_READ_WINDOW (uint16_t, __builtin_bswap16);
   unsigned char byte1, byte2;
 
   // least significant byte first
@@ -378,6 +440,7 @@ bit_write_RS_BE (Bit_Chain *dat, BITCODE_RS value)
 BITCODE_RL
 bit_read_RL (Bit_Chain *dat)
 {
+  CG_READ_WINDOW (uint32_t, __builtin_bswap32);
   BITCODE_RS word1, word2;
 
   // least significant word first
@@ -428,6 +491,7 @@ bit_write_RL_BE (Bit_Chain *dat, BITCODE_RL value)
 BITCODE_RLL
 bit_read_RLL (Bit_Chain *dat)
 {
+  CG_READ_WINDOW (uint64_t, __builtin_bswap64);
   if (!dat->bit &&
 #ifdef HAVE_ALIGNED_ACCESS_REQUIRED
       !((intptr_t)&dat->chain[dat->byte] % 8)
@@ -1412,6 +1476,20 @@ bit_read_H (Bit_Chain *restrict dat, Dwg_Handle *restrict handle)
       return DWG_ERR_INVALIDHANDLE;
     }
 
+#if defined(CG_DWG_ALLOCATOR) && defined(__ANDROID__) && defined(__clang__)
+  /* Most references occupy 1..3 bytes. One bounded window also covers
+     unaligned payloads up to seven bytes, without advancing into padding. */
+  if (handle->size && handle->size <= 7 && dat->bit < 8
+      && dat->byte < MAX_MEM_ALLOC - 8 && dat->byte + 8 <= dat->size)
+    {
+      uint64_t window;
+      memcpy (&window, dat->chain + dat->byte, sizeof (window));
+      window = be64toh (window) << dat->bit;
+      handle->value = htole64 (window >> (64 - handle->size * 8));
+      dat->byte += handle->size;
+      return 0;
+    }
+#endif
   u.v = UINT64_C (0);
   /*
   for (int i = handle->size - 1; i >= 0; i--)
@@ -4427,6 +4505,28 @@ bit_explore_chain (Bit_Chain *dat, size_t from, size_t size)
   puts ("");
 }
 
+#if defined(CG_DWG_ALLOCATOR) && defined(__ANDROID__) && defined(__clang__)
+/* OpenCadCloud: CRC-16 contributions at offsets 0..7, initialized once
+   before any decoder threads start. The scalar tail uses the original
+   table. All data is still verified using the supplied seed. */
+static uint16_t occ_crc16[8][256];
+
+static void __attribute__((constructor))
+occ_init_crc16 (void)
+{
+  for (unsigned i = 0; i < 256; i++)
+    {
+      uint16_t remainder = (uint16_t)i;
+      for (unsigned n = 0; n < 8; n++)
+        {
+          for (unsigned bit = 0; bit < 8; bit++)
+            remainder = (remainder >> 1) ^ ((remainder & 1) ? 0xa001 : 0);
+          occ_crc16[n][i] = remainder;
+        }
+    }
+}
+#endif
+
 uint16_t
 bit_calc_CRC (const uint16_t seed, unsigned char *addr, size_t len)
 {
@@ -4465,6 +4565,18 @@ bit_calc_CRC (const uint16_t seed, unsigned char *addr, size_t len)
     0x4100, 0x81C1, 0x8081, 0x4040
   };
 
+#if defined(CG_DWG_ALLOCATOR) && defined(__ANDROID__) && defined(__clang__)
+  while (len >= 8)
+    {
+      dx = occ_crc16[7][addr[0] ^ (dx & 255)]
+           ^ occ_crc16[6][addr[1] ^ (dx >> 8)]
+           ^ occ_crc16[5][addr[2]] ^ occ_crc16[4][addr[3]]
+           ^ occ_crc16[3][addr[4]] ^ occ_crc16[2][addr[5]]
+           ^ occ_crc16[1][addr[6]] ^ occ_crc16[0][addr[7]];
+      addr += 8;
+      len -= 8;
+    }
+#endif
   for (; len > 0; len--)
     {
       al = (unsigned char)((*addr) ^ ((unsigned char)(dx & 0xFF)));

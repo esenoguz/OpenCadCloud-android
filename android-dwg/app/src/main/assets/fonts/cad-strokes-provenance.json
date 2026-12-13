@@ -1,6 +1,6 @@
 {
   "baselineSha256": "a1200141f96c8bbe3942be9bff0ee7680214682824ae52958cbd144a14f7335d",
-  "bundleSha256": "429a87531fbd6d4710d2d04f5e399b692a83707b9bf0cc69101c40678bf96912",
+  "bundleSha256": "9b5f97158addfc61e8af4ba3803d32980088fbd1add54d324c04fc09f4b673ad",
   "reliefCandidateSha256": "b4ac4a9e7f0122847cc26435d3a3f5e272e7da4bd5933b9a336d2012a701fdc1",
   "romanSupplementSha256": "6581aad1d947ac2866cb89817321c89a38ecfbd529f705f88ed8b3b04f261354",
   "families": {
@@ -864,12 +864,12 @@
     "Source declarations and pinned hashes are evidence, not legal clearance"
   ],
   "assetHashes": {
-    "fonts/cad-strokes.json": "429a87531fbd6d4710d2d04f5e399b692a83707b9bf0cc69101c40678bf96912",
+    "fonts/cad-strokes.json": "9b5f97158addfc61e8af4ba3803d32980088fbd1add54d324c04fc09f4b673ad",
     "fonts/Relief-OFL.txt": "005834fd32a01fb021a44167cafd4fa3df8058a7b0fb7319bd19b445d2fe24a3",
     "fonts/Relief-AUTHORS.txt": "3b4ef13360dfe2c8e716d2510c747bb63ba43507b150139bcaac6b53e0eb8fd6",
     "fonts/romand-primary-source.lff": "13f5dc0c9b9e17c2c97f6fcae71f560e2cde0900441233b6f26f6b650422ac2c",
     "fonts/romant-primary-source.lff": "6871c5fed1e88a1fca564cf497a420ab1123d38021aec86a974a51dc5d6c1cca",
-    "fonts/cad-strokes-ACTIVE-NOTICE.md": "6ea21a0c8e94958f9075c1853fae3484424c706e73c6ae0603833c969f6e0b59",
+    "fonts/cad-strokes-ACTIVE-NOTICE.md": "0892c87e72871290263244fb20dcc438fe4373c31553e33717d64b508817cded",
     "fonts/cad-strokes-aliases.json": "f96d4e845fbf24f3d383f739360b2b02fc5da68259e8d55d769c470ebd5a63ce"
   },
   "parentCandidateSha256": "f06b727b70d8a5cb34cbe3b4c2c19a1103d02b70895c6153a74619becac13366",

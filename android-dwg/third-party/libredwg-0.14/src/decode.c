@@ -4747,7 +4747,11 @@ dwg_decode_add_object_ref (Dwg_Data *restrict dwg, Dwg_Object_Ref *ref)
 EXPORT Dwg_Object_Ref *
 dwg_new_ref (Dwg_Data *restrict dwg)
 {
+  #ifdef CG_DWG_ALLOCATOR
+  Dwg_Object_Ref *ref = (Dwg_Object_Ref *)cg_new_handle (sizeof (Dwg_Object_Ref));
+#else
   Dwg_Object_Ref *ref = (Dwg_Object_Ref *)calloc (1, sizeof (Dwg_Object_Ref));
+#endif
   if (!ref)
     {
       LOG_ERROR ("Out of memory");
@@ -4770,7 +4774,11 @@ dwg_decode_handleref (Bit_Chain *restrict dat, Dwg_Object *restrict obj,
                       Dwg_Data *restrict dwg)
 {
   // Welcome to the house of evil code
+  #ifdef CG_DWG_ALLOCATOR
+  Dwg_Object_Ref *ref = (Dwg_Object_Ref *)cg_new_handle (sizeof (Dwg_Object_Ref));
+#else
   Dwg_Object_Ref *ref = (Dwg_Object_Ref *)calloc (1, sizeof (Dwg_Object_Ref));
+#endif
   if (!ref)
     {
       LOG_ERROR ("Out of memory");
@@ -4884,7 +4892,11 @@ dwg_decode_handleref_with_code (Bit_Chain *restrict dat,
                                 Dwg_Object *restrict obj,
                                 Dwg_Data *restrict dwg, unsigned int code)
 {
+  #ifdef CG_DWG_ALLOCATOR
+  Dwg_Object_Ref *ref = (Dwg_Object_Ref *)cg_new_handle (sizeof (Dwg_Object_Ref));
+#else
   Dwg_Object_Ref *ref = (Dwg_Object_Ref *)calloc (1, sizeof (Dwg_Object_Ref));
+#endif
   if (!ref)
     {
       LOG_ERROR ("Out of memory");

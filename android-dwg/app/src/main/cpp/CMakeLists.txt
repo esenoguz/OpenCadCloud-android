@@ -23,6 +23,10 @@ target_compile_definitions(opencadcloud PRIVATE CG_STREAM_READER=$<BOOL:${CG_STR
 option(CG_RENDER_LAB "Optimized fill rendering" ON)
 target_compile_definitions(opencadcloud PRIVATE CG_RENDER_LAB=$<BOOL:${CG_RENDER_LAB}>)
 
+target_compile_definitions(opencadcloud PRIVATE OCC_TRACK_STORAGE=1)
+foreach(symbol fwrite fflush fclose ftruncate)
+ target_link_options(opencadcloud PRIVATE "-Wl,--wrap=${symbol}")
+endforeach()
 foreach(symbol open open64 __open_2 __open64_2 fopen fopen64 mkstemp unlink remove rename stat stat64)
  target_link_options(opencadcloud PRIVATE "-Wl,--wrap=${symbol}")
 endforeach()
@@ -33,7 +37,7 @@ else()
  target_compile_options(cgrenderpack PRIVATE -O2 -fvisibility=hidden)
  target_link_options(cgrenderpack PRIVATE "-Wl,-z,max-page-size=16384")
 endif()
-# Production Vulkan renderer; OpenGL remains the compatibility fallback.
+# Vulkan 1.1 drawing renderer.
 add_subdirectory(retained)
 
 # Explicit development-only integration; the default application backend is unchanged.

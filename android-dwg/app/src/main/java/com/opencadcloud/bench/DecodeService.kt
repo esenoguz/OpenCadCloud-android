@@ -13,13 +13,6 @@ object NativeEngine {
         System.loadLibrary("opencadcloud")
     }
 
-    @Volatile var onPreview: ((Double, Int) -> Unit)? = null
-
-    @JvmStatic
-    fun previewReady(scale: Double, units: Int) {
-        onPreview?.invoke(scale, units)
-    }
-
     external fun decode(
         input: String,
         output: String,
@@ -28,7 +21,10 @@ object NativeEngine {
         parallel: Boolean,
     ): String
 
+    external fun memoryFile(): Int
+    external fun sealMemory(fd: Int): Boolean
     external fun installFileBroker()
+    external fun storageFull(): Boolean
 
     external fun readerBudget(bytes: Long)
 
@@ -64,6 +60,7 @@ open class DecodeService : Service() {
         executor.execute {
             val info = android.app.ActivityManager.MemoryInfo()
             var lowRam = false
+            var ramBytes = 0L
             fun refreshMemory() {
                 val values = DecodeFiles.broker.memory()
                 info.totalMem = values[0]
@@ -71,6 +68,7 @@ open class DecodeService : Service() {
                 info.threshold = values[2]
                 lowRam = values[3] != 0L
                 info.lowMemory = values[4] != 0L
+                ramBytes = values.getOrElse(5) { 0L }
             }
             refreshMemory()
             android.util.Log.i("OpenCadCloudSandbox", "isolated decoder uid=${Process.myUid()}")
@@ -115,6 +113,8 @@ open class DecodeService : Service() {
             val monitor = Handler(Looper.getMainLooper())
             var lastPhase = ""
             var memorySample = 0
+            // Monitor on the main looper, read on the decode worker.
+            val phasePeaks = java.util.concurrent.atomic.AtomicLongArray(3)
             val memoryCheck =
                 object : Runnable {
                     override fun run() {
@@ -125,8 +125,16 @@ open class DecodeService : Service() {
                             lastPhase = phase
                             receiver.send(4, Bundle().apply { putString("phase", phase) })
                         }
-                        val used = usedBytes()
+                        val resident = usedBytes()
                         refreshMemory()
+                        val used = resident + ramBytes
+                        val index = when (phase) {
+                            "decode" -> 0
+                            "geometry" -> 1
+                            "cache" -> 2
+                            else -> -1
+                        }
+                        if (index >= 0 && used > phasePeaks.get(index)) phasePeaks.set(index, used)
                         budgetMb.set(
                             if (BuildConfig.RAM_FIRST)
                                 DecoderMemory.ramFirstBudgetMb(
@@ -135,7 +143,7 @@ open class DecodeService : Service() {
                                     info.threshold,
                                     baseline,
                                     baselineAnon,
-                                    anonymousBytes(),
+                                    anonymousBytes() + ramBytes,
                                     lowRam,
                                 )
                             else
@@ -148,6 +156,7 @@ open class DecodeService : Service() {
                                     lowRam,
                                 )
                         )
+                        if (ramBytes > 0) budgetMb.set(minOf(initialBudget, budgetMb.get()))
                         if (BuildConfig.RAM_FIRST)
                             engine.readerBudget(DecoderMemory.readerBytes(budgetMb.get()))
                         if (++memorySample % 20 == 0)
@@ -224,21 +233,6 @@ open class DecodeService : Service() {
                 val brokerStarted = SystemClock.elapsedRealtime()
                 engine.installFileBroker()
                 val brokerInitializeMs = SystemClock.elapsedRealtime() - brokerStarted
-                engine.onPreview = { scale, units ->
-                    receiver.send(
-                        3,
-                        Bundle().apply {
-                            putString(
-                                "json",
-                                JSONObject()
-                                    .put("modelScale", scale)
-                                    .put("insunits", units)
-                                    .put("preview", true)
-                                    .toString(),
-                            )
-                        },
-                    )
-                }
                 val nativeStarted = SystemClock.elapsedRealtime()
                 val json =
                     JSONObject(
@@ -256,6 +250,10 @@ open class DecodeService : Service() {
                             BuildConfig.PARALLEL_PREPARE,
                         )
                     )
+                if (engine === LegacyDecodeBackend && NativeEngine.storageFull()) {
+                    receiver.send(2, Bundle().apply { putBoolean("storageFull", true) })
+                    return@execute
+                }
                 json.put("nativeCallWallMs", SystemClock.elapsedRealtime() - nativeStarted)
                 json.put("metadataReadMs", metadataMs)
                 json.put("fontInitializeMs", fontInitializeMs)
@@ -279,6 +277,9 @@ open class DecodeService : Service() {
                 json.put("missingGlyphSamplesTruncated", NativeText.missingGlyphDiagnosticsTruncated)
                 json.put("memoryBudgetMb", budgetMb.get())
                 json.put("initialMemoryBudgetMb", initialBudget)
+                android.util.Log.i("OpenCadCloudMemory",
+                    "sampledPeakMiB decode="+phasePeaks.get(0)/1048576+
+                    " geometry="+phasePeaks.get(1)/1048576+" cache="+phasePeaks.get(2)/1048576)
                 json.put(
                     "memoryPolicy",
                     if (BuildConfig.RAM_FIRST && engine.supportsSpill) "ram-first-adaptive-spill"
@@ -297,10 +298,13 @@ open class DecodeService : Service() {
             } catch (e: Throwable) {
                 receiver.send(
                     2,
-                    Bundle().apply { putString("error", e.message ?: "DWG okuma hatası") },
+                    Bundle().apply {
+                        putString("error", e.message ?: "DWG okuma hatası")
+                        if (engine === LegacyDecodeBackend && runCatching { NativeEngine.storageFull() }.getOrDefault(false))
+                            putBoolean("storageFull", true)
+                    },
                 )
             } finally {
-                engine.onPreview = null
                 monitor.removeCallbacks(memoryCheck)
                 timer.removeCallbacks(timeout)
                 runCatching {

@@ -6,8 +6,26 @@ import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import java.io.File
 
+internal fun Throwable.isStorageFull(): Boolean =
+    generateSequence(this) { it.cause }.take(8).any {
+        (it is android.system.ErrnoException &&
+            (it.errno == OsConstants.ENOSPC || it.errno == OsConstants.EDQUOT)) ||
+            it.message?.let { msg -> "ENOSPC" in msg || "EDQUOT" in msg } == true
+    }
+
 /** Main-process capabilities: one input and this job's scene files, never account data. */
-internal class DecodeFileBroker(context: Context, input: File, output: File) : IDecodeFiles.Stub() {
+internal class DecodeFileBroker(context: Context, input: File, output: File, private val ram: RamScene? = null) : IDecodeFiles.Stub() {
+    @Volatile var storageFull = false
+        private set
+
+    // Remember the original errno before Binder maps the exception.
+    private inline fun <T> disk(operation: () -> T): T = try {
+        operation()
+    } catch (error: Exception) {
+        if (error.isStorageFull()) storageFull = true
+        throw error
+    }
+
     private val policy = DecodeFilePolicy(input, output)
     private val target = policy.target
     private val manager = context.getSystemService(ActivityManager::class.java)
@@ -20,6 +38,7 @@ internal class DecodeFileBroker(context: Context, input: File, output: File) : I
             access != OsConstants.O_RDONLY ||
                 flags and (OsConstants.O_CREAT or OsConstants.O_TRUNC) != 0
         val resolved = file(path, writing)
+        if (ram != null) return ram.open(resolved, flags)
         var mode =
             when (access) {
                 OsConstants.O_WRONLY -> ParcelFileDescriptor.MODE_WRITE_ONLY
@@ -29,13 +48,14 @@ internal class DecodeFileBroker(context: Context, input: File, output: File) : I
         if (flags and OsConstants.O_CREAT != 0) mode = mode or ParcelFileDescriptor.MODE_CREATE
         if (flags and OsConstants.O_TRUNC != 0) mode = mode or ParcelFileDescriptor.MODE_TRUNCATE
         if (flags and OsConstants.O_APPEND != 0) mode = mode or ParcelFileDescriptor.MODE_APPEND
-        return ParcelFileDescriptor.open(resolved, mode)
+        return disk { ParcelFileDescriptor.open(resolved, mode) }
     }
 
     override fun temporary(): ParcelFileDescriptor {
-        val temporary = File.createTempFile(target.name + "-spill-", ".tmp", target.parentFile)
+        if (ram != null) return ram.temporary()
+        val temporary = disk { File.createTempFile(target.name + "-spill-", ".tmp", target.parentFile) }
         try {
-            return ParcelFileDescriptor.open(temporary, ParcelFileDescriptor.MODE_READ_WRITE)
+            return disk { ParcelFileDescriptor.open(temporary, ParcelFileDescriptor.MODE_READ_WRITE) }
         } finally {
             // The descriptor keeps storage alive until the decoder closes it or dies.
             temporary.delete()
@@ -43,13 +63,19 @@ internal class DecodeFileBroker(context: Context, input: File, output: File) : I
     }
 
     override fun size(path: String): Long =
-        file(path, false).let { if (it.isFile) it.length() else -1 }
+        file(path, false).let { ram?.size(it) ?: if (it.isFile) it.length() else -1 }
 
     override fun alter(source: String, destination: String?): Int {
         val original = file(source, true)
+        if (ram != null) return ram.alter(original, destination?.let { file(it, true) })
         return if (destination == null) {
             if (original.delete() || !original.exists()) 0 else -OsConstants.EIO
-        } else if (original.renameTo(file(destination, true))) 0 else -OsConstants.EIO
+        } else try {
+            disk { android.system.Os.rename(original.path, file(destination, true).path) }
+            0
+        } catch (error: android.system.ErrnoException) {
+            -error.errno
+        }
     }
 
     override fun memory(): LongArray {
@@ -61,6 +87,7 @@ internal class DecodeFileBroker(context: Context, input: File, output: File) : I
             info.threshold,
             if (manager.isLowRamDevice) 1 else 0,
             if (info.lowMemory) 1 else 0,
+            ram?.usedBytes() ?: 0L,
         )
     }
 }

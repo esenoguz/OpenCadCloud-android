@@ -4,6 +4,70 @@ import java.io.File
 
 /** Evict complete content-addressed groups, never a single file from a valid scene. */
 object SceneCache {
+    // Only a scheduling hint. A recent folder may still carry its old digest
+    // after editing, and the sidecar is not known until the DWG has been read.
+    internal fun candidateKey(recentRoot: File, aliases: List<File>, size: Long): String? {
+        if (size !in (4L shl 20)..(128L shl 20)) return null
+        val recent = aliases.asSequence()
+            .filter { it.parentFile?.parentFile == recentRoot && it.isFile && it.length() == size }
+            .filter { !File(it.path + ".edited").exists() }
+            .maxByOrNull { it.lastModified() } ?: return null
+        val digest = recent.parentFile!!.name
+        if (!digest.matches(Regex("[0-9a-f]{64}"))) return null
+        return java.security.MessageDigest.getInstance("SHA-256")
+            .digest(digest.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun <T : Any> verifiedTask(candidate: String?, actual: String, early: T?, start: () -> T): T =
+        if (candidate == actual && early != null) early else start()
+
+    // Final render records supply the frame used for viewport restoration,
+    // measurements and markup. Never coerce strings or use UI defaults here.
+    internal fun validReport(field: (String) -> Any?): Boolean {
+        if (field("error") != null || field("preview")?.let { it != false } == true) return false
+        fun number(name: String) = (field(name) as? Number)?.toDouble() ?: Double.NaN
+        val scale = number("modelScale")
+        val units = number("insunits")
+        val segments = number("segments")
+        return scale.isFinite() && scale > 0.0 &&
+            number("modelOriginX").isFinite() && number("modelOriginY").isFinite() &&
+            units in 0.0..65535.0 && units == units.toInt().toDouble() &&
+            segments in 0.0..Int.MAX_VALUE.toDouble() && segments == segments.toInt().toDouble()
+    }
+
+    // Submit only after the actual source and sidecar have been hashed. The
+    // verification task is already ahead of this work on the same serial executor.
+    internal fun <T : Any, M : Any> prefetchVerified(
+        executor: java.util.concurrent.Executor,
+        candidate: String?,
+        actual: String,
+        verification: java.util.concurrent.Future<Pair<M?, Long>>,
+        active: () -> Boolean,
+        load: (M) -> T?,
+    ): java.util.concurrent.CompletableFuture<T?>? {
+        if (candidate != actual || !active()) return null
+        return try {
+            java.util.concurrent.CompletableFuture.supplyAsync({
+                try {
+                    val metadata = verification.get().first
+                    if (metadata == null || !active()) null else load(metadata)?.takeIf { active() }
+                } catch (_: Exception) {
+                    null
+                } catch (_: OutOfMemoryError) {
+                    null
+                }
+            }, executor)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            null
+        }
+    }
+
+    internal fun needsRam(available: Long, sourceBytes: Long): Boolean {
+        val mb = 1024L * 1024
+        val estimate = sourceBytes.takeIf { it in 1..128 * mb } ?: (128 * mb)
+        return available < maxOf(512 * mb, 128 * mb + estimate * 24)
+    }
+
     private val key = Regex("^[a-f0-9]{64}(?:[.].*)?$")
     private val version = Regex("dwg-v[0-9]+-[a-z0-9-]+")
 
@@ -25,7 +89,7 @@ object SceneCache {
     fun retireVersions(parent: File, current: File) {
         val generated =
             Regex(
-                "[a-f0-9]{64}\\.(?:json|scene(?:\\.(?:tiles|preview|fill|snap|raw|phase|part|visible|visiblefill|blocks|tileindex|fillorder|coarse|fine|images))?)"
+                "[a-f0-9]{64}\\.(?:json|occ|bvh|scene(?:\\.(?:tiles|preview|fill|snap|raw|phase|part|visible|visiblefill|blocks|tileindex|fillorder|coarse|fine|images))?)"
             )
         parent
             .listFiles()

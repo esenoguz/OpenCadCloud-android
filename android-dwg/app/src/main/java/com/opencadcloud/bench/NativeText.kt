@@ -69,10 +69,7 @@ object NativeText {
         var fonts = substituteFonts
         if (fonts == null) {
             val started = android.os.SystemClock.elapsedRealtime()
-            val bundled = org.json.JSONObject(
-                checkNotNull(fontAssets).open("fonts/cad-strokes.json").bufferedReader().use { it.readText() }
-            )
-            fonts = CadTextGlyphs.parse(bundled)
+            fonts = checkNotNull(fontAssets).open("fonts/cad-strokes.bin").use(CadTextGlyphs::bundled)
             substituteFonts = fonts
             bundledStrokeLoads++
             bundledStrokeLoadMs += android.os.SystemClock.elapsedRealtime() - started

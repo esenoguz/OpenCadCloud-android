@@ -8,6 +8,8 @@ import java.net.URI
 import java.net.URLEncoder
 import org.json.JSONObject
 
+internal const val CLOUD_ORIGIN = "https://cadgateway.com"
+
 data class CloudProject(val id: String, val name: String)
 
 internal fun initialCloudProject(projects: List<CloudProject>, remembered: String?): CloudProject? {
@@ -115,10 +117,6 @@ class GatewayClient(
             setRequestProperty("X-OpenCadCloud-Session", "mobile-15d")
             setRequestProperty("Accept-Language", LocaleSelection.currentCode)
             setRequestProperty("User-Agent", "OpenCadCloud-Android/1.0.0")
-            // Preserve workspace isolation on the existing server until the domain migration.
-            if (requestWorkspace.isNotEmpty()) setRequestProperty("X-CADGateway-Workspace", requestWorkspace)
-            setRequestProperty("X-CADGateway-Session", "mobile-15d")
-            if (project.isNotEmpty()) setRequestProperty("X-CADGateway-Project", project)
             if (project.isNotEmpty()) setRequestProperty("X-OpenCadCloud-Project", project)
             cookies.get(uri, emptyMap()).forEach { (k, v) ->
                 setRequestProperty(k, v.joinToString("; "))

@@ -10,37 +10,68 @@ struct Edge2 {double x,y,u,v;};
 template<class Emit> void fillText(const std::vector<Edge2>& edges,Emit emit);
 // Horizontal slab tessellation with even/odd islands. Never bridges holes.
 template<class Emit> void fillPolygon(const std::vector<Edge2>& edges,Emit emit){
- std::vector<double> ys;for(auto e:edges){ys.push_back(e.y);ys.push_back(e.v);}
- std::sort(ys.begin(),ys.end());ys.erase(std::unique(ys.begin(),ys.end()),ys.end());
+ std::vector<double> ys;
+ ys.reserve(2*edges.size());
+ for(auto e:edges){ys.push_back(e.y);ys.push_back(e.v);}
+ std::sort(ys.begin(),ys.end());
+ ys.erase(std::unique(ys.begin(),ys.end()),ys.end());
  auto xAt=[](Edge2 e,double y){return e.x+(e.u-e.x)*(y-e.y)/(e.v-e.y);};
- std::map<std::pair<size_t,size_t>,std::pair<double,double>> active;
- auto flush=[&](auto key,auto range){auto l=edges[key.first],r=edges[key.second];double low=range.first,high=range.second,a=xAt(l,low),b=xAt(r,low),c=xAt(l,high),d=xAt(r,high);emit(a,low,b,low,c,high);emit(b,low,d,high,c,high);};
+ using Key=std::pair<size_t,size_t>;
+ struct Slab { Key key; double low,high; };
+ std::vector<Slab> active,next;
+ auto flush=[&](const Slab& slab){
+  auto l=edges[slab.key.first],r=edges[slab.key.second];
+  double low=slab.low,high=slab.high;
+  double a=xAt(l,low),b=xAt(r,low),c=xAt(l,high),d=xAt(r,high);
+  emit(a,low,b,low,c,high);
+  emit(b,low,d,high,c,high);
+ };
+ std::vector<size_t> crossings;
  #if CG_RENDER_LAB
- // Maintain precisely the same index-ordered crossing candidates without
- // rescanning every edge for every slab. Strict midpoint tests remain below.
- std::vector<size_t> starts(edges.size()),ends(edges.size());
- for(size_t j=0;j<edges.size();j++)starts[j]=ends[j]=j;
- std::stable_sort(starts.begin(),starts.end(),[&](size_t a,size_t b){return std::min(edges[a].y,edges[a].v)<std::min(edges[b].y,edges[b].v);});
- std::stable_sort(ends.begin(),ends.end(),[&](size_t a,size_t b){return std::max(edges[a].y,edges[a].v)<std::max(edges[b].y,edges[b].v);});
- size_t si=0,ei=0;std::set<size_t> crossingSet;
+ // Keep a flat list of live edges. Most glyph and hatch slabs contain
+ // just two crossings. Restore index order before sorting equal x values.
+ std::vector<size_t> starts,live;
+ starts.reserve(edges.size());
+ for(size_t j=0;j<edges.size();++j)if(edges[j].y!=edges[j].v)starts.push_back(j);
+ auto first=[&](size_t j){return std::min(edges[j].y,edges[j].v);};
+ auto last=[&](size_t j){return std::max(edges[j].y,edges[j].v);};
+ std::sort(starts.begin(),starts.end(),[&](size_t a,size_t b){return first(a)<first(b);});
+ size_t si=0;
  #endif
  for(size_t i=1;i<ys.size();i++){
-  double low=ys[i-1],high=ys[i],mid=(low+high)/2;if(high-low<1e-12)continue;
-  std::vector<size_t> crossings;
+  double low=ys[i-1],high=ys[i],mid=(low+high)/2;
+  if(high-low<1e-12)continue;
+  crossings.clear();
   #if CG_RENDER_LAB
-  while(si<starts.size()&&std::min(edges[starts[si]].y,edges[starts[si]].v)<mid)crossingSet.insert(starts[si++]);
-  while(ei<ends.size()&&std::max(edges[ends[ei]].y,edges[ends[ei]].v)<=mid)crossingSet.erase(ends[ei++]);
-  for(size_t j:crossingSet){auto e=edges[j];if(mid>std::min(e.y,e.v)&&mid<std::max(e.y,e.v))crossings.push_back(j);}
+  live.erase(std::remove_if(live.begin(),live.end(),[&](size_t j){return last(j)<=mid;}),live.end());
+  const size_t before=live.size();
+  while(si<starts.size() && first(starts[si])<mid){
+   const auto j=starts[si++];
+   if(mid<last(j))live.push_back(j);
+  }
+  if(live.size()!=before)std::sort(live.begin(),live.end());
+  crossings.assign(live.begin(),live.end());
   #else
   for(size_t j=0;j<edges.size();j++){auto e=edges[j];if(mid>std::min(e.y,e.v)&&mid<std::max(e.y,e.v))crossings.push_back(j);}
   #endif
   std::sort(crossings.begin(),crossings.end(),[&](auto a,auto b){return xAt(edges[a],mid)<xAt(edges[b],mid);});
-  std::map<std::pair<size_t,size_t>,std::pair<double,double>> next;
-  for(size_t j=1;j<crossings.size();j+=2){auto key=std::make_pair(crossings[j-1],crossings[j]);auto found=active.find(key);next[key]={found==active.end()?low:found->second.first,high};if(found!=active.end())active.erase(found);}
-  for(auto entry:active)flush(entry.first,entry.second);active=std::move(next);
+  // Each crossing occurs once. Merge adjacent slabs in key order so the
+  // original painter order is independent of the sweep's insertion order.
+  next.clear();
+  for(size_t j=1;j<crossings.size();j+=2)
+   next.push_back({{crossings[j-1],crossings[j]},low,high});
+  std::sort(next.begin(),next.end(),[](const Slab& a,const Slab& b){return a.key<b.key;});
+  size_t k=0;
+  for(auto& slab:next){
+   while(k<active.size() && active[k].key<slab.key)flush(active[k++]);
+   if(k<active.size() && active[k].key==slab.key)slab.low=active[k++].low;
+  }
+  while(k<active.size())flush(active[k++]);
+  active.swap(next);
  }
- for(auto entry:active)flush(entry.first,entry.second);
+ for(const auto& slab:active)flush(slab);
 }
+
 template<class Emit> void fillText(const std::vector<Edge2>& edges,Emit emit){
  struct Contour {std::vector<Edge2> edges;double l,r,b,t;};
  std::vector<Contour> contours;

@@ -473,7 +473,7 @@ class GatewayState(
 
     fun restore() = run {
         val saved = withContext(Dispatchers.IO) { sessions?.load() } ?: return@run
-        val candidate = GatewayClient("https://cadgateway.com")
+        val candidate = GatewayClient(CLOUD_ORIGIN)
         var offline = false
         val name =
             withContext(Dispatchers.IO) {
@@ -639,7 +639,7 @@ class GatewayState(
 
 @Composable
 fun GatewayLogin(state: GatewayState, onSuccess: () -> Unit) {
-    val server = "https://cadgateway.com"
+    val server = CLOUD_ORIGIN
     val loginScope = rememberCoroutineScope()
     var accountDialog by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }

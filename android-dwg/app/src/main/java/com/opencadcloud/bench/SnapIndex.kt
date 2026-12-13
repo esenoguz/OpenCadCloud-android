@@ -8,13 +8,83 @@ import kotlin.math.hypot
 data class SnapHit(val point: MeasurePoint, val kind: Int)
 
 /** Sorted native entity features, not artificial arc tessellation vertices. */
-class SnapIndex(private val data: ByteBuffer, private val stride: Int = 12) {
+class SnapIndex private constructor(private val data: ByteBuffer, private val stride: Int, packed: ByteBuffer?) {
+    constructor(data: ByteBuffer, stride: Int = 12) : this(data, stride, null)
+
+    internal val gridHit: Boolean
     private var segments: SegmentSpatialIndex? = null
-    var geometry: RenderScene? = null
+    private var current: RenderScene? = null
+    var geometry: RenderScene?
+        get() = current
         set(value) {
-            segments = value?.let(::SegmentSpatialIndex)
-            field = value
+            segments = value?.let { SegmentSpatialIndex(it) }
+            current = value
         }
+
+    internal fun attach(scene: RenderScene, packed: ByteBuffer?): Boolean {
+        if (packed != null) {
+            try {
+                segments = SegmentSpatialIndex(scene, packed)
+                current = scene
+                return true
+            } catch (_: IllegalArgumentException) {
+                // Derived acceleration data is optional.
+            } catch (_: java.nio.BufferUnderflowException) {
+            } catch (_: IndexOutOfBoundsException) {
+            }
+        }
+        geometry = scene
+        return false
+    }
+
+    internal fun writeTree(out: java.io.DataOutputStream): Boolean {
+        val bytes = 24L + 4L * (offsets.size + order.size)
+        if (bytes > SegmentSpatialIndex.MAX_BYTES) return false
+        out.writeInt(GRID_MAGIC)
+        out.writeInt(count)
+        out.writeFloat(minX)
+        out.writeFloat(minY)
+        out.writeFloat(width)
+        out.writeFloat(height)
+        val scratch = ByteBuffer.allocate(64 * 1024)
+        val ints = scratch.asIntBuffer()
+        for (array in arrayOf(offsets, order)) {
+            var first = 0
+            while (first < array.size) {
+                val n = minOf(ints.capacity(), array.size - first)
+                ints.clear()
+                ints.put(array, first, n)
+                out.write(scratch.array(), 0, n * 4)
+                first += n
+            }
+        }
+        return segments?.write(out, SegmentSpatialIndex.MAX_BYTES - bytes) == true
+    }
+
+    private fun restoreGrid(input: ByteBuffer): Boolean {
+        val bytes = 24L + 4L * (offsets.size + order.size)
+        if (input.remaining() < bytes || input.int != GRID_MAGIC || input.int != count) return false
+        val x = input.float
+        val y = input.float
+        val w = input.float
+        val h = input.float
+        if (!x.isFinite() || !y.isFinite() || !w.isFinite() || !h.isFinite() || w <= 0 || h <= 0)
+            return false
+        input.asIntBuffer().get(offsets).get(order)
+        if (offsets.first() != 0 || offsets.last() != count ||
+            (1 until offsets.size).any { offsets[it] < offsets[it - 1] }) return false
+        val seen = java.util.BitSet(count)
+        for (i in order) {
+            if (i !in 0 until count || seen.get(i)) return false
+            seen.set(i)
+        }
+        input.position(input.position() + (offsets.size + order.size) * 4)
+        minX = x
+        minY = y
+        width = w
+        height = h
+        return true
+    }
 
     private val count = data.limit() / stride
     private val grid = 128
@@ -30,6 +100,14 @@ class SnapIndex(private val data: ByteBuffer, private val stride: Int = 12) {
     private fun cellY(y: Double) = (((y - minY) / height * grid).toInt()).coerceIn(0, grid - 1)
 
     init {
+        gridHit = packed != null && restoreGrid(packed)
+        if (!gridHit) {
+            offsets.fill(0)
+            buildGrid()
+        }
+    }
+
+    private fun buildGrid() {
         var maxX = Float.NEGATIVE_INFINITY
         var maxY = Float.NEGATIVE_INFINITY
         for (i in 0 until count) {
@@ -258,17 +336,49 @@ class SnapIndex(private val data: ByteBuffer, private val stride: Int = 12) {
     }
 
     companion object {
-        fun read(file: File): SnapIndex =
+        private const val GRID_MAGIC = 0x47524431 // GRD1
+
+        // A fresh grid only reads the point section. Build the independent
+        // segment tree on the caller, then publish both together. Always wait
+        // for the reader before its memory files can be released or reused.
+        internal fun buildParallel(
+            file: File,
+            source: SceneInput?,
+            scene: RenderScene,
+            executor: java.util.concurrent.Executor,
+            treeReady: () -> Unit = {},
+        ): SnapIndex {
+            val grid = java.util.concurrent.CompletableFuture.supplyAsync({ read(file, null, source) }, executor)
+            val tree = try {
+                SegmentSpatialIndex(scene).also { treeReady() }
+            } catch (failure: Throwable) {
+                // Wait even on tree failure, without masking the original exception.
+                grid.handle { _, _ -> Unit }.join()
+                throw failure
+            }
+            val index = try {
+                grid.join()
+            } catch (failure: java.util.concurrent.CompletionException) {
+                throw failure.cause ?: failure
+            }
+            index.segments = tree
+            index.current = scene
+            return index
+        }
+
+        fun read(file: File, packed: ByteBuffer? = null, source: SceneInput? = null): SnapIndex =
             // Native point features are optional; segment snapping must still be attached.
-            if (!file.isFile || file.length() == 0L) SnapIndex(ByteBuffer.allocate(0))
+            if (source == null && (!file.isFile || file.length() == 0L)) SnapIndex(ByteBuffer.allocate(0), 12, packed)
             else
-                java.io.RandomAccessFile(file, "r").use { f ->
+                (source ?: SceneInput()).reader(file).use { f ->
+                    if (f.length() == 0L) return SnapIndex(ByteBuffer.allocate(0), 12, packed)
                     require(f.length() % 12 == 0L && f.length() <= 48000000)
                     SnapIndex(
                         f.channel
                             .map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, f.length())
                             .order(ByteOrder.nativeOrder()),
                         12,
+                        packed,
                     )
                 }
     }

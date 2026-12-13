@@ -22,9 +22,13 @@ internal class OrderedBoundsIndex(private val boxes: List<FrameCoverage>) {
         )
     }
 
-    private val root = build(boxes.indices.toList())
+    // Vulkan prepares every packet once and culls on the GPU. Sorting a
+    // spatial tree for a query covering every bound only to sort the same
+    // indices back into painter order wastes the initial frame.
+    private val tree = lazy { build(boxes.indices.toList()) }
 
     fun query(view: FrameCoverage): List<Int> {
+        if (!tree.isInitialized() && boxes.all { view.contains(it) }) return boxes.indices.toList()
         val result = ArrayList<Int>()
         fun visit(node: Node?) {
             if (node == null || !node.box.intersects(view)) return
@@ -35,7 +39,7 @@ internal class OrderedBoundsIndex(private val boxes: List<FrameCoverage>) {
                 visit(node.b)
             }
         }
-        visit(root)
+        visit(tree.value)
         result.sort()
         return result
     }

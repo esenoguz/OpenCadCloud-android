@@ -35,6 +35,9 @@ extern "C" int cg_parallel_refs(Dwg_Data* dwg){
 }
 // Count bounded handle pairs without changing the actual handle reader.
 // Bad or unusual pages retain its existing incremental allocation path.
+#ifdef __ANDROID__
+extern "C" void cg_hash_direct(struct _inthash*,uint64_t);
+#endif
 extern "C" void cg_reserve_objects(Dwg_Data* dwg,const Bit_Chain* handles){
  if(dwg->object||dwg->num_objects||handles->bit)return;
  size_t at=handles->byte,count=0;
@@ -54,6 +57,9 @@ extern "C" void cg_reserve_objects(Dwg_Data* dwg,const Bit_Chain* handles){
  if(count<1024||count>SIZE_MAX/sizeof(Dwg_Object))return;
  auto objects=static_cast<Dwg_Object*>(cg_calloc(count,sizeof(Dwg_Object)));
  if(!objects)return;
+#ifdef __ANDROID__
+ cg_hash_direct(dwg->object_map,count);
+#endif
  dwg->object=objects;dwg->num_alloced_objects=count;dwg->dirty_refs=0;
  __android_log_print(ANDROID_LOG_INFO,"OpenCadCloudParallel","reservedObjects=%zu bytes=%zu",count,count*sizeof(Dwg_Object));
 }

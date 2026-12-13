@@ -47,8 +47,30 @@ hash_new (uint64_t size)
     }
   hash->elems = 0;
   hash->size = size;
+#if defined(__ANDROID__) && defined(CG_DWG_ALLOCATOR)
+  hash->direct = NULL;
+  hash->direct_size = 0;
+#endif
   return hash;
 }
+
+#if defined(__ANDROID__) && defined(CG_DWG_ALLOCATOR)
+/* OpenCadCloud: handles assigned in sequence benefit from direct indexing.
+   The bounded prefix is sized by the validated object count, never by a
+   file-supplied handle. Sparse and wide handles retain the original map.
+   Complement values so zeroed pages mean HASH_NOT_FOUND, including when
+   the first real object has index zero. Only install before any insertion. */
+void
+cg_hash_direct (dwg_inthash *hash, uint64_t count)
+{
+  if (!hash || hash->elems || hash->direct || count < 16384)
+    return;
+  const uint64_t limit = count > 2097152 ? 4194304 : count * 2;
+  hash->direct = (uint64_t *)calloc (limit, sizeof (uint64_t));
+  if (hash->direct)
+    hash->direct_size = limit;
+}
+#endif
 
 // if exceeds load factor
 static inline int
@@ -104,6 +126,10 @@ hash_func (uint64_t key)
 uint64_t
 hash_get (dwg_inthash *hash, uint64_t key)
 {
+#if defined(__ANDROID__) && defined(CG_DWG_ALLOCATOR)
+  if (key < hash->direct_size)
+    return ~hash->direct[key];
+#endif
   uint64_t i = hash_func (key) % hash->size;
   uint64_t j = i;
   while (hash->array[i].key && hash->array[i].key != key)
@@ -126,6 +152,13 @@ int
 hash_set (dwg_inthash *hash, uint64_t key, uint64_t value)
 {
   uint64_t i, scanned;
+#if defined(__ANDROID__) && defined(CG_DWG_ALLOCATOR)
+  if (hash && key && key < hash->direct_size)
+    {
+      hash->direct[key] = ~value;
+      return 0;
+    }
+#endif
   if (!hash || !hash->array || !hash->size || !key)
     return -1;
   i = hash_func (key) % hash->size;
@@ -164,6 +197,9 @@ hash_set (dwg_inthash *hash, uint64_t key, uint64_t value)
 void
 hash_free (dwg_inthash *hash)
 {
+#if defined(__ANDROID__) && defined(CG_DWG_ALLOCATOR)
+  free (hash->direct);
+#endif
   free (hash->array);
   hash->array = NULL;
   hash->size = 0;

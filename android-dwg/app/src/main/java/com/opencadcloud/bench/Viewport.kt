@@ -1,41 +1,39 @@
 package com.opencadcloud.bench
 
-/** Renderer-thread camera. Anchors are in normalized device coordinates. */
+/** Keep accumulated transforms in doubles. Round only for the renderer. */
 class Viewport {
-    var zoom = .85f
-        private set
+    private var magnification = .85f.toDouble()
+    private var centerX = 0.0
+    private var centerY = 0.0
+    val zoom get() = magnification.toFloat()
+    val x get() = centerX.toFloat()
+    val y get() = centerY.toFloat()
 
-    var x = 0f
-        private set
+    fun fit() = set(.85f, 0f, 0f)
 
-    var y = 0f
-        private set
+    fun pan(dx: Float, dy: Float) = pan(dx.toDouble(), dy.toDouble())
 
-    fun fit() {
-        zoom = .85f
-        x = 0f
-        y = 0f
-    }
-
-    fun pan(dx: Float, dy: Float) {
-        x += dx
-        y += dy
+    fun pan(dx: Double, dy: Double) {
+        centerX += dx
+        centerY += dy
     }
 
     fun set(zoom: Float, x: Float, y: Float) {
         if (!zoom.isFinite() || zoom <= 0f || !x.isFinite() || !y.isFinite()) return
-        this.zoom = zoom.coerceAtMost(20000f)
-        this.x = x
-        this.y = y
+        magnification = zoom.coerceAtMost(20000f).toDouble()
+        centerX = x.toDouble()
+        centerY = y.toDouble()
     }
 
-    fun scale(factor: Float, anchorX: Float, anchorY: Float) {
-        if (!factor.isFinite() || factor <= 0f) return
-        val next = (zoom * factor).coerceAtMost(20000f)
-        if (next <= 0f || !anchorX.isFinite() || !anchorY.isFinite()) return
-        val ratio = next / zoom
-        x = anchorX - (anchorX - x) * ratio
-        y = anchorY - (anchorY - y) * ratio
-        zoom = next
+    fun scale(factor: Float, anchorX: Float, anchorY: Float) = scale(factor.toDouble(), anchorX, anchorY)
+
+    fun scale(factor: Double, anchorX: Float, anchorY: Float) {
+        if (factor == 1.0 || !factor.isFinite() || factor <= 0.0) return
+        val next = (magnification * factor).coerceAtMost(20000.0)
+        if (next.toFloat() <= 0f || !anchorX.isFinite() || !anchorY.isFinite()) return
+        val ratio = next / magnification
+        centerX = anchorX - (anchorX - centerX) * ratio
+        centerY = anchorY - (anchorY - centerY) * ratio
+        magnification = next
     }
 }

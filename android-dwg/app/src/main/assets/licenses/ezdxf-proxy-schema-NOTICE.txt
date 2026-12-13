@@ -11,4 +11,4 @@ The 2026-11-18 saved_proxy_text.h implementation uses the pinned ACadSharp
 writer as its primary field-layout reference. The above ezdxf schema was
 also inspected to corroborate extended text fields and radians for oblique
 angles. This notice does not claim that the Python library is linked into
-the app or assign a license to unrelated CADGateway source.
+the app or assign a license to unrelated OpenCadCloud source.

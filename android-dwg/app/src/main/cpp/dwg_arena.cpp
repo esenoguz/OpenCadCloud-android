@@ -1,4 +1,5 @@
 #include "dwg_arena.h"
+#include "arena_length.h"
 #include "lazy_records.h"
 #include <sys/mman.h>
 #include <unistd.h>
@@ -32,13 +33,31 @@ std::atomic<size_t> residentLimit{512*1024*1024};
 thread_local bool ramFirst=false;
 thread_local size_t spilled=0;
 thread_local std::map<size_t,std::vector<void*>> reusable;
+// Reference resolution touches millions of fixed-size records in order.
+// Give them dedicated arena slabs, sharing one allocation header per slab.
+// Slabs use the same backing, pressure checks and lifetime as all other data.
+struct HandlePool {
+  size_t calls = 0, stride = 0, remaining = 0;
+  unsigned char* next = nullptr;
+  void* released = nullptr;
+  std::vector<uintptr_t> starts;
+  static constexpr size_t slab = 2 * 1024 * 1024;
+
+  bool contains(const void* p) const {
+    if (starts.empty()) return false;
+    const auto address = reinterpret_cast<uintptr_t>(p);
+    auto it = std::upper_bound(starts.begin(), starts.end(), address);
+    return it != starts.begin() && address - *--it < slab;
+  }
+};
+thread_local HandlePool handles;
 bool owner(const void* p){auto v=reinterpret_cast<uintptr_t>(p);auto it=std::upper_bound(ranges.begin(),ranges.end(),std::make_pair(v,UINTPTR_MAX));if(it==ranges.begin())return false;--it;return v>=it->first+sizeof(Header)&&v<it->second;}
 }
 extern "C" int cg_arena_begin(const char* path){
  cg_arena_end();std::string name=std::string(path)+".arena-XXXXXX";std::vector<char> text(name.begin(),name.end());text.push_back(0);
  fd=mkstemp(text.data());if(fd<0)return 0;unlink(text.data());return 1;
 }
-extern "C" void cg_arena_end(){cg_lazy_reset();reusable.clear();for(auto& s:segments)if(s.base)munmap(s.base,s.bytes);segments.clear();ranges.clear();if(fd>=0)close(fd);fd=-1;allocated=0;requested=0;spilled=0;smallCurrent=SIZE_MAX;reclaimCursor=0;}
+extern "C" void cg_arena_end(){cg_lazy_reset();handles = {};reusable.clear();for(auto& s:segments)if(s.base)munmap(s.base,s.bytes);segments.clear();ranges.clear();if(fd>=0)close(fd);fd=-1;allocated=0;requested=0;spilled=0;smallCurrent=SIZE_MAX;reclaimCursor=0;}
 extern "C" size_t cg_arena_bytes(){return allocated;}
 extern "C" size_t cg_arena_requested(){return requested;}
 extern "C" void cg_arena_limit(size_t bytes){residentLimit=std::max<size_t>(64*1024*1024,bytes);}
@@ -112,8 +131,8 @@ extern "C" void cg_arena_cool(){
   }
  }
 }
-static void* allocate(size_t n,bool growing){
- if(fd<0)return malloc(n);
+static void* allocate(size_t n,bool growing,bool zero=false){
+ if(fd<0)return zero ? calloc(1,n) : malloc(n);
 #ifdef __ANDROID__
  if(n>=16*1024*1024){size_t live=0,used=0;for(auto& s:segments)if(s.base){live+=s.bytes;used+=s.used;}__android_log_print(ANDROID_LOG_INFO,"OpenCadCloudArena","requestMb=%zu liveMb=%zu usedMb=%zu logicalMb=%zu",n/1048576,live/1048576,used/1048576,allocated/1048576);}
 #endif
@@ -134,13 +153,20 @@ static void* allocate(size_t n,bool growing){
    tail->size=0;tail->capacity=h->capacity-capacity-sizeof(Header);
    reusable[tail->capacity].push_back(tail+1);h->capacity=capacity;
   }
-  h->size=n;requested+=n;return p;
+    h->size=n;requested+=n;
+  // Only recycled payloads can contain previous data. Fresh bump allocations
+  // occupy untouched bytes in anonymous pages or newly extended file ranges.
+  return zero ? memset(p,0,n) : p;
  }}
  size_t bytes=(capacity+sizeof(Header)+alignof(max_align_t)-1)&~(alignof(max_align_t)-1);
  const bool dedicated=capacity>=1024*1024;
  size_t index=smallCurrent;
  if(dedicated||index>=segments.size()||!segments[index].base||segments[index].bytes-segments[index].used<bytes){
-  size_t length=((dedicated?bytes:std::max(CHUNK,bytes))+4095)&~size_t(4095);
+  // Every subsequent file mapping must start on a device page boundary.
+  static const long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0 || CHUNK % page) return nullptr;
+  const size_t length = occ::arenaLength(dedicated ? bytes : std::max(CHUNK, bytes), page);
+  if (!length || length > INT64_MAX) return nullptr;
   if(allocated>size_t(INT64_MAX)-length||ftruncate(fd,allocated+length))return nullptr;
   // Don't first create a huge anonymous buffer that already cannot fit and
   // immediately copy it to disk. New allocations overflow directly to backing.
@@ -153,10 +179,41 @@ static void* allocate(size_t n,bool growing){
  }
  auto& s=segments[index];auto h=reinterpret_cast<Header*>(s.base+s.used);h->size=n;h->capacity=capacity;s.used=dedicated?s.bytes:s.used+bytes;requested+=n;return h+1;
 }
+extern "C" void* cg_new_handle(size_t size) {
+  auto& pool = handles;
+  if (fd < 0 || ++pool.calls < 8192 || size < sizeof(void*) ||
+      size > HandlePool::slab || (pool.stride && pool.stride != size))
+    return cg_calloc(1, size);
+  pool.stride = size;
+  if (pool.released) {
+    void* p = pool.released;
+    memcpy(&pool.released, p, sizeof(void*));
+    return memset(p, 0, size);
+  }
+  if (pool.remaining < size) {
+    auto* block = static_cast<unsigned char*>(allocate(HandlePool::slab, false));
+    if (!block) return cg_calloc(1, size);
+    const auto address = reinterpret_cast<uintptr_t>(block);
+    pool.starts.insert(std::lower_bound(pool.starts.begin(), pool.starts.end(), address), address);
+    pool.next = block;
+    pool.remaining = HandlePool::slab;
+  }
+  // Fresh dedicated anonymous or newly extended file mappings are zeroed.
+  auto* p = pool.next;
+  pool.next += size;
+  pool.remaining -= size;
+  return p;
+}
 extern "C" void* cg_malloc(size_t n){return allocate(n,false);}
-extern "C" void* cg_calloc(size_t n,size_t size){if(size&&n>SIZE_MAX/size)return nullptr;void* p=cg_malloc(n*size);if(p&&(n*size<1024*1024||!owner(p)))memset(p,0,n*size);return p;}
+extern "C" void* cg_calloc(size_t n,size_t size){if(size&&n>SIZE_MAX/size)return nullptr;return allocate(n*size,false,true);}
 extern "C" char* cg_strdup(const char* text){size_t n=strlen(text)+1;auto p=static_cast<char*>(cg_malloc(n));if(p)memcpy(p,text,n);return p;}
-extern "C" void cg_free(void* p){if(!p)return;if(owner(p)){
+extern "C" void cg_free(void* p){if(!p)return;
+ if(handles.contains(p)){
+   memcpy(p, &handles.released, sizeof(void*));
+   handles.released = p;
+   return;
+ }
+ if(owner(p)){
  auto h=static_cast<Header*>(p)-1;
  requested-=h->size;
  if(h->capacity>=1024*1024){for(auto& s:segments)if(s.base==reinterpret_cast<unsigned char*>(h)){
@@ -166,6 +223,15 @@ extern "C" void cg_free(void* p){if(!p)return;if(owner(p)){
  static thread_local unsigned frees=0;if((++frees&4095)==0)cg_arena_cool();return;}free(p);}
 extern "C" void* cg_realloc(void* p,size_t n){
  if(!p)return cg_malloc(n);if(!n){cg_free(p);return nullptr;}
+ if(handles.contains(p)){
+   if(n == handles.stride) return p;
+   void* copy = cg_malloc(n);
+   if(copy){
+     memcpy(copy, p, std::min(n, handles.stride));
+     cg_free(p);
+   }
+   return copy;
+ }
  if(!owner(p))return realloc(p,n);
  auto h=static_cast<Header*>(p)-1;
  // EED strings are initially decoded into a packet-sized buffer, then shrunk.

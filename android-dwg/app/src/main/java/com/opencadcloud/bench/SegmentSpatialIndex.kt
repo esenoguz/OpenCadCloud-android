@@ -1,11 +1,12 @@
 package com.opencadcloud.bench
 
+import java.io.DataOutputStream
 import java.nio.ByteBuffer
 import java.util.PriorityQueue
 import kotlin.math.*
 
 /** Two-level immutable BVH. Mesh coordinates are indexed once, never expanded per placement. */
-internal class SegmentSpatialIndex(private val scene: RenderScene) {
+internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBuffer? = null) {
     private class Entry(val box: DoubleArray, val first: Int, val end: Int)
 
     private class Node(
@@ -16,13 +17,17 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
         val right: Node?,
     )
 
-    private class Tree(entries: MutableList<Entry>) {
+    private interface Search {
+        fun query(box: DoubleArray, visit: (Entry) -> Unit)
+    }
+
+    private class Tree : Search {
         private val boxes: DoubleArray
         private val ranges: IntArray
         private val nodeBoxes: DoubleArray
         private val nodes: IntArray
 
-        init {
+        constructor(entries: MutableList<Entry>) {
             fun build(from: Int, until: Int): Node? {
                 if (from == until) return null
                 val box =
@@ -36,7 +41,11 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
                     if (k < 2) min(box[k], entries[i].box[k]) else max(box[k], entries[i].box[k])
                 if (until - from <= 8) return Node(box, from, until, null, null)
                 val axis = if (box[2] - box[0] >= box[3] - box[1]) 0 else 1
-                entries.subList(from, until).sortWith(compareBy { it.box[axis] + it.box[axis + 2] })
+                entries.subList(from, until).sortWith { a, b ->
+                    val x = a.box[axis] + a.box[axis + 2]
+                    val y = b.box[axis] + b.box[axis + 2]
+                    x.compareTo(y)
+                }
                 val mid = (from + until) / 2
                 return Node(box, from, until, build(from, mid), build(mid, until))
             }
@@ -69,11 +78,65 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
             // otherwise lengthen concurrent GC during renderer image allocation.
         }
 
+        val packedSize get() = 8L + 20L * ranges.size + 12L * nodes.size
+
+        fun write(out: DataOutputStream) {
+            out.writeInt(ranges.size / 2)
+            out.writeInt(nodes.size / 4)
+            boxes.forEach { out.writeDouble(it) }
+            ranges.forEach { out.writeInt(it) }
+            nodeBoxes.forEach { out.writeDouble(it) }
+            nodes.forEach { out.writeInt(it) }
+        }
+
+        // Only decode the fixed balanced topology emitted by build(). Never
+        // follow unvalidated node pointers from disk, even for a valid CRC.
+        constructor(input: ByteBuffer, maxEntries: Int, valid: (Int, Int) -> Boolean) {
+            val count = input.int
+            val n = input.int
+            require(count in 0..maxEntries && n in 0..count)
+            require(count * 40L + n * 48L <= input.remaining())
+            fun bounds(length: Int): DoubleArray {
+                val result = DoubleArray(length)
+                input.asDoubleBuffer().get(result)
+                input.position(input.position() + length * 8)
+                require(result.all { it.isFinite() })
+                return result
+            }
+            fun integers(length: Int): IntArray {
+                val result = IntArray(length)
+                input.asIntBuffer().get(result)
+                input.position(input.position() + length * 4)
+                return result
+            }
+            boxes = bounds(count * 4)
+            ranges = integers(count * 2)
+            for (i in ranges.indices step 2) require(valid(ranges[i], ranges[i + 1]))
+            nodeBoxes = bounds(n * 4)
+            nodes = integers(n * 4)
+            var next = 0
+            fun verify(from: Int, until: Int) {
+                val at = next++ * 4
+                require(at < nodes.size && nodes[at] == from && nodes[at + 1] == until)
+                if (until - from <= 8) {
+                    require(nodes[at + 2] == -1 && nodes[at + 3] == -1)
+                } else {
+                    val mid = (from + until) / 2
+                    require(nodes[at + 2] == next)
+                    verify(from, mid)
+                    require(nodes[at + 3] == next)
+                    verify(mid, until)
+                }
+            }
+            if (count > 0) verify(0, count)
+            require(next == n)
+        }
+
         fun all(visit: (Entry) -> Unit) {
             for (i in ranges.indices step 2) visit(Entry(EMPTY, ranges[i], ranges[i + 1]))
         }
 
-        fun query(box: DoubleArray, visit: (Entry) -> Unit) {
+        override fun query(box: DoubleArray, visit: (Entry) -> Unit) {
             fun intersects(bounds: DoubleArray, at: Int) =
                 bounds[at + 2] >= box[0] &&
                     bounds[at] <= box[2] &&
@@ -98,21 +161,115 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
         }
     }
 
-    private val meshes =
-        scene.blocks.meshes.map { buffer -> Tree(chunks(buffer, 0, buffer.limit() / 12, 12, null)) }
+    private val meshes: List<Lazy<Tree>>
+    private val eager = scene.blocks.meshes.indices.filter { scene.blocks.meshes[it].limit() >= EAGER_BYTES }
+
+    internal fun write(out: DataOutputStream, limit: Long = MAX_BYTES): Boolean {
+        val size = 8L + root.packedSize + eager.sumOf { 4L + meshes[it].value.packedSize }
+        if (size > limit) return false
+        out.writeInt(MAGIC)
+        out.writeInt(eager.size)
+        eager.forEach { id ->
+            out.writeInt(id)
+            meshes[id].value.write(out)
+        }
+        root.write(out)
+        return true
+    }
+
+    companion object {
+        @Volatile private var nativeAvailable = true
+        private const val MAGIC = 0x42564831 // BVH1
+        private const val EAGER_BYTES = 1024 * 1024
+        const val MAX_BYTES = 12L * 1024 * 1024
+    }
+
     private val root: Tree
+    private val tiles = scene.levels.lastOrNull { it.isNotEmpty() }.orEmpty()
+    // The decoder already computed the outer bounds. Index detailed chunks only
+    // for tiles hit by snap queries. Cache at most 512 tiles of 4096 vertices.
+    private val details = object : LinkedHashMap<Int, Search>(64, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Search>) = size > 512
+    }
+
+    // World-space tile chunks only. The native path preserves the tree's
+    // leaf order so equal-distance candidates retain the same priority.
+    private class FlatTile(val rows: DoubleArray, val tile: RenderTile) : Search {
+        override fun query(box: DoubleArray, visit: (Entry) -> Unit) {
+            for (i in 0 until rows.size step 5) {
+                if (rows[i + 2] < box[0] || rows[i] > box[2] ||
+                    rows[i + 3] < box[1] || rows[i + 1] > box[3]) continue
+                val start = tile.first + rows[i + 4].toInt()
+                visit(Entry(EMPTY, start, min(start + 64, tile.first + tile.count)))
+            }
+        }
+        companion object {
+            private val EMPTY = DoubleArray(0)
+        }
+    }
+
+    private fun flat(tile: RenderTile): Search? {
+        if (tile.count !in 2..4096 || scene.stride != 12 || !scene.vertices.isDirect ||
+            scene.vertices.order() != java.nio.ByteOrder.LITTLE_ENDIAN ||
+            tile.first < 0 || tile.first.toLong() + tile.count > scene.vertices.limit() / 12 ||
+            !nativeAvailable) return null
+        val rows = DoubleArray(((tile.count + 63) / 64) * 5)
+        val n = try {
+            VulkanNative.pickTile(scene.vertices, tile.first, tile.count, scene.rootMatrix, rows)
+        } catch (_: LinkageError) {
+            nativeAvailable = false
+            return null
+        }
+        if (n < 0) return null
+        return FlatTile(if (n * 5 == rows.size) rows else rows.copyOf(n * 5), tile)
+    }
+
+    private fun detail(id: Int): Search = synchronized(details) {
+        val tile = tiles[id]
+        details[id] ?: (flat(tile) ?: Tree(
+            chunks(scene.vertices, tile.first, tile.first + tile.count, scene.stride, scene.rootMatrix)
+        )).also { if (tile.count <= 4096) details[id] = it }
+    }
 
     init {
+        if (saved != null) require(saved.int == MAGIC && saved.int == eager.size)
+        meshes = scene.blocks.meshes.mapIndexed { id, buffer ->
+            val end = buffer.limit() / 12
+            if (buffer.limit() < EAGER_BYTES) {
+                lazy { Tree(chunks(buffer, 0, end, 12, null)) }
+            } else if (saved == null) {
+                lazyOf(Tree(chunks(buffer, 0, end, 12, null)))
+            } else {
+                require(saved.int == id)
+                lazyOf(Tree(saved, (end + 63) / 64) { first, last ->
+                    first in 0 until end && first % 64 == 0 && last == min(first + 64, end)
+                })
+            }
+        }
+        root = if (saved == null) buildRoot() else {
+            val placements = scene.blocks.placements
+            val expected = tiles.size + placements.count { it.flags and 1 != 0 }
+            require(saved.getInt(saved.position()) == expected)
+            Tree(saved, expected) { id, end ->
+                end == 0 && (id in tiles.indices ||
+                    (id < 0 && id >= -placements.size && placements[-id - 1].flags and 1 != 0))
+            }.also { require(!saved.hasRemaining()) }
+        }
+    }
+
+    private fun buildRoot(): Tree {
         val entries = mutableListOf<Entry>()
-        for (tile in scene.levels.lastOrNull { it.isNotEmpty() }.orEmpty()) entries.addAll(
-            chunks(
-                scene.vertices,
-                tile.first,
-                tile.first + tile.count,
-                scene.stride,
-                scene.rootMatrix,
-            )
-        )
+        // RenderScene stores transformed bounds as floats. Expand for both
+        // multiply and add rounding, including cancellation near the origin.
+        fun margin(a: Float, b: Float, offset: Float): Double =
+            4.0 * (Math.ulp(max(abs(a), abs(b))).toDouble() + Math.ulp(offset))
+        tiles.forEachIndexed { id, tile ->
+            val dx = margin(tile.minX, tile.maxX, scene.rootMatrix[6])
+            val dy = margin(tile.minY, tile.maxY, scene.rootMatrix[7])
+            entries.add(Entry(doubleArrayOf(
+                tile.minX - dx, tile.minY - dy, tile.maxX + dx, tile.maxY + dy,
+            ), id, 0))
+        }
         scene.blocks.placements.forEachIndexed { i, p ->
             if (p.flags and 1 != 0)
                 entries.add(
@@ -128,7 +285,7 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
                     )
                 )
         }
-        root = Tree(entries)
+        return Tree(entries)
     }
 
     private fun chunks(
@@ -173,10 +330,34 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
         limit: Int = 96,
         modelOnly: Boolean = false,
     ): List<DoubleArray> {
-        data class Candidate(val distance: Double, val segment: DoubleArray)
-        val selected = PriorityQueue<Candidate>(compareByDescending { it.distance })
+        if (limit <= 0) return emptyList()
+        class Candidate(var distance: Double, val segment: DoubleArray)
+        val selected = PriorityQueue<Candidate> { a, b -> b.distance.compareTo(a.distance) }
+        // Keep add-then-poll ordering for exact distance ties. Recycle only
+        // the removed entry, never modify an object still in the heap.
+        var spare: Candidate? = null
         val box = doubleArrayOf(p.x - radius, p.y - radius, p.x + radius, p.y + radius)
-        fun collect(buffer: ByteBuffer, stride: Int, entry: Entry, m: FloatArray) {
+        // Preserve the original inverse-transform aperture even for nearly
+        // singular block placements. Prune only in world space.
+        val aperture = box.copyOf()
+        // Once full, the heap can only accept closer candidates. Tighten the
+        // world-space search after each chunk without changing traversal order.
+        var extent = radius
+        val guard = 32.0 * Math.ulp(maxOf(1.0, abs(p.x), abs(p.y), radius))
+        val scratch = DoubleArray(32 * 6)
+        fun offer(d: Double, x: Double, y: Double, u: Double, w: Double, leader: Double) {
+            if (d > radius * radius || (selected.size >= limit && d >= selected.element().distance)) return
+            val item = spare ?: Candidate(d, DoubleArray(5))
+            item.distance = d
+            item.segment[0] = x
+            item.segment[1] = y
+            item.segment[2] = u
+            item.segment[3] = w
+            item.segment[4] = leader
+            selected.add(item)
+            spare = if (selected.size > limit) selected.poll() else null
+        }
+        fun managed(buffer: ByteBuffer, stride: Int, entry: Entry, m: FloatArray) {
             for (v in entry.first until entry.end step 2) {
                 val a = v * stride
                 val b = (v + 1) * stride
@@ -197,22 +378,71 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
                 if (length <= 1e-24) continue
                 val t = (((p.x - x) * dx + (p.y - y) * dy) / length).coerceIn(0.0, 1.0)
                 val d = (x + t * dx - p.x).pow(2) + (y + t * dy - p.y).pow(2)
-                if (
-                    d > radius * radius || (selected.size >= limit && d >= selected.peek().distance)
-                )
-                    continue
-                selected.add(
-                    Candidate(
-                        d,
-                        doubleArrayOf(x, y, u, w, if (flags == 250 || flags == 251) 1.0 else 0.0),
-                    )
-                )
-                if (selected.size > limit) selected.poll()
+                offer(d, x, y, u, w, if (flags == 250 || flags == 251) 1.0 else 0.0)
             }
         }
-        root.query(box) { entry ->
-            if (entry.first >= 0) collect(scene.vertices, scene.stride, entry, scene.rootMatrix)
-            else {
+        fun tighten(distance: Double) {
+            val bound = sqrt(distance) + guard
+            if (bound < extent) {
+                extent = bound
+                box[0] = p.x - bound
+                box[1] = p.y - bound
+                box[2] = p.x + bound
+                box[3] = p.y + bound
+            }
+        }
+        fun collect(buffer: ByteBuffer, stride: Int, entry: Entry, m: FloatArray) {
+            val count = if (nativeAvailable && stride == 12 && buffer.isDirect &&
+                buffer.order() == java.nio.ByteOrder.LITTLE_ENDIAN && entry.end <= buffer.limit() / 12) {
+                try {
+                    VulkanNative.pickChunk(buffer, entry.first, entry.end - entry.first, m, p.x, p.y,
+                        if (selected.size == limit) selected.element().distance else radius * radius,
+                        modelOnly, scratch)
+                } catch (_: LinkageError) {
+                    nativeAvailable = false
+                    -1
+                }
+            } else -1
+            if (count < 0) managed(buffer, stride, entry, m)
+            else for (i in 0 until count * 6 step 6)
+                offer(scratch[i], scratch[i + 1], scratch[i + 2], scratch[i + 3], scratch[i + 4], scratch[i + 5])
+            if (selected.size == limit) tighten(selected.element().distance)
+        }
+        // Accumulate leading detail tiles in one query-local heap. Switch once,
+        // in traversal order, at the first placement or unsupported format.
+        var batch = limit == 96 && nativeAvailable && radius.isFinite() && radius > 0
+        var state: DoubleArray? = null
+        var used = 0
+        fun drain() {
+            batch = false
+            val rows = state ?: return
+            for (i in 0 until used * 6 step 6)
+                offer(rows[i], rows[i + 1], rows[i + 2], rows[i + 3], rows[i + 4], rows[i + 5])
+            state = null
+        }
+        root.query(box) visit@ { entry ->
+            val tree = if (entry.first >= 0) detail(entry.first) else null
+            if (batch && tree is FlatTile) {
+                val values = state ?: DoubleArray(96 * 6).also { state = it }
+                val n = try {
+                    VulkanNative.pickBatch(scene.vertices, tree.tile.first, tree.tile.count,
+                        scene.rootMatrix, tree.rows, p.x, p.y, radius, guard, modelOnly, values, used)
+                } catch (_: LinkageError) {
+                    nativeAvailable = false
+                    -1
+                }
+                if (n >= 0) {
+                    used = n
+                    if (used == limit) tighten(values[0])
+                    return@visit
+                }
+            }
+            if (batch) drain()
+            if (tree != null) {
+                tree.query(box) {
+                    collect(scene.vertices, scene.stride, it, scene.rootMatrix)
+                }
+            } else {
                 val instance = scene.blocks.placements[-entry.first - 1]
                 val m = instance.matrix
                 val det = m[0].toDouble() * m[4] - m[3].toDouble() * m[1]
@@ -224,8 +454,8 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
                             Double.NEGATIVE_INFINITY,
                             Double.NEGATIVE_INFINITY,
                         )
-                    for (x in doubleArrayOf(box[0], box[2])) for (y in
-                        doubleArrayOf(box[1], box[3])) {
+                    for (x in doubleArrayOf(aperture[0], aperture[2])) for (y in
+                        doubleArrayOf(aperture[1], aperture[3])) {
                         val px = x - m[6]
                         val py = y - m[7]
                         val u = (m[4] * px - m[3] * py) / det
@@ -235,17 +465,18 @@ internal class SegmentSpatialIndex(private val scene: RenderScene) {
                         local[2] = max(local[2], u)
                         local[3] = max(local[3], v)
                     }
-                    meshes[instance.mesh].query(local) {
+                    meshes[instance.mesh].value.query(local) {
                         collect(scene.blocks.meshes[instance.mesh], 12, it, m)
                     }
                 } else {
                     // Degenerate transforms may still produce a valid projected line.
-                    meshes[instance.mesh].all { part ->
+                    meshes[instance.mesh].value.all { part ->
                         collect(scene.blocks.meshes[instance.mesh], 12, part, m)
                     }
                 }
             }
         }
+        if (batch) drain()
         return selected.toList().sortedBy { it.distance }.map { it.segment }
     }
 }

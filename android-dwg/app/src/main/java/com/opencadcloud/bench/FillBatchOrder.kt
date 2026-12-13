@@ -7,9 +7,13 @@ package com.opencadcloud.bench
 object FillBatchOrder {
     fun reorder(commands: List<FillCommand>, blocks: BlockMeshes): List<FillCommand> {
         val result = ArrayList<FillCommand>(commands.size)
-        val window = ArrayList<FillCommand>(512)
+        val window = ArrayList<FillCommand>(minOf(512, commands.size))
         fun flush() {
-            if (window.isEmpty()) return
+            if (window.size <= 2) {
+                for (command in window) result.add(command)
+                window.clear()
+                return
+            }
             val groups = LinkedHashMap<Int, MutableList<FillCommand>>()
             for (c in window) groups
                 .getOrPut(blocks.placements[c.instance].mesh) { ArrayList() }

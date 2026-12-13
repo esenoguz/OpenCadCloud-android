@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -445,7 +446,7 @@ internal fun Entry(
     }
 }
 
-// Keep only the empty home screen and its menu. An unplaced child cannot draw or receive taps.
+// Keep display lists alive across empty-home transitions. Alpha alone would still allow taps.
 @Composable
 private fun BoxScope.RetainedPanel(
     visible: () -> Boolean,
@@ -456,13 +457,14 @@ private fun BoxScope.RetainedPanel(
         content()
         return
     }
-    androidx.compose.ui.layout.Layout(content = { Box(Modifier.fillMaxSize(), content = content) }) {
-        children, constraints ->
-        val child = children.single().measure(constraints)
-        layout(child.width, child.height) {
-            if (visible()) child.placeWithLayer(0, 0)
-        }
-    }
+    Box(
+        Modifier.fillMaxSize().focusProperties { canFocus = visible() }.graphicsLayer {
+            val shown = visible()
+            translationX = if (shown) 0f else size.width * 2f
+            alpha = if (shown) 1f else 0f
+        },
+        content = content,
+    )
 }
 
 @Composable
@@ -533,7 +535,7 @@ internal fun PocketUi(
     val Edge = MaterialTheme.colorScheme.outline
     var viewer by remember { mutableStateOf<DrawingView?>(null) }
     var route by rememberSaveable { mutableStateOf("viewer") }
-    // Once visited, switch the two empty-home panels during placement, not screen composition.
+    // Once visited, switch the two empty-home panels through layer properties, not screen composition.
     val canRetain = !loaded && !busy && recentFiles.isEmpty() && status == "DWG seçerek başlayın"
     val page by remember(canRetain) {
         derivedStateOf(structuralEqualityPolicy()) {
@@ -943,7 +945,7 @@ internal fun PocketUi(
             if (!loaded) Box(Modifier.fillMaxSize().background(Base))
             if (page == "viewer") {
                 RetainedPanel({ route == "viewer" }, retain = canRetain) {
-                    DrawingDotBackground(viewer, Accent.copy(alpha = .24f))
+                    DrawingDotBackground(viewer, Accent.copy(alpha = .24f), loaded)
                     if (!loaded && !busy)
                         RecentDrawingsPanel(recentFiles, onOpen) { file -> onLocalOpen(file) }
                 }
