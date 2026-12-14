@@ -1044,11 +1044,34 @@ class MainActivity : ComponentActivity() {
                         ?.use { if (it.moveToFirst()) it.getString(0) else null }
                     ?: "drawing.dwg"
                 if (!name.endsWith(".dwg", true)) error("Yalnızca DWG dosyaları açılabilir")
-                val available = noBackupFilesDir.usableSpace
+                var available = noBackupFilesDir.usableSpace
                 val sizeHint = localFile?.length() ?: metadata?.second ?: runCatching {
                     contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
                         ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
                 }.getOrNull() ?: 0L
+                val priorOrigin = drawingOrigins.getString(uri.toString(), null) ?: uri.toString()
+                val aliases = if (ramRetry) emptyList() else
+                    drawingOrigins.all
+                        .filterValues { it == priorOrigin }
+                        .keys
+                        .mapNotNull {
+                            Uri.parse(it).takeIf { u -> u.scheme == "file" }?.path?.let(::File)
+                        }
+                val originalFile =
+                    Uri.parse(priorOrigin).takeIf { it.scheme == "file" }?.path?.let(::File)
+                val hint = if (ramRetry) null else
+                    SceneCache.candidateKey(File(filesDir, "recent-drawings"), aliases + listOfNotNull(originalFile), sizeHint)
+                // Recheck usable space before moving all reader spill files into RAM.
+                if (!quiet && !ramRetry && id == serial && SceneCache.needsRam(available, sizeHint)) {
+                    try {
+                        val cache = SceneCache.workspace(noBackupFilesDir, "dwg-v60-stable-faces")
+                        SceneCache.retireVersions(cache.parentFile!!, cache)
+                        SceneCache.reclaimForOpen(cache, hint ?: "-", SceneCache.workspaceBytes(sizeHint))
+                        available = noBackupFilesDir.usableSpace
+                    } catch (_: java.io.IOException) {
+                        // The bounded volatile path still works on a full volume.
+                    }
+                }
                 val ram = if (ramRetry || SceneCache.needsRam(available, sizeHint)) RamScene() else null
                 owned = ram
                 val root = if (ram != null) {
@@ -1080,16 +1103,6 @@ class MainActivity : ComponentActivity() {
                         ?.forEach { it.delete() }
                     root
                 }
-                val priorOrigin = drawingOrigins.getString(uri.toString(), null) ?: uri.toString()
-                val aliases = if (ram != null) emptyList() else
-                    drawingOrigins.all
-                        .filterValues { it == priorOrigin }
-                        .keys
-                        .mapNotNull {
-                            Uri.parse(it).takeIf { u -> u.scheme == "file" }?.path?.let(::File)
-                        }
-                val originalFile =
-                    Uri.parse(priorOrigin).takeIf { it.scheme == "file" }?.path?.let(::File)
                 fun verify(dir: SceneDirectory, speculative: Boolean) = verifier.submit<Pair<JSONObject?, Long>> {
                     val begin = SystemClock.elapsedRealtime()
                     val value = dir.read { id == serial && !(speculative && skipEarly.get()) }?.let { raw ->
@@ -1101,8 +1114,7 @@ class MainActivity : ComponentActivity() {
                     }
                     value to (SystemClock.elapsedRealtime() - begin)
                 }
-                val candidate = if (force || ram != null) null else
-                    SceneCache.candidateKey(File(filesDir, "recent-drawings"), aliases + listOfNotNull(originalFile), sizeHint)
+                val candidate = if (force || ram != null) null else hint
                 val early = candidate?.let { verify(SceneDirectory(root, it), true) }
                 val input = if (ram != null) File(root, "input-$id.dwg")
                     else File.createTempFile("input-", ".dwg", root).also { stagedInput = it }

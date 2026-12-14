@@ -184,7 +184,10 @@ open class DecodeService : Service() {
                                 Bundle().apply {
                                     putString(
                                         "error",
-                                        "Cihazı korumak için $phase durduruldu (${budgetMb.get()} MB adaptif bütçe). Diğer uygulamaları kapatıp tekrar deneyin.",
+                                        if (ramBytes > 0L)
+                                            "Geçici dosyalar için depolama alanı yetersiz ve RAM sınırına ulaşıldı. Cihazda yer açıp tekrar deneyin."
+                                        else
+                                            "Cihazı korumak için $phase durduruldu (${budgetMb.get()} MB adaptif bütçe). Diğer uygulamaları kapatıp tekrar deneyin.",
                                     )
                                 },
                             )

@@ -75,10 +75,13 @@ object SceneCache {
         }
     }
 
-    internal fun needsRam(available: Long, sourceBytes: Long): Boolean {
+    internal fun needsRam(available: Long, sourceBytes: Long): Boolean =
+        available < workspaceBytes(sourceBytes)
+
+    internal fun workspaceBytes(sourceBytes: Long): Long {
         val mb = 1024L * 1024
         val estimate = sourceBytes.takeIf { it in 1..128 * mb } ?: (128 * mb)
-        return available < maxOf(512 * mb, 128 * mb + estimate * 24)
+        return maxOf(512 * mb, 128 * mb + estimate * 24)
     }
 
     // Only formats emitted by the decoder and SceneDirectory are disposable.
@@ -122,6 +125,16 @@ object SceneCache {
                     .filter(::artifact)
                     .forEach { it.delete() }
             }
+    }
+
+    /** Never sacrifice cached scenes if the full disk workspace cannot fit anyway. */
+    fun reclaimForOpen(root: File, keep: String, required: Long, free: () -> Long = { root.usableSpace }) {
+        val missing = required - free()
+        if (missing <= 0L) return
+        val possible = root.listFiles().orEmpty().asSequence()
+            .filter { artifact(it) && !it.name.startsWith(keep) }
+            .sumOf { it.length() }
+        if (possible >= missing) makeRoom(root, keep, required, freeBytes = free)
     }
 
     /** Release only reproducible cache groups when decode workspace needs disk space. */

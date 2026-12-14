@@ -354,6 +354,19 @@ class SceneDirectoryTest {
         assertTrue(File(target.path + ".edited").isFile)
     }
 
+    @Test fun diskPreflightKeepsCandidateAndOriginalAndAvoidsFutileEviction() {
+        val dir = temp.newFolder("space")
+        val input = File(dir, "original.dwg").apply { writeBytes(ByteArray(512)) }
+        val active = File(dir, "$key.occ").apply { writeBytes(ByteArray(512)) }
+        val stale = File(dir, "e".repeat(64) + ".scene").apply { writeBytes(ByteArray(128)) }
+        SceneCache.reclaimForOpen(dir, key, 256) { 0L }
+        assertTrue(stale.exists())
+        SceneCache.reclaimForOpen(dir, key, 256) { if (stale.exists()) 128L else 256L }
+        assertFalse(stale.exists())
+        assertTrue(active.exists())
+        assertTrue(input.exists())
+    }
+
     @Test fun fullVolumeAndUnknownSizesUseBoundedVolatileWorkspace() {
         val mb = 1024L * 1024
         assertTrue(SceneCache.needsRam(0, 86946179))
