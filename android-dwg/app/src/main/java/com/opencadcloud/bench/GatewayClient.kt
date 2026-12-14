@@ -172,7 +172,7 @@ class GatewayClient(
         }
     }
 
-    fun login(username: String, password: String): String {
+    private fun refreshCsrf() {
         val html = text("/auth")
         csrf =
             Regex(
@@ -182,6 +182,10 @@ class GatewayClient(
                 .find(html)
                 ?.groupValues
                 ?.get(1) ?: error("OpenCadCloud giriş sayfası doğrulanamadı.")
+    }
+
+    fun login(username: String, password: String): String {
+        refreshCsrf()
         text(
             "/api/auth/login",
             body = JSONObject().put("username", username.trim()).put("password", password),
@@ -190,6 +194,8 @@ class GatewayClient(
             JSONObject(text("/api/me")).optJSONObject("user") ?: error("Oturum doğrulanamadı.")
         if (user.optBoolean("needsOnboarding"))
             throw GatewayFailure(403, "Önce web uygulamasında hesap kurulumunu tamamlayın.")
+        // Login selects the owner workspace. The public sign-in token belongs to the previous scope.
+        refreshCsrf()
         expiresAt = System.currentTimeMillis() + 15L * 24 * 60 * 60 * 1000
         currentUserId = user.optString("id")
         return user.optString("name", username)
@@ -260,28 +266,12 @@ class GatewayClient(
             throw GatewayFailure(401, "Hesap kurulumunu tamamlayın.")
         currentUserId = user.getString("id")
         // Tenant CSRF can change after a server restart; refresh without extending the session.
-        val html = text("/auth")
-        csrf =
-            Regex(
-                    "<meta\\s+name=[\"']csrf-token[\"']\\s+content=[\"']([^\"']+)",
-                    RegexOption.IGNORE_CASE,
-                )
-                .find(html)
-                ?.groupValues
-                ?.get(1) ?: error("Oturum doğrulanamadı.")
+        refreshCsrf()
         return user.optString("name")
     }
 
     fun requestPasswordReset(email: String) {
-        val html = text("/auth")
-        csrf =
-            Regex(
-                    "<meta\\s+name=[\"']csrf-token[\"']\\s+content=[\"']([^\"']+)",
-                    RegexOption.IGNORE_CASE,
-                )
-                .find(html)
-                ?.groupValues
-                ?.get(1) ?: error("OpenCadCloud giriş sayfası doğrulanamadı.")
+        refreshCsrf()
         text("/api/auth/forgot", body = JSONObject().put("email", email.trim()))
     }
 

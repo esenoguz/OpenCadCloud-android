@@ -23,7 +23,7 @@ object CadTextGlyphs {
                 hash.update(buf, 0, n)
             }
         }
-        return hash.digest().joinToString("") { "%02x".format(it) }
+        return hash.digest().digestHex()
     }
 
     fun read(file: File): JSONObject {

@@ -41,12 +41,15 @@ object NativeText {
     val strokeStyles: Int
         get() = strokes.size
 
-    private var baseTypeface: Typeface = Typeface.DEFAULT
-    private var cjkTypeface: Typeface = Typeface.DEFAULT
-    private var hebrewTypeface: Typeface = Typeface.DEFAULT
-    private var symbolsTypeface: Typeface = Typeface.DEFAULT
-    private var symbols2Typeface: Typeface = Typeface.DEFAULT
-    private var monochromeEmojiTypeface: Typeface = Typeface.DEFAULT
+    // The decoder uses a single application asset set. Load each face on first use.
+    private fun bundledFace(name: String) = Typeface.createFromAsset(checkNotNull(fontAssets), "fonts/$name")
+
+    private val baseTypeface by lazy { bundledFace("NotoSans-Regular.ttf") }
+    private val cjkTypeface by lazy { bundledFace("OpenCadCloudCJKFallback-Regular.ttf") }
+    private val hebrewTypeface by lazy { bundledFace("NotoSansHebrew-Regular.ttf") }
+    private val symbolsTypeface by lazy { bundledFace("NotoSansSymbols-Regular.ttf") }
+    private val symbols2Typeface by lazy { bundledFace("NotoSansSymbols2-Regular.ttf") }
+    private val monochromeEmojiTypeface by lazy { bundledFace("NotoEmoji-Variable.ttf") }
     /** Number of prepared glyph-cache entries using actual monochrome fallback contours. */
     var monochromeOutlineFallbacks = 0
         private set
@@ -99,12 +102,6 @@ object NativeText {
         source: java.io.File,
         preparedDisplay: org.json.JSONObject? = null,
     ) {
-        baseTypeface = Typeface.createFromAsset(assets, "fonts/NotoSans-Regular.ttf")
-        cjkTypeface = Typeface.createFromAsset(assets, "fonts/OpenCadCloudCJKFallback-Regular.ttf")
-        hebrewTypeface = Typeface.createFromAsset(assets, "fonts/NotoSansHebrew-Regular.ttf")
-        symbolsTypeface = Typeface.createFromAsset(assets, "fonts/NotoSansSymbols-Regular.ttf")
-        symbols2Typeface = Typeface.createFromAsset(assets, "fonts/NotoSansSymbols2-Regular.ttf")
-        monochromeEmojiTypeface = Typeface.createFromAsset(assets, "fonts/NotoEmoji-Variable.ttf")
         val display =
             preparedDisplay
                 ?: runCatching {

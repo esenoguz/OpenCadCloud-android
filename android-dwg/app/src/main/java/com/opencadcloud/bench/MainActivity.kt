@@ -1027,21 +1027,28 @@ class MainActivity : ComponentActivity() {
                 }
             }
             try {
-                val name =
-                    sourceName
-                        ?: if (uri.scheme == "file") File(uri.path!!).name
-                        else
-                            contentResolver
-                                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                                ?.use { if (it.moveToFirst()) it.getString(0) else "drawing.dwg" }
-                                ?: "drawing.dwg"
+                val localFile = if (uri.scheme == "file") File(uri.path!!) else null
+                // Read both columns in one provider round trip. Keep single-column
+                // fallback for providers which reject a combined projection.
+                val metadata = if (localFile != null || sourceName != null) null else runCatching {
+                    val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+                    contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
+                        if (!cursor.moveToFirst()) return@use null
+                        val displayName = cursor.getString(cursor.getColumnIndexOrThrow(columns[0]))
+                        val length = cursor.getColumnIndex(columns[1])
+                        displayName to if (length >= 0 && !cursor.isNull(length)) cursor.getLong(length) else null
+                    }
+                }.getOrNull()
+                val name = sourceName ?: localFile?.name ?: metadata?.first
+                    ?: contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                    ?: "drawing.dwg"
                 if (!name.endsWith(".dwg", true)) error("Yalnızca DWG dosyaları açılabilir")
                 val available = noBackupFilesDir.usableSpace
-                val sizeHint = if (uri.scheme == "file") File(uri.path!!).length() else
-                    runCatching {
-                        contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-                            ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
-                    }.getOrNull() ?: 0L
+                val sizeHint = localFile?.length() ?: metadata?.second ?: runCatching {
+                    contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+                        ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
+                }.getOrNull() ?: 0L
                 val ram = if (ramRetry || SceneCache.needsRam(available, sizeHint)) RamScene() else null
                 owned = ram
                 val root = if (ram != null) {
@@ -1104,7 +1111,7 @@ class MainActivity : ComponentActivity() {
                 var size = 0L
                 contentResolver.openInputStream(uri)!!.use { src ->
                     (ram?.output(input) ?: input.outputStream()).use { dst ->
-                        val buf = ByteArray(256 * 1024)
+                        val buf = ByteArray(if (sizeHint in 1..65536L) 65536 else 256 * 1024)
                         while (true) {
                             if (id != serial) throw java.util.concurrent.CancellationException()
                             val n = src.read(buf)
@@ -1127,7 +1134,7 @@ class MainActivity : ComponentActivity() {
                     }
                 if (!signature.startsWith("AC10") && !signature.startsWith("AC1."))
                     error("Geçerli DWG imzası bulunamadı")
-                val originalHash = hash.digest().joinToString("") { "%02x".format(it) }
+                val originalHash = hash.digest().digestHex()
                 val fontData = if (ram == null) {
                     if (uri.scheme == "file") CadTextGlyphs.copySidecar(File(uri.path!!), input)
                     CadTextGlyphs.sidecar(input).let {
@@ -1157,7 +1164,7 @@ class MainActivity : ComponentActivity() {
                         hash.update(buf, 0, n)
                     }
                 }
-                val key = hash.digest().joinToString("") { "%02x".format(it) }
+                val key = hash.digest().digestHex()
                 val output = File(root, "$key.scene")
                 val directory = SceneDirectory(root, key)
                 // Never accept a speculative result based on URI, size or name.

@@ -9,6 +9,21 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class SceneDirectoryTest {
+    @Test fun digestEncodingMatchesEveryByte() {
+        val all = ByteArray(256) { it.toByte() }
+        assertEquals(all.joinToString("") { "%02x".format(it) }, all.digestHex())
+    }
+
+    @Test fun maximumMetadataRoundTripsWithIndependentCrc() {
+        sections
+        val large = "x".repeat(1024 * 1024)
+        assertTrue(index.commit(large) { true })
+        val raw = record.readBytes()
+        val crc = CRC32().apply { update(raw, 0, raw.size - 4) }
+        assertEquals(crc.value.toInt(), ByteBuffer.wrap(raw).getInt(raw.size - 4))
+        assertEquals(large, index.read { true })
+    }
+
     @get:Rule val temp = TemporaryFolder()
     private val key = "a".repeat(64)
     private val root by lazy { temp.newFolder("dwg-v60-stable-faces") }

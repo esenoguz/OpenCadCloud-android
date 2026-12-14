@@ -189,8 +189,9 @@ internal class SceneDirectory(private val root: File, private val key: String) {
         val json = metadata.toByteArray()
         require(json.size in 1..MAX_METADATA)
         val scratch = ByteArray(256 * 1024)
-        val bytes = ByteArrayOutputStream()
-        val out = DataOutputStream(bytes)
+        val bytes = ByteArrayOutputStream(json.size + 1024)
+        val checksum = CRC32()
+        val out = DataOutputStream(java.util.zip.CheckedOutputStream(bytes, checksum))
         out.writeInt(MAGIC)
         out.writeInt(VERSION)
         out.writeUTF(root.name)
@@ -204,7 +205,7 @@ internal class SceneDirectory(private val root: File, private val key: String) {
         }
         out.writeInt(json.size)
         out.write(json)
-        out.writeInt(crc(bytes.toByteArray(), bytes.size()))
+        out.writeInt(checksum.value.toInt())
         val part = File.createTempFile("$key.occ-", ".part", root)
         try {
             part.outputStream().use { bytes.writeTo(it) }
@@ -247,7 +248,7 @@ internal class SceneDirectory(private val root: File, private val key: String) {
             }
             val length = input.readInt()
             require(length in 1..MAX_METADATA && input.available() == length)
-            val scratch = ByteArray(256 * 1024)
+            val scratch = ByteArray((sizes.maxOrNull() ?: 0L).coerceIn(1L, 256L * 1024).toInt())
             sections.forEachIndexed { i, file ->
                 val sum = sectionChecksum(file, sizes[i], scratch, active)
                 require(sum == sums[i])

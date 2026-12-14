@@ -95,7 +95,7 @@ class LocalDrawings(private val root: File) {
                     String(b, Charsets.US_ASCII)
                 }
             require(signature.startsWith("AC10") || signature.startsWith("AC1.")) { "Geçersiz DWG" }
-            val key = hash.digest().joinToString("") { "%02x".format(it) }
+            val key = hash.digest().digestHex()
             val dir = File(root, key)
             dir.listFiles()
                 ?.firstOrNull {

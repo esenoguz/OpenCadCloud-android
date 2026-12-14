@@ -4,6 +4,17 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
 
+internal fun ByteArray.digestHex(): String {
+    val digits = "0123456789abcdef"
+    val result = CharArray(size * 2)
+    for (i in indices) {
+        val b = this[i].toInt() and 255
+        result[2 * i] = digits[b ushr 4]
+        result[2 * i + 1] = digits[b and 15]
+    }
+    return result.concatToString()
+}
+
 /** Evict complete content-addressed groups, never a single file from a valid scene. */
 object SceneCache {
     // Only a scheduling hint. A recent folder may still carry its old digest
@@ -17,7 +28,7 @@ object SceneCache {
         val digest = recent.parentFile!!.name
         if (!digest.matches(Regex("[0-9a-f]{64}"))) return null
         return java.security.MessageDigest.getInstance("SHA-256")
-            .digest(digest.toByteArray()).joinToString("") { "%02x".format(it) }
+            .digest(digest.toByteArray()).digestHex()
     }
 
     internal fun <T : Any> verifiedTask(candidate: String?, actual: String, early: T?, start: () -> T): T =

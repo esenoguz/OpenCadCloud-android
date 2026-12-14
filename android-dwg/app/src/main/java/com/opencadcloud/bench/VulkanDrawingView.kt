@@ -98,13 +98,25 @@ internal class VulkanDrawingView(
     // The worker owns all gesture state. Each move queues its own draw,
     // so finger-up only needs to replace a previously submitted preview.
     private var needsRefinement = false
-    private val refine = Runnable {
-        if (needsRefinement) requestRender()
+    // Keep at most one settle callback. Continuous input extends the deadline
+    // without scanning the worker queue for every move and every rendered frame.
+    private var refinePending = false
+    private val refine = object : Runnable {
+        override fun run() {
+            refinePending = false
+            if (!needsRefinement) return
+            if (android.os.SystemClock.uptimeMillis() < motionUntil) scheduleRefine()
+            else requestRender()
+        }
     }
+
+    private fun scheduleRefine() {
+        if (!refinePending) refinePending = worker.postAtTime(refine, motionUntil)
+    }
+
     private fun motion() {
         motionUntil = android.os.SystemClock.uptimeMillis() + settleMs
-        worker.removeCallbacks(refine)
-        worker.postAtTime(refine, motionUntil)
+        if (needsRefinement) scheduleRefine()
     }
     private val pump = Runnable {
         enqueue {
@@ -251,6 +263,7 @@ internal class VulkanDrawingView(
         worker.removeCallbacks(pump)
         worker.removeCallbacks(retryFrame)
         worker.removeCallbacks(refine)
+        refinePending = false
         streaming = false
         if (handle != 0L) {
             VulkanNative.destroy(handle)
@@ -356,9 +369,6 @@ internal class VulkanDrawingView(
         val preview = if (camera.zoom > 12f && 1 in loadedLevels) 1 else loadedLevels.first
         if (moving) {
             displayLevel = minOf(level, preview)
-            // A rebuild can cancel the idle callback while the gesture is active.
-            worker.removeCallbacks(refine)
-            worker.postAtTime(refine, motionUntil)
         }
         // Keep resident detail during motion. The settle frame resumes tile uploads.
         var detailResident = !streaming
@@ -422,7 +432,7 @@ internal class VulkanDrawingView(
             worker.postAtTime(gestureTick, lastAcquireMs + (frameMs * .86f).toLong())
         }
         needsRefinement = displayLevel != level || submitted == 2
-        if (!needsRefinement) worker.removeCallbacks(refine)
+        if (moving && needsRefinement) scheduleRefine()
         if (traceFrames) android.util.Log.v("OccFrame", "level=$displayLevel target=$level t=" + android.os.SystemClock.elapsedRealtimeNanos())
         val notify = first
         first = false
@@ -562,7 +572,7 @@ internal class VulkanDrawingView(
         }
         // Pinch-to-pan often sends UP immediately before the next DOWN.
         // Keep the existing settle deadline instead of forcing a detail frame.
-        if (needsRefinement && android.os.SystemClock.uptimeMillis() >= motionUntil) refine.run()
+        if (needsRefinement && android.os.SystemClock.uptimeMillis() >= motionUntil) requestRender()
     }
 
     fun markupCamera(center: MeasurePoint, x: Float, y: Float, pixelsPerUnit: Float) {
