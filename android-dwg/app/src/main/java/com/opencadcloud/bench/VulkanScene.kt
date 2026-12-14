@@ -266,7 +266,7 @@ internal object VulkanNative {
 
     external fun pipelineCache(handle: Long): ByteArray?
     // -1 requires a smaller window, 0 reschedules, 1 is a hit, 2 completed a copy.
-    external fun stream(handle: Long, vertices: ByteBuffer, sx: Float, sy: Float, x: Float, y: Float, trim: Boolean): Int
+    external fun stream(handle: Long, vertices: ByteBuffer, sx: Float, sy: Float, x: Float, y: Float, trim: Boolean, residentOnly: Boolean = false): Int
 
     external fun motionDetail(handle: Long, frameMs: Float): Boolean
     external fun acquire(handle: Long): Int
@@ -280,7 +280,8 @@ internal object VulkanNative {
     external fun draw(handle: Long, sx: Float, sy: Float, px: Float, py: Float, level: Int,
         gridX: Float, gridY: Float, step: Float, radius: Float, ink: Int, moving: Boolean): Int
 
-    external fun style(handle: Long, color: Int, light: Boolean)
+    external fun markup(handle: Long, data: ByteArray?, version: Long)
+    external fun style(handle: Long, color: Int, light: Boolean, lineweights: Boolean)
 
     external fun capture(handle: Long, path: String)
 

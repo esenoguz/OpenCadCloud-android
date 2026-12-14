@@ -97,14 +97,7 @@ private class AndroidRecordStorage(private val context: Context) : RecordStorage
         }
 
     override fun write(value: String) {
-        val stream = file.startWrite()
-        try {
-            stream.write(value.toByteArray())
-            file.finishWrite(stream)
-        } catch (e: Exception) {
-            file.failWrite(stream)
-            throw e
-        }
+        file.commitContents { it.write(value.toByteArray()) }
     }
 
     override fun copyAttachments(id: String, fields: Map<String, String>): Map<String, String> {

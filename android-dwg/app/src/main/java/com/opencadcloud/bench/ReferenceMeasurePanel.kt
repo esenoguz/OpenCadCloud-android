@@ -1,6 +1,7 @@
 package com.opencadcloud.bench
 
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -24,6 +25,8 @@ internal fun ReferenceMeasurePanel(
     onMode: (String) -> Unit,
     onClose: () -> Unit,
     onSnap: () -> Unit,
+    lineweights: Boolean,
+    onLineweights: (Boolean) -> Unit,
     onConfirm: () -> Unit,
     onNew: () -> Unit,
     onUndo: () -> Unit,
@@ -114,6 +117,28 @@ internal fun ReferenceMeasurePanel(
                     DockLabel("close", ui("Kapat"), ToolText)
                 }
                 TextButton(onClick = onSnap) { DockLabel("settings", ui("Snap"), ToolText) }
+                val tint = if (lineweights) ToolBlue else ToolText
+                Column(
+                    Modifier.heightIn(min = 48.dp).toggleable(
+                        value = lineweights,
+                        role = Role.Switch,
+                        onValueChange = onLineweights,
+                    ).padding(horizontal = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Canvas(Modifier.size(22.dp)) {
+                        for (i in 0..2) {
+                            val y = (4 + i * 7).dp.toPx()
+                            drawLine(tint, Offset(0f, y), Offset(size.width, y),
+                                (if (lineweights) 1 + i * 2 else 1).dp.toPx())
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(if (AppLanguage.code == "tr") "Kalınlık" else "Lineweight",
+                        color = tint, fontSize = LocalAppLayout.current.label,
+                        lineHeight = LocalAppLayout.current.labelLine, maxLines = 1)
+                }
                 if (area && canUndo && !completed)
                     TextButton(
                         onClick = onUndo,

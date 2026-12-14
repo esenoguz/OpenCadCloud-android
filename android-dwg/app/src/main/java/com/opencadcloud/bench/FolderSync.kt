@@ -12,19 +12,12 @@ internal class FolderSync(private val context: Context) {
     private val index = AtomicFile(File(root, "folders.json"))
 
     private fun rows() =
-        if (index.baseFile.exists())
+        if (index.baseFile.exists() || File(index.baseFile.path + ".bak").exists())
             JSONArray(index.openRead().bufferedReader().use { it.readText() })
         else JSONArray()
 
     private fun write(rows: JSONArray) {
-        val out = index.startWrite()
-        try {
-            out.write(rows.toString().toByteArray())
-            index.finishWrite(out)
-        } catch (e: Exception) {
-            index.failWrite(out)
-            throw e
-        }
+        index.commitContents { it.write(rows.toString().toByteArray()) }
     }
 
     fun selected(account: String, project: String): Set<String> =

@@ -19,7 +19,10 @@ internal class VulkanDrawingView(
     private val thread = HandlerThread("CAD-Vulkan", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val worker = Handler(thread.looper)
     private val acquisition = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
-        Thread(task, "CAD-Acquire")
+        Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+            task.run()
+        }, "CAD-Acquire")
     }
     private var pending: java.util.concurrent.FutureTask<Int>? = null
     private var imageReady = false
@@ -28,6 +31,7 @@ internal class VulkanDrawingView(
     // submitted after Android returns a buffer, with at most one request in flight.
     private fun acquireImage() {
         if (pending != null) return
+        lastAcquireMs = android.os.SystemClock.uptimeMillis()
         val renderer = handle
         val task = java.util.concurrent.FutureTask { VulkanNative.acquire(renderer) }
         pending = task
@@ -71,7 +75,8 @@ internal class VulkanDrawingView(
     private var framePending = false
     private val cadence = GestureCadence()
     private var gesturePending = false
-    private val gestureTick = Choreographer.FrameCallback {
+    private var lastAcquireMs = 0L
+    private val gestureTick = Runnable {
         if (gesturePending) {
             gesturePending = false
             requestRender()
@@ -80,7 +85,7 @@ internal class VulkanDrawingView(
 
     private fun cancelTick() {
         if (gesturePending) {
-            Choreographer.getInstance().removeFrameCallback(gestureTick)
+            worker.removeCallbacks(gestureTick)
             gesturePending = false
         }
     }
@@ -104,6 +109,7 @@ internal class VulkanDrawingView(
     private val pump = Runnable {
         enqueue {
             val s = loaded ?: return@enqueue
+            if (android.os.SystemClock.uptimeMillis() < motionUntil) return@enqueue
             if (paused || broken || handle == 0L || !streaming || source !== s) return@enqueue
             val aspect = widthPx.toFloat() / heightPx
             val sx = camera.zoom / maxOf(1f, aspect)
@@ -145,8 +151,33 @@ internal class VulkanDrawingView(
     private var heightPx = 1
     private var light = false
     private var background: Int? = null
+    private var lineweights = true
+    fun setLineweights(value: Boolean) = enqueue {
+        lineweights = value
+        styleDirty = true
+        requestRender()
+    }
+
     private var styleDirty = true
     private val camera = Viewport()
+    private var overlayEncoder: MarkupPacket? = null
+    private var overlayBytes: ByteArray? = null
+    private var overlayVersion = 0L
+
+    internal fun setMarkup(notes: List<MarkupDraft>, stroke: Float) = enqueue {
+        if (notes.isEmpty()) {
+            overlayEncoder = null
+            overlayBytes = null
+        } else {
+            val encoder = overlayEncoder ?: MarkupPacket().also { overlayEncoder = it }
+            overlayBytes = encoder.encode(notes, stroke)
+        }
+        overlayVersion++
+        requestRender()
+    }
+    private var lastPresented: DrawingTransform? = null
+    private var smoothNext = false
+    private var interpolated = false
     private var gridInk = 0
     private var gridDensity = 0f
 
@@ -213,6 +244,9 @@ internal class VulkanDrawingView(
         cancelTick()
         cadence.reset()
         joinAcquisition()
+        lastPresented = null
+        smoothNext = false
+        interpolated = false
         needsRefinement = false
         worker.removeCallbacks(pump)
         worker.removeCallbacks(retryFrame)
@@ -313,6 +347,7 @@ internal class VulkanDrawingView(
         // Wait for a drawable image before scheduling tile work. Acquisition calls
         // draw again with the newest camera, so pre-acquire work would run twice.
         if (!imageReady) return acquireImage()
+        if (overlayVersion != 0L) VulkanNative.markup(handle, overlayBytes, overlayVersion)
         var displayLevel = level
         worker.removeCallbacks(pump)
         val moving = android.os.SystemClock.uptimeMillis() < motionUntil
@@ -325,11 +360,10 @@ internal class VulkanDrawingView(
             worker.removeCallbacks(refine)
             worker.postAtTime(refine, motionUntil)
         }
-        // Begin prefetch at the detail threshold, even while the preview is on screen.
-        // Work is sliced so input and surface lifecycle events can interrupt uploads.
+        // Keep resident detail during motion. The settle frame resumes tile uploads.
         var detailResident = !streaming
         if (level == 2 && streaming) {
-            when (VulkanNative.stream(handle, s.vertices, sx, sx * aspect, camera.x, camera.y, false)) {
+            when (VulkanNative.stream(handle, s.vertices, sx, sx * aspect, camera.x, camera.y, false, moving)) {
                 -1 -> if (!moving) return fallbackWindow()
                 1 -> detailResident = true
                 2 -> {
@@ -337,8 +371,10 @@ internal class VulkanDrawingView(
                     s.releaseUploadedPages()
                 }
                 0 -> {
-                    if (!moving) displayLevel = 1
-                    scheduleBatch()
+                    if (!moving) {
+                        displayLevel = 1
+                        scheduleBatch()
+                    }
                 }
             }
         }
@@ -352,19 +388,23 @@ internal class VulkanDrawingView(
                 handle,
                 color,
                 if (background != null) android.graphics.Color.luminance(color) > .5f else light,
+                lineweights,
             )
             styleDirty = false
         }
         cancelTick()
-        val next = DrawingTransform(widthPx, heightPx, camera.zoom, camera.x, camera.y)
+        val exact = DrawingTransform(widthPx, heightPx, camera.zoom, camera.x, camera.y)
+        val next = if (smoothNext && moving && !streaming && loadedArea == null)
+            navigationSample(lastPresented, exact) else exact
+        val renderScale = next.zoom / maxOf(1f, aspect)
         val grid = DrawingDotGrid.from(next, 19f * gridDensity)
         val submitted =
             VulkanNative.draw(
                 handle,
-                sx,
-                sx * aspect,
-                camera.x,
-                camera.y,
+                renderScale,
+                renderScale * aspect,
+                next.panX,
+                next.panY,
                 displayLevel,
                 grid.x, grid.y, grid.step, .6f * gridDensity, gridInk, moving,
             )
@@ -372,6 +412,14 @@ internal class VulkanDrawingView(
             worker.removeCallbacks(retryFrame)
             worker.postDelayed(retryFrame, retryMs)
             return
+        }
+        lastPresented = next
+        smoothNext = false
+        interpolated = next != exact
+        if (interpolated) {
+            // No more input? Present the exact endpoint on the next frame.
+            gesturePending = true
+            worker.postAtTime(gestureTick, lastAcquireMs + (frameMs * .86f).toLong())
         }
         needsRefinement = displayLevel != level || submitted == 2
         if (!needsRefinement) worker.removeCallbacks(refine)
@@ -429,6 +477,8 @@ internal class VulkanDrawingView(
             broken = false
             initial = null
             source = null
+            overlayEncoder = null
+            overlayBytes = null
             prepared = null
             focus = null
             first = false
@@ -456,6 +506,7 @@ internal class VulkanDrawingView(
     fun fit() {
         enqueue {
             focus = null
+            smoothNext = false
             camera.fit()
             requestRender()
         }
@@ -472,11 +523,12 @@ internal class VulkanDrawingView(
         transformGesture(dx, dy, factor.toDouble(), px, py, twoFinger)
     }
 
-    private fun transformGesture(dx: Float, dy: Float, factor: Double, px: Float, py: Float, twoFinger: Boolean) {
+    private fun transformGesture(dx: Float, dy: Float, factor: Double, px: Float, py: Float, twoFinger: Boolean, direct: Boolean = false) {
         val inputTime = System.nanoTime()
         enqueue {
             focus = null
             motion()
+            smoothNext = direct
             camera.scale(factor.pow(1.5), px * 2 / widthPx - 1, 1 - py * 2 / heightPx)
             val gain = if (twoFinger) 1.5 else 1.0
             camera.pan(dx * gain * 2 / widthPx, -dy * gain * 2 / heightPx)
@@ -484,8 +536,15 @@ internal class VulkanDrawingView(
             // repeatedly arrive faster than the display can present them.
             if (cadence.paced(inputTime, frameMs)) {
                 if (!gesturePending) {
-                    Choreographer.getInstance().postFrameCallback(gestureTick)
-                    gesturePending = true
+                    // The swapchain already waits for presentation. A second
+                    // vsync wait here can miss an entire refresh on batched input.
+                    val deadline = cadence.deadline(lastAcquireMs, frameMs)
+                    if (deadline <= android.os.SystemClock.uptimeMillis()) {
+                        requestRender()
+                    } else {
+                        worker.postAtTime(gestureTick, deadline)
+                        gesturePending = true
+                    }
                 }
             } else {
                 cancelTick()
@@ -496,13 +555,14 @@ internal class VulkanDrawingView(
 
     fun finishGesture() = enqueue {
         cadence.reset()
-        if (gesturePending) {
+        smoothNext = false
+        if (gesturePending || interpolated) {
             cancelTick()
             requestRender()
         }
-        motionUntil = 0L
-        worker.removeCallbacks(refine)
-        refine.run()
+        // Pinch-to-pan often sends UP immediately before the next DOWN.
+        // Keep the existing settle deadline instead of forcing a detail frame.
+        if (needsRefinement && android.os.SystemClock.uptimeMillis() >= motionUntil) refine.run()
     }
 
     fun markupCamera(center: MeasurePoint, x: Float, y: Float, pixelsPerUnit: Float) {
@@ -518,6 +578,7 @@ internal class VulkanDrawingView(
     }
 
     private fun applyFocus() {
+        smoothNext = false
         val f = focus ?: return
         camera.set(
             2 * f.scale / minOf(widthPx, heightPx),
@@ -654,7 +715,7 @@ internal class VulkanDrawingView(
     private val pinchStart = PinchStart(max(1f, ViewConfiguration.get(context).scaledTouchSlop / 3f))
     private var startingPair = false
     private val initialScale = { dx: Float, dy: Float, ratio: Double, px: Float, py: Float ->
-        transformGesture(dx, dy, ratio, px, py, true)
+        transformGesture(dx, dy, ratio, px, py, true, direct = true)
     }
     private var pinchX = 0f
     private var pinchY = 0f
@@ -682,23 +743,25 @@ internal class VulkanDrawingView(
                         pinchX,
                         pinchY,
                         true,
+                        direct = true,
                     )
                     pinchX = d.focusX
                     pinchY = d.focusY
                     return true
                 }
             },
-        )
+        ).apply { isQuickScaleEnabled = false }
+    var onMarkupHold: ((Float, Float) -> Unit)? = null
     private val taps =
         GestureDetector(
             context,
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onDown(e: MotionEvent) = true
 
-                override fun onDoubleTap(e: MotionEvent): Boolean {
-                    scaleAt(2f, e.x, e.y)
-                    return true
+                override fun onLongPress(e: MotionEvent) {
+                    onMarkupHold?.invoke(e.x, e.y)
                 }
+
             },
         )
 
@@ -748,7 +811,7 @@ internal class VulkanDrawingView(
         startingPair = false
         if (pinch.isInProgress) pinchStart.reset()
         if (e.actionMasked == MotionEvent.ACTION_MOVE && !pinch.isInProgress && e.pointerCount == 1)
-            transformGesture(e.x - x, e.y - y, 1f, e.x, e.y)
+            transformGesture(e.x - x, e.y - y, 1.0, e.x, e.y, false, direct = true)
         val at = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP && e.actionIndex == 0) 1 else 0
         x = e.getX(at)
         y = e.getY(at)

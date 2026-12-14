@@ -69,11 +69,15 @@ internal data class AppLayout(
     val actionInset = AppLayoutTokens.ActionInset.dp
 }
 
+internal val LocalMarkupCanvas = compositionLocalOf<MutableState<Boolean>> { error("Missing layout") }
+
 internal val LocalAppLayout = staticCompositionLocalOf { AppLayout() }
 
 @Composable
 internal fun AdaptiveAppLayout(content: @Composable () -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+    val stableCanvas = remember { mutableStateOf(false) }
+    val safe = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe)) {
         val density = LocalDensity.current
         val scale = layoutScale(maxWidth.value, maxHeight.value)
         val line = with(density) { (AppLayoutTokens.LabelLine * scale).sp.toDp().value }
@@ -85,8 +89,9 @@ internal fun AdaptiveAppLayout(content: @Composable () -> Unit) {
         val window = windowLayout(maxWidth.value, maxHeight.value)
         val layout = remember(window, scale, line, actionWidth) { AppLayout(window, scale, menuHeight(scale, line).dp, actionWidth.dp) }
         // Keyboard visibility changes usable content, not the design scale.
-        Box(Modifier.fillMaxSize().imePadding()) {
-            CompositionLocalProvider(LocalAppLayout provides layout, content = content)
+        // Keep Vulkan at a constant size while the inline editor moves its own toolbar.
+        Box(Modifier.fillMaxSize().then(if (stableCanvas.value) Modifier else Modifier.imePadding())) {
+            CompositionLocalProvider(LocalMarkupCanvas provides stableCanvas, LocalAppLayout provides layout, content = content)
         }
     }
 }

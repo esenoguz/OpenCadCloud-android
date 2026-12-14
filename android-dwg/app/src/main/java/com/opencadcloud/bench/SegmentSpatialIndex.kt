@@ -307,8 +307,8 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
                 )
             for (v in start until stop) {
                 val at = v * stride
-                val flag = buffer.get(at + 11).toInt() and 255
-                if (flag == 252 || flag == 253) continue
+                val flag = buffer.get(at + 11).toInt() and 6
+                if (flag == 4) continue
                 val px = buffer.getFloat(at).toDouble()
                 val py = buffer.getFloat(at + 4).toDouble()
                 val x = if (matrix == null) px else matrix[0] * px + matrix[3] * py + matrix[6]
@@ -361,8 +361,8 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
             for (v in entry.first until entry.end step 2) {
                 val a = v * stride
                 val b = (v + 1) * stride
-                val flags = buffer.get(a + 11).toInt() and 255
-                if (flags == 252 || flags == 253 || (modelOnly && (flags == 250 || flags == 251)))
+                val flags = buffer.get(a + 11).toInt() and 6
+                if (flags == 4 || (modelOnly && flags == 2))
                     continue
                 val px = buffer.getFloat(a).toDouble()
                 val py = buffer.getFloat(a + 4).toDouble()
@@ -378,7 +378,7 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
                 if (length <= 1e-24) continue
                 val t = (((p.x - x) * dx + (p.y - y) * dy) / length).coerceIn(0.0, 1.0)
                 val d = (x + t * dx - p.x).pow(2) + (y + t * dy - p.y).pow(2)
-                offer(d, x, y, u, w, if (flags == 250 || flags == 251) 1.0 else 0.0)
+                offer(d, x, y, u, w, if (flags == 2) 1.0 else 0.0)
             }
         }
         fun tighten(distance: Double) {

@@ -15,10 +15,6 @@ internal object MarkupNative {
     fun loadLegacyWriter() { legacyWriter }
 
     external fun installFileBroker()
-    external fun legacyWriterLoaded(): Boolean
-    external fun listAcadSharp(input: ByteArray, output: ByteArray, drawings: Boolean): String
-    external fun addDraftAcadSharp(input: ByteArray, output: ByteArray, payload: ByteArray, color: Int, handle: Long): String
-
     /** Platform SHA-256, scoped to the same broker capabilities as the writer. */
     @JvmStatic fun fingerprint(path: String): ByteArray {
         val descriptor = checkNotNull(DecodeFiles.broker.open(path, 0))
@@ -42,17 +38,6 @@ internal object MarkupNative {
                 .putLong(size).put(digest).array()
         }
     }
-
-    external fun updateAcadSharp(
-        input: ByteArray, output: ByteArray, x: Double, y: Double,
-        width: Double, height: Double, note: ByteArray, handle: Long, color: Int,
-    ): String
-
-    external fun deleteAcadSharp(input: ByteArray, output: ByteArray, handle: Long, drawing: Boolean): String
-    external fun addAcadSharp(
-        input: ByteArray, output: ByteArray, x: Double, y: Double,
-        width: Double, height: Double, note: ByteArray, createdAt: Long, color: Int,
-    ): String
 
     external fun list(input: ByteArray, output: ByteArray, drawing: Boolean): Boolean
 
@@ -140,31 +125,8 @@ class MarkupService : Service() {
                                         DecodeFiles.broker.size(source.path) in
                                             1..128L * 1024 * 1024
                                     )
-                                    val backend = job.getString("backend")
-                                    require(backend == null || backend == "independent-ac1018" || backend == "acadsharp-update" || backend == "acadsharp-delete" || backend == "acadsharp-add" || backend == "acadsharp-list" || backend == "acadsharp-draft-add" || backend == "acadsharp-draft-update" || backend == "acadsharp-draft-delete")
-                                    if (backend == "acadsharp-list") {
-                                        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-                                        require(job.getBoolean("list") && job.getInt("operation") in listOf(0, 3))
-                                        MarkupNative.installFileBroker()
-                                        val problem = MarkupNative.listAcadSharp(source.path.toByteArray(), File(folder,"markups.json").path.toByteArray(), job.getInt("operation") == 3)
-                                        check(problem.isEmpty()) { problem }
-                                        return@runCatching
-                                    }
-                                    if (backend == "acadsharp-update" || backend == "acadsharp-delete" || backend == "acadsharp-add" || backend == "acadsharp-draft-add" || backend == "acadsharp-draft-update" || backend == "acadsharp-draft-delete") {
-                                        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-                                        val expectedOperation = when (backend) { "acadsharp-delete" -> 2; "acadsharp-add" -> 0; "acadsharp-draft-add" -> 3; "acadsharp-draft-update" -> 4; "acadsharp-draft-delete" -> 5; else -> 1 }
-                                        require(!job.getBoolean("list") && job.getInt("operation") == expectedOperation)
-                                    }
-                                    if (backend == "independent-ac1018") {
-                                        check(BuildConfig.DEBUG && BuildConfig.INDEPENDENT_ANNOTATIONS) {
-                                            "Independent annotations require an explicit development build"
-                                        }
-                                        com.opencadcloud.independent.AnnotationServiceJob.run(
-                                            DecodeFiles.broker, job, folder, finished,
-                                        )
-                                        return@runCatching
-                                    }
-                                    if (backend == null) MarkupNative.loadLegacyWriter()
+                                    require(!job.containsKey("backend")) { "Unsupported annotation backend" }
+                                    MarkupNative.loadLegacyWriter()
                                     MarkupNative.installFileBroker()
                                     if (job.getBoolean("list")) {
                                         check(
@@ -198,18 +160,7 @@ class MarkupService : Service() {
                                     val output = File(folder, "output.dwg")
                                     MarkupNative.installFileBroker()
                                     val problem =
-                                        if (backend == "acadsharp-draft-add" || backend == "acadsharp-draft-update") MarkupNative.addDraftAcadSharp(
-                                            source.path.toByteArray(), output.path.toByteArray(), bytes, job.getInt("color", 1), if (operation == 4) handle else 0,
-                                        ) else if (backend == "acadsharp-add") MarkupNative.addAcadSharp(
-                                            source.path.toByteArray(), output.path.toByteArray(),
-                                            rect[0], rect[1], rect[2], rect[3], bytes,
-                                            System.currentTimeMillis() / 1000, job.getInt("color", 1),
-                                        ) else if (backend == "acadsharp-delete" || backend == "acadsharp-draft-delete") MarkupNative.deleteAcadSharp(
-                                            source.path.toByteArray(), output.path.toByteArray(), handle, operation == 5,
-                                        ) else if (backend == "acadsharp-update") MarkupNative.updateAcadSharp(
-                                            source.path.toByteArray(), output.path.toByteArray(),
-                                            rect[0], rect[1], rect[2], rect[3], bytes, handle, job.getInt("color", 1),
-                                        ) else MarkupNative.write(
+                                        MarkupNative.write(
                                             source.path.toByteArray(),
                                             File(folder, "donor.dwg").path.toByteArray(),
                                             output.path.toByteArray(),
@@ -223,10 +174,6 @@ class MarkupService : Service() {
                                             job.getInt("color", 1),
                                         )
                                     check(problem.isEmpty()) { problem }
-                                    if (BuildConfig.DEBUG && backend?.startsWith("acadsharp-") == true) {
-                                        val legacyLoaded = MarkupNative.legacyWriterLoaded()
-                                        android.util.Log.i("OpenCadCloudMarkup", "ACadSharp operation=$operation legacyWriterLoaded=$legacyLoaded")
-                                    }
                                     check(
                                         DecodeFiles.broker.size(output.path) in
                                             1..128L * 1024 * 1024
@@ -289,49 +236,6 @@ internal class MarkupWriter(private val context: Context) {
         done: (String?) -> Unit,
     ) = execute(folder, rect, note, false, if (delete) 2 else 1, handle, color, done)
 
-    /** Explicit development backend; source binding is captured by the save coordinator. */
-    fun changeAcadSharp(
-        folder: File, rect: DoubleArray, note: String, handle: Long, color: Int = 1, delete: Boolean = false, done: (String?) -> Unit,
-    ) {
-        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-        execute(folder, rect.copyOf(), note, false, if (delete) 2 else 1, handle, color, done, acadSharpUpdate = true)
-    }
-
-    fun addAcadSharp(folder: File, rect: DoubleArray, note: String, color: Int = 1, done: (String?) -> Unit) {
-        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-        execute(folder, rect.copyOf(), note, false, 0, 0, color, done, acadSharpUpdate = true)
-    }
-
-    fun addDraftAcadSharp(folder: File, payload: String, color: Int, done: (String?) -> Unit) {
-        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-        execute(folder, doubleArrayOf(0.0,0.0,1.0,1.0), payload, false, 3, 0, color, done, acadSharpUpdate = true)
-    }
-
-    fun updateDraftAcadSharp(folder: File, payload: String, handle: Long, color: Int, done: (String?) -> Unit) {
-        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-        require(handle > 0)
-        execute(folder, doubleArrayOf(0.0,0.0,1.0,1.0), payload, false, 4, handle, color, done, acadSharpUpdate = true)
-    }
-
-    fun deleteDraftAcadSharp(folder: File, payload: String, handle: Long, done: (String?) -> Unit) {
-        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-        require(handle > 0)
-        execute(folder, doubleArrayOf(0.0,0.0,1.0,1.0), payload, false, 5, handle, 1, done, acadSharpUpdate = true)
-    }
-
-    /** Explicit development backend; source binding is captured by the save coordinator. */
-    fun changeIndependent(
-        folder: File, rect: DoubleArray, note: String, handle: Long, delete: Boolean,
-        color: Int, sourceSize: Long, sourceSha256: ByteArray, done: (String?) -> Unit,
-    ) {
-        check(BuildConfig.DEBUG && BuildConfig.INDEPENDENT_ANNOTATIONS)
-        require(sourceSize in 1..128L * 1024 * 1024 && sourceSha256.size == 32)
-        execute(
-            folder, rect.copyOf(), note, false, if (delete) 2 else 1, handle, color,
-            done, sourceSize, sourceSha256.copyOf(),
-        )
-    }
-
     fun drawing(
         folder: File,
         payload: String,
@@ -351,40 +255,11 @@ internal class MarkupWriter(private val context: Context) {
             done,
         )
 
-    /** Style zero uses the hash-bound source header; explicit styles are verified by native code. */
-    fun createIndependent(
-        folder: File, rect: DoubleArray, note: String, color: Int,
-        sourceSize: Long, sourceSha256: ByteArray, sourceTextStyle: Long, createdAt: Long,
-        done: (String?) -> Unit,
-    ) {
-        check(BuildConfig.DEBUG && BuildConfig.INDEPENDENT_ANNOTATIONS)
-        require(sourceSize in 1..128L * 1024 * 1024 && sourceSha256.size == 32)
-        require(sourceTextStyle >= 0L && createdAt >= 0L)
-        execute(folder, rect.copyOf(), note, false, 0, 0, color, done,
-            sourceSize, sourceSha256.copyOf(), sourceTextStyle, createdAt)
-    }
-
     fun drawings(folder: File, done: (String?) -> Unit) =
         execute(folder, doubleArrayOf(), "", true, 3, 0, 1, done)
 
     fun list(folder: File, done: (String?) -> Unit) =
         execute(folder, doubleArrayOf(), "", true, 0, 0, 1, done)
-
-    fun listAcadSharp(folder: File, done: (String?) -> Unit) {
-        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-        execute(folder, doubleArrayOf(), "", true, 0, 0, 1, done, acadSharpUpdate = true)
-    }
-
-    fun drawingsAcadSharp(folder: File, done: (String?) -> Unit) {
-        check(BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER)
-        execute(folder, doubleArrayOf(), "", true, 3, 0, 1, done, acadSharpUpdate = true)
-    }
-
-    fun listIndependent(folder: File, sourceSize: Long, sourceSha256: ByteArray, done: (String?) -> Unit) {
-        check(BuildConfig.DEBUG && BuildConfig.INDEPENDENT_ANNOTATIONS)
-        require(sourceSize in 1..128L * 1024 * 1024 && sourceSha256.size == 32)
-        execute(folder, doubleArrayOf(), "", true, 0, 0, 1, done, sourceSize, sourceSha256.copyOf())
-    }
 
     private fun execute(
         folder: File,
@@ -395,11 +270,6 @@ internal class MarkupWriter(private val context: Context) {
         handle: Long,
         color: Int,
         done: (String?) -> Unit,
-        sourceSize: Long? = null,
-        sourceSha256: ByteArray? = null,
-        sourceTextStyle: Long? = null,
-        createdAt: Long? = null,
-        acadSharpUpdate: Boolean = BuildConfig.DEBUG && BuildConfig.ACADSHARP_READER,
     ) {
         var finished = false
         var bound = false
@@ -433,16 +303,6 @@ internal class MarkupWriter(private val context: Context) {
                                     Message.obtain().apply {
                                         data =
                                             Bundle().apply {
-                                                if (acadSharpUpdate) putString("backend", if (listing) "acadsharp-list" else when (operation) {
-                                                    5 -> "acadsharp-draft-delete"; 4 -> "acadsharp-draft-update"; 3 -> "acadsharp-draft-add"; 0 -> "acadsharp-add"; 2 -> "acadsharp-delete"; else -> "acadsharp-update"
-                                                })
-                                                if (sourceSha256 != null) {
-                                                    putString("backend", "independent-ac1018")
-                                                    putLong("sourceSize", checkNotNull(sourceSize))
-                                                    putByteArray("sourceSha256", sourceSha256)
-                                                    sourceTextStyle?.let { putLong("sourceTextStyle", it) }
-                                                    createdAt?.let { putLong("createdAt", it) }
-                                                }
                                                 putBoolean("list", listing)
                                                 putInt("color", color)
                                                 putInt("operation", operation)

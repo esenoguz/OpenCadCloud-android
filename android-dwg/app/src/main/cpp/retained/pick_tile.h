@@ -50,7 +50,7 @@ inline int build(const uint8_t* data,int count,const float* m,double* output){
   double l=INFINITY,b=INFINITY,r=-INFINITY,t=-INFINITY;
   for(int i=first;i<std::min(count,first+chunk);++i){
    auto v=data+i*12;
-   if((v[11]&254)==252)continue;
+   if((v[11]&6)==4)continue;
    float p[2];std::memcpy(p,v,sizeof(p));
    double x=m[0]*double(p[0])+m[3]*double(p[1])+m[6];
    double y=m[1]*double(p[0])+m[4]*double(p[1])+m[7];
@@ -78,8 +78,8 @@ inline int scan(const uint8_t* data,int count,const float* m,double px,double py
  int used=0;
  for(int i=0;i<count;i+=2){
   const auto* a=data+i*12;
-  const int flag=a[11]&254;
-  if(flag==252 || (modelOnly && flag==250))continue;
+  const int flag=a[11]&6;
+  if(flag==4 || (modelOnly && flag==2))continue;
   float p[2],q[2];
   std::memcpy(p,a,8);std::memcpy(q,a+12,8);
   const double x=m[0]*double(p[0])+m[3]*double(p[1])+m[6];
@@ -92,7 +92,7 @@ inline int scan(const uint8_t* data,int count,const float* m,double px,double py
   const double rx=x+t*dx-px,ry=y+t*dy-py,d=rx*rx+ry*ry;
   if(d>max2)continue;
   if(!std::isfinite(d))return -1;
-  out[0]=d;out[1]=x;out[2]=y;out[3]=u;out[4]=w;out[5]=flag==250;
+  out[0]=d;out[1]=x;out[2]=y;out[3]=u;out[4]=w;out[5]=flag==2;
   out+=6;++used;
  }
  return used;

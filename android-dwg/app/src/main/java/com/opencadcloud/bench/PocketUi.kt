@@ -30,6 +30,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+// Share a static grain tile across panels without sampling the Vulkan surface.
+private val frostGrain by lazy {
+    val random = kotlin.random.Random(731)
+    val pixels = IntArray(96 * 96) {
+        val alpha = random.nextInt(14)
+        (alpha shl 24) or if (random.nextBoolean()) 0xffffff else 0
+    }
+    android.graphics.Bitmap.createBitmap(pixels, 96, 96, android.graphics.Bitmap.Config.ARGB_8888)
+        .asImageBitmap()
+}
+
 private val Pill = RoundedCornerShape(28.dp)
 
 @Composable
@@ -39,26 +50,31 @@ internal fun Glass(
     content: @Composable () -> Unit,
 ) {
     val light = MaterialTheme.colorScheme.background.luminance() > .5f
-    val palette =
-        if (light) listOf(Color(0xCCFFFFFF), Color(0xB8DBE7F5), Color(0xCCF1F6FD))
-        else listOf(Color(0xB34C617A), Color(0xA62B3D54), Color(0xB31C293B))
-    val tones = palette
-    val rim =
-        if (light) listOf(Color.White, Color(0x554B688D), Color(0xBBFFFFFF))
-        else listOf(Color(0xCCB3CBE7), Color(0x44597191), Color(0x886D89AC))
+    val fog = if (light)
+        listOf(Color(0xF5FAFDFF), Color(0xE8EAF2FA), Color(0xEFF4F8FC))
+    else
+        listOf(Color(0xEF465869), Color(0xE4334354), Color(0xED293746))
+    val edge = if (light)
+        listOf(Color.White, Color(0x60869BB4), Color(0x8095ADC2))
+    else
+        listOf(Color(0xA6E3F3FF), Color(0x428FAAC0), Color(0x597F9BB6))
     Box(
         modifier
-            .shadow(12.dp, shape, clip = false)
+            .shadow(9.dp, shape, clip = false)
             .clip(shape)
-            .background(Brush.linearGradient(tones))
-            .border(1.dp, Brush.verticalGradient(rim), shape)
+            .border(1.dp, Brush.verticalGradient(edge), shape)
             .drawWithCache {
-                val sheen =
-                    Brush.verticalGradient(
-                        listOf(Color(0x24FFFFFF), Color.Transparent),
-                        endY = size.height * .48f,
-                    )
-                onDrawBehind { drawRect(sheen) }
+                val base = Brush.verticalGradient(fog)
+                val haze = Brush.linearGradient(
+                    listOf(Color(0x18FFFFFF), Color.Transparent, Color(0x117FCFFF)),
+                    end = Offset(size.width, size.height),
+                )
+                val grain = ShaderBrush(ImageShader(frostGrain, TileMode.Repeated, TileMode.Repeated))
+                onDrawBehind {
+                    drawRect(base)
+                    drawRect(haze)
+                    drawRect(grain)
+                }
             }
     ) {
         content()
@@ -493,6 +509,7 @@ internal fun PocketUi(
     status: String,
     busy: Boolean,
     quietReload: Boolean = false,
+    viewerRequest: Int,
     loaded: Boolean,
     draftBinding: DraftBinding?,
     recentFiles: List<LocalDrawing>,
@@ -928,12 +945,31 @@ internal fun PocketUi(
         tool = ""
         points = emptyList()
     }
-    fun back() {
-        if (recordSaving) return
+    fun showDrawing() {
         route = "viewer"
         history = emptyList()
         tool = ""
         points = emptyList()
+    }
+    fun back() {
+        if (!recordSaving) showDrawing()
+    }
+    var datePicker by remember { mutableStateOf<android.app.DatePickerDialog?>(null) }
+    DisposableEffect(Unit) { onDispose { datePicker?.dismiss() } }
+    // An open is an event even for the same URI or filename. Don't reset
+    // navigation for quiet saves, theme changes or ordinary recomposition.
+    LaunchedEffect(viewerRequest) {
+        if (viewerRequest != 0) {
+            showDrawing()
+            attachmentMenu = false
+            backgroundDialog = false
+            projectPicker = false
+            uploadPicker = false
+            uploadError = null
+            shareAfterSave = null
+            datePicker?.dismiss()
+            datePicker = null
+        }
     }
     NavigationBackHandler({ route != "viewer" || history.isNotEmpty() || tool.isNotEmpty() || popup }) { back() }
     CompositionLocalProvider(LocalContentColor provides Ink) {
@@ -965,6 +1001,8 @@ internal fun PocketUi(
                         { pendingShareSave = it },
                     )
                 }
+            if (route == "viewer" && loaded && tool.isEmpty())
+                viewer?.let { MarkupTextEdit(it, draftBinding, saving || busy, onMarkupList, onMarkupChange) }
             if (page == "viewer" && tool == "cloudMarkup")
                 viewer?.let { view ->
                     CloudMarkupOverlay(
@@ -1049,7 +1087,7 @@ internal fun PocketUi(
                         .fillMaxHeight()
                         .background(Base)
                         .then(
-                            if (page == "files" || page == "cloud") Modifier
+                            if (page == "files" || page == "cloud" || page == "sync-flow") Modifier
                             else {
                                 val scroll = rememberScrollState()
                                 if (retainMenu) LaunchedEffect(scroll) {
@@ -1252,6 +1290,26 @@ internal fun PocketUi(
                         }
                         "settings" -> {
                             LanguagePreference()
+                            val tr = AppLanguage.code == "tr"
+                            var showDefaults by remember { mutableStateOf(false) }
+                            val title = if (tr) "Varsayılan DWG görüntüleyici" else "Default DWG viewer"
+                            Entry(title, if (tr) "Birlikte aç ayarları" else "How to use Open with", "file") {
+                                showDefaults = true
+                            }
+                            if (showDefaults) AlertDialog(
+                                onDismissRequest = { showDefaults = false },
+                                title = { Text(title) },
+                                text = {
+                                    val app = context.applicationInfo.loadLabel(context.packageManager)
+                                    Text(if (tr)
+                                        "Dosyalar uygulamasında bir DWG açın. Birlikte aç ekranında $app seçeneğine, ardından varsa Her zaman düğmesine dokunun.\n\nBaşka bir uygulama otomatik açılıyorsa Android Ayarları → Uygulamalar bölümünde o uygulamanın varsayılanlarını temizleyin. Bazı uygulamalar her seferinde seçim ister."
+                                    else
+                                        "Open a DWG in Files. Choose $app and tap Always if offered.\n\nIf another app opens automatically, clear its defaults in Android Settings → Apps. Some apps ask you to choose every time.")
+                                },
+                                confirmButton = {
+                                    TextButton(onClick = { showDefaults = false }) { Text(ui("Tamam")) }
+                                },
+                            )
                             val markupOptions = remember {
                                 context.getSharedPreferences(
                                     "markup-options",
@@ -1427,7 +1485,7 @@ internal fun PocketUi(
                                                             .padding(top = 10.dp),
                                                     onClick = {
                                                         val now = java.util.Calendar.getInstance()
-                                                        android.app
+                                                        datePicker = android.app
                                                             .DatePickerDialog(
                                                                 context,
                                                                 { _, y, m, d ->
@@ -1441,7 +1499,10 @@ internal fun PocketUi(
                                                                     java.util.Calendar.DAY_OF_MONTH
                                                                 ),
                                                             )
-                                                            .show()
+                                                            .also { dialog ->
+                                                                dialog.setOnDismissListener { datePicker = null }
+                                                                dialog.show()
+                                                            }
                                                     },
                                                 ) {
                                                     Text(

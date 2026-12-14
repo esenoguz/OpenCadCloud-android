@@ -262,7 +262,7 @@ internal class SceneDirectory(private val root: File, private val key: String) {
 
     private companion object {
         const val MAGIC = 0x4f434353 // OCCS
-        const val VERSION = 3
+        const val VERSION = 4
         const val MAX_METADATA = 1024 * 1024
     }
 }

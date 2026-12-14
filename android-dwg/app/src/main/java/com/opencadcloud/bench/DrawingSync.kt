@@ -39,14 +39,8 @@ internal class DrawingSync(
         else JSONArray()
 
     private fun write(rows: JSONArray) {
-        val out = index.startWrite()
-        try {
-            out.write(rows.toString().toByteArray())
-            index.finishWrite(out)
-        } catch (e: Exception) {
-            index.failWrite(out)
-            throw e
-        }
+        indexRevision++
+        index.commitContents { it.write(rows.toString().toByteArray()) }
     }
 
     private fun change(id: String, action: (JSONObject) -> Unit) =
@@ -74,49 +68,62 @@ internal class DrawingSync(
 
     fun clearFinishedFlow() =
         synchronized(lock) {
-            val user = account()
+            val user = account() ?: return@synchronized emptyList<SyncFlowEntry>()
             val rows = read()
+            val remaining = JSONArray()
+            var changed = false
             for (i in 0 until rows.length()) {
                 val row = rows.getJSONObject(i)
+                if (row.getString("account") != user) continue
+                val state = row.optString("state")
                 if (
-                    row.getString("account") == user &&
-                        row.optString("state") in setOf("synced", "cancelled") &&
+                    (state == "synced" || state == "cancelled") &&
                         row.optString("error").isEmpty() &&
                         row.getString("id") !in transferring
-                )
-                    row.put("hiddenFlow", flowStamp(row))
+                ) {
+                    val stamp = flowStamp(row)
+                    if (row.optString("hiddenFlow") != stamp) {
+                        row.put("hiddenFlow", stamp)
+                        changed = true
+                    }
+                } else remaining.put(row)
             }
             // Presentation metadata only: keep links, snapshots and remote state intact.
-            write(rows)
+            if (changed) write(rows)
+            flowSnapshot(user) { remaining }
         }
 
-    fun flow(): List<SyncFlowEntry> =
-        synchronized(lock) {
-            val user = account()
-            val rows = read()
-            (0 until rows.length())
+    private val flowCache = SyncFlowCache()
+
+    fun flow(): List<SyncFlowEntry> = synchronized(lock) {
+        flowSnapshot(account()) { read() }
+    }
+
+    // Under the index lock, reuse the remaining rows from clearFinishedFlow.
+    private fun flowSnapshot(user: String?, load: () -> JSONArray) =
+        flowCache.snapshot(indexRevision, user, transferring.toSet(), progress.toMap()) {
+            val rows = load()
+            (0 until rows.length()).asSequence()
                 .map(rows::getJSONObject)
                 .filter {
-                    it.getString("account") == user && it.optString("hiddenFlow") != flowStamp(it)
+                    it.getString("account") == user &&
+                        (!it.has("hiddenFlow") || it.optString("hiddenFlow") != flowStamp(it))
                 }
                 .map {
-                    SyncFlowEntry(
+                    val bytes = it.optLong("bytes", -1L)
+                    SyncFlowRecord(
                         it.getString("id"),
                         it.getString("name"),
-                        if (it.getString("id") in transferring) "uploading"
-                        else it.optString("state"),
+                        it.optString("state"),
                         it.optString("error"),
                         it.optLong("updated"),
-                        it.optLong(
-                            "bytes",
-                            Uri.parse(it.getString("uri")).path?.let { path -> File(path).length() }
-                                ?: 0,
-                        ),
-                        progress[it.optString("operation")]
-                            ?: if (it.optString("state") == "synced") 100 else 0,
+                        if (bytes >= 0) bytes else Uri.parse(it.getString("uri")).path
+                            ?.let { path -> File(path).length() } ?: 0,
+                        it.optString("operation"),
                     )
                 }
                 .sortedByDescending { it.updated }
+                .toList()
         }
 
     fun retry(id: String) {
@@ -152,7 +159,7 @@ internal class DrawingSync(
         synchronized(lock) {
             val rows = read()
             val row =
-                (0 until rows.length()).map(rows::getJSONObject).firstOrNull {
+                (0 until rows.length()).asSequence().map(rows::getJSONObject).firstOrNull {
                     it.getString("id") == id
                 }
             row == null ||
@@ -166,28 +173,28 @@ internal class DrawingSync(
             val user = account()
             val rows = read()
             val row =
-                (0 until rows.length()).map(rows::getJSONObject).firstOrNull {
+                (0 until rows.length()).asSequence().map(rows::getJSONObject).firstOrNull {
                     it.getString("account") == user && it.getString("uri") == uri.toString()
                 }
                     ?: return@synchronized listOf(
-                        "Depolama" to "Cihaz",
-                        "Bulut bağlantısı" to "Bağlı değil",
+                        "Depolama" to ui("Cihaz"),
+                        "Bulut bağlantısı" to ui("Bağlı değil"),
                     )
             listOf(
-                "Depolama" to "Bulut ve cihaz",
+                "Depolama" to ui("Bulut ve cihaz"),
                 "Bulut alanı" to
-                    (if (row.getString("project") == "personal") "Kişisel Alan"
+                    (if (row.getString("project") == "personal") ui("Kişisel Alan")
                     else row.getString("project")),
                 "Bulut sürümü" to
-                    (row.optInt("versionNumber").takeIf { it > 0 }?.let { "V$it" } ?: "Bilgi yok"),
+                    (row.optInt("versionNumber").takeIf { it > 0 }?.let { "V$it" } ?: ui("Bilgi yok")),
                 "Klasör" to row.optString("folder", "root"),
-                "Bulut sürüm kimliği" to row.optString("baseVersion", "Henüz yüklenmedi"),
+                "Bulut sürüm kimliği" to row.optString("baseVersion", ui("Henüz yüklenmedi")),
                 "Senkronizasyon" to
                     when (row.optString("state")) {
-                        "synced" -> "Güncel"
-                        "pending" -> "Yükleme bekliyor"
-                        "conflict" -> "Sürüm çakışması"
-                        else -> "Bekliyor"
+                        "synced" -> ui("Güncel")
+                        "pending" -> ui("Yükleme bekliyor")
+                        "conflict" -> ui("Sürüm çakışması")
+                        else -> ui("Bekliyor")
                     },
             )
         }
@@ -196,7 +203,7 @@ internal class DrawingSync(
         synchronized(lock) {
             val user = account()
             val rows = read()
-            (0 until rows.length()).map(rows::getJSONObject).any {
+            (0 until rows.length()).asSequence().map(rows::getJSONObject).any {
                 it.getString("account") == user && it.getString("uri") == uri.toString()
             }
         }
@@ -223,7 +230,7 @@ internal class DrawingSync(
         synchronized(lock) {
             val user = account()
             val rows = read()
-            (0 until rows.length())
+            (0 until rows.length()).asSequence()
                 .map(rows::getJSONObject)
                 .firstOrNull {
                     it.getString("account") == user && it.getString("uri") == uri.toString()
@@ -243,13 +250,28 @@ internal class DrawingSync(
         synchronized(lock) {
             val user = account()
             val rows = read()
-            (0 until rows.length())
+            (0 until rows.length()).asSequence()
                 .map(rows::getJSONObject)
                 .firstOrNull {
                     it.getString("account") == user && it.getString("uri") == uri.toString()
                 }
                 ?.let { CloudDestination(it.getString("project"), it.optString("folder", "root")) }
         }
+
+    // Only clean up files created by this attempt. The previous snapshot may still be in flight.
+    private inline fun stageCopy(target: File, persist: () -> Unit) {
+        if (!target.createNewFile()) throw java.io.IOException("Yeni kopya oluşturulamadı.")
+        var committed = false
+        try {
+            persist()
+            committed = true
+        } finally {
+            if (!committed) {
+                target.delete()
+                CadTextGlyphs.sidecar(target).delete()
+            }
+        }
+    }
 
     fun enqueue(
         uri: Uri,
@@ -261,7 +283,7 @@ internal class DrawingSync(
         synchronized(lock) {
             val rows = read()
             val row =
-                (0 until rows.length()).map(rows::getJSONObject).firstOrNull {
+                (0 until rows.length()).asSequence().map(rows::getJSONObject).firstOrNull {
                     it.getString("account") == user && it.getString("uri") == uri.toString()
                 }
                     ?: JSONObject()
@@ -274,23 +296,24 @@ internal class DrawingSync(
                         .also { rows.put(it) }
             val operation = java.util.UUID.randomUUID().toString().replace("-", "")
             val snapshot = File(root, "$operation.dwg")
-            copy(source?.let(Uri::fromFile) ?: uri, snapshot)
-            val hash = CadTextGlyphs.sha256(snapshot)
-            if (
-                (row.optString("state") == "pending" && row.optString("hash") == hash) ||
-                    (row.optString("state") == "synced" && row.optString("syncedHash") == hash)
-            ) {
-                snapshot.delete()
-                return@synchronized
+            stageCopy(snapshot) {
+                copy(source?.let(Uri::fromFile) ?: uri, snapshot)
+                val hash = CadTextGlyphs.sha256(snapshot)
+                if (
+                    (row.optString("state") == "pending" && row.optString("hash") == hash) ||
+                        (row.optString("state") == "synced" && row.optString("syncedHash") == hash)
+                ) {
+                    return@synchronized
+                }
+                row.put("snapshot", snapshot.path)
+                    .put("operation", operation)
+                    .put("hash", hash)
+                    .put("bytes", snapshot.length())
+                    .put("state", "pending")
+                    .put("error", "")
+                    .put("updated", System.currentTimeMillis())
+                write(rows)
             }
-            row.put("snapshot", snapshot.path)
-                .put("operation", operation)
-                .put("hash", hash)
-                .put("bytes", snapshot.length())
-                .put("state", "pending")
-                .put("error", "")
-                .put("updated", System.currentTimeMillis())
-            write(rows)
         }
         scheduleWork(context)
     }
@@ -306,7 +329,7 @@ internal class DrawingSync(
         synchronized(lock) {
             val rows = read()
             val existing =
-                (0 until rows.length()).map(rows::getJSONObject).firstOrNull {
+                (0 until rows.length()).asSequence().map(rows::getJSONObject).firstOrNull {
                     it.getString("account") == client.accountId &&
                         it.optString("fileId") == drawing.id &&
                         it.getString("project") == project
@@ -341,23 +364,30 @@ internal class DrawingSync(
             }
             val id = java.util.UUID.randomUUID().toString()
             val target = File(root, "$id.dwg")
-            source.copyTo(target)
-            CadTextGlyphs.copySidecar(source, target)
-            rows.put(
-                JSONObject()
-                    .put("id", id)
-                    .put("account", client.accountId)
-                    .put("uri", Uri.fromFile(target).toString())
-                    .put("name", drawing.name)
-                    .put("project", project)
-                    .put("folder", folder)
-                    .put("fileId", drawing.id)
-                    .put("baseVersion", drawing.version)
-                    .put("versionNumber", drawing.number)
-                    .put("syncedHash", CadTextGlyphs.sha256(target))
-                    .put("state", "synced")
-            )
-            write(rows)
+            stageCopy(target) {
+                source.inputStream().use { input ->
+                    target.outputStream().use { out ->
+                        input.copyTo(out)
+                        out.fd.sync()
+                    }
+                }
+                CadTextGlyphs.copySidecar(source, target)
+                rows.put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("account", client.accountId)
+                        .put("uri", Uri.fromFile(target).toString())
+                        .put("name", drawing.name)
+                        .put("project", project)
+                        .put("folder", folder)
+                        .put("fileId", drawing.id)
+                        .put("baseVersion", drawing.version)
+                        .put("versionNumber", drawing.number)
+                        .put("syncedHash", CadTextGlyphs.sha256(target))
+                        .put("state", "synced")
+                )
+                write(rows)
+            }
             scheduleWork(context)
             Uri.fromFile(target)
         }
@@ -411,7 +441,7 @@ internal class DrawingSync(
         synchronized(lock) {
             val user = account()
             val rows = read()
-            (0 until rows.length())
+            (0 until rows.length()).asSequence()
                 .map(rows::getJSONObject)
                 .firstOrNull {
                     it.getString("account") == user &&
@@ -505,7 +535,7 @@ internal class DrawingSync(
         val row =
             synchronized(lock) {
                 val rows = read()
-                (0 until rows.length()).map(rows::getJSONObject).first { it.getString("id") == id }
+                (0 until rows.length()).asSequence().map(rows::getJSONObject).first { it.getString("id") == id }
             }
         check(row.getString("account") == client.accountId && account() == client.accountId) {
             "Oturum değişti."
@@ -571,7 +601,7 @@ internal class DrawingSync(
             synchronized(lock) {
                 val rows = read()
                 check(
-                    (0 until rows.length()).map(rows::getJSONObject).none {
+                    (0 until rows.length()).asSequence().map(rows::getJSONObject).none {
                         it.getString("account") == client.accountId &&
                             it.getString("uri") == uri.toString() &&
                             it.optString("state") == "conflict"
@@ -585,7 +615,7 @@ internal class DrawingSync(
             val row =
                 synchronized(lock) {
                     val rows = read()
-                    (0 until rows.length()).map(rows::getJSONObject).firstOrNull {
+                    (0 until rows.length()).asSequence().map(rows::getJSONObject).firstOrNull {
                         it.getString("account") == client.accountId &&
                             it.getString("uri") == uri.toString()
                     }
@@ -660,6 +690,9 @@ internal class DrawingSync(
                         }
                     }
                     if (stopped()) return true
+                    val session = CloudSessionStore(context)
+                    val operation = row.getString("operation")
+                    val guard = UploadRevisionGuard()
                     transferring.add(id)
                     val result =
                         try {
@@ -668,7 +701,13 @@ internal class DrawingSync(
                                 source,
                                 metadata,
                                 { progress[row.getString("operation")] = it },
-                                { stopped() || operationCancelled(id, row.getString("operation")) },
+                                {
+                                    stopped() || synchronized(lock) {
+                                        guard.cancelled(indexRevision, session.sessionRevision()) {
+                                            operationCancelled(id, operation)
+                                        }
+                                    }
+                                },
                             )
                         } finally {
                             transferring.remove(id)
@@ -779,6 +818,7 @@ internal class DrawingSync(
 
     companion object {
         private val lock = Any()
+        private var indexRevision = 0L
         private val syncLock = java.util.concurrent.locks.ReentrantLock()
         private val progress = java.util.concurrent.ConcurrentHashMap<String, Int>()
         private val transferring = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()

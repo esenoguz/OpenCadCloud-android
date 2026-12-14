@@ -33,7 +33,7 @@ object NativeEngine {
 
 open class DecodeService : Service() {
     protected open fun createBackend(): DecodeBackend =
-        if (BuildConfig.ACADSHARP_READER) ACadSharpDecodeBackend() else LegacyDecodeBackend
+        LegacyDecodeBackend
     private val executor = Executors.newSingleThreadExecutor()
     private var submitted = false
     private val messenger =

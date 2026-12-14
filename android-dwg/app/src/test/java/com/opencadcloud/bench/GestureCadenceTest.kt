@@ -37,4 +37,10 @@ class GestureCadenceTest {
         assertFalse(move(4, 120))
         assertTrue(move(4, 120))
     }
+    @Test fun deadlineCountsDriverTimeAndScalesWithRefresh() {
+        assertEquals(110L, cadence.deadline(100L, 1000f / 60))
+        assertEquals(107L, cadence.deadline(100L, 1000f / 90))
+        assertEquals(105L, cadence.deadline(100L, 1000f / 120))
+        assertEquals(123L, cadence.deadline(100L, 1000f / 30))
+    }
 }

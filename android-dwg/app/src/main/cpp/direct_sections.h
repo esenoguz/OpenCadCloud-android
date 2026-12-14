@@ -85,7 +85,13 @@ class DirectSections {
  int32_t vertices=0,fillVertices=0;
  size_t buffered=0;
  FillCommand fillRun{-1,0,0,INFINITY,INFINITY,-INFINITY,-INFINITY};
- static uint32_t rgba(uint32_t ink,bool flags){return ((ink>>16)&255)|((ink&0xff00))|((ink&255)<<16)|uint32_t(((ink&0x1000000)?254:255)-(flags?((ink&0x2000000)?2:(ink&0x4000000)?4:0):0))<<24;}
+ static uint32_t rgba(uint32_t ink,bool flags){
+  // Alpha low bits retain contrast and snap semantics. Higher bits store
+  // inverted lineweight so existing unweighted vertices remain compatible.
+  unsigned alpha=(ink&0x1000000)?254:255;
+  if(flags)alpha-=((ink>>27)*8)+((ink&0x2000000)?2:(ink&0x4000000)?4:0);
+  return ((ink>>16)&255)|(ink&0xff00)|((ink&255)<<16)|(alpha<<24);
+ }
  void flush(int id){auto& v=buckets[id].vertices;if(v.empty())return;
   if(int64_t(vertices)+v.size()>(INT32_MAX-32)/12)throw std::runtime_error("Vertex section file exceeds supported size");
   Tile tile{id/1024,vertices,int32_t(v.size()),INFINITY,INFINITY,-INFINITY,-INFINITY};

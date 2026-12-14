@@ -435,6 +435,11 @@ struct Scene {
   // fills or snap points; layer 0 inherits the containing INSERT layer above.
   if(placementHidden(layer)){skipped["hidden_layer"]++;return;}
   ink=resolve(e->color,layer?resolve(layer->color,0x1ffffff,0x1ffffff):0x1ffffff,blockColor);
+  // Preserve the DWG weight index through nested INSERTs (29 layer, 30 block).
+  unsigned weight=e->linewt & 31u;
+  if(weight==29)weight=layer ? (layer->linewt & 31u) : 31u;
+  if(weight==30)weight=blockColor>>27;
+  ink=(ink&0x1ffffffu)|((weight<=23 ? weight : 0u)<<27);
   switch(o->fixedtype){
    case DWG_TYPE_OLE2FRAME:ole(e->tio.OLE2FRAME,m);break;
    case DWG_TYPE_LEADER:leader(e->tio.LEADER,m,layer,blockColor);break;

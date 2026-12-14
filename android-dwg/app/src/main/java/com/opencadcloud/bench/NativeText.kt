@@ -4,6 +4,13 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 
+internal fun typefaceStyle(bold: Boolean, italic: Boolean): Int = when {
+    bold && italic -> Typeface.BOLD_ITALIC
+    bold -> Typeface.BOLD
+    italic -> Typeface.ITALIC
+    else -> Typeface.NORMAL
+}
+
 /**
  * Outlines are prepared once in the isolated decoder, never during pan/zoom. Uses Android's Unicode
  * fallback font when the source CAD font is unavailable.
@@ -314,8 +321,7 @@ object NativeText {
             paint.typeface =
                 Typeface.create(
                     baseTypeface,
-                    (if (style.bold) Typeface.BOLD else 0) or
-                        (if (style.italic) Typeface.ITALIC else 0),
+                    typefaceStyle(style.bold, style.italic),
                 )
             paint.textSize = 100f * style.height
             paint.textScaleX = style.width
@@ -354,8 +360,7 @@ object NativeText {
                     }
                     return Typeface.create(
                         face,
-                        (if (style.bold) Typeface.BOLD else 0) or
-                            (if (style.italic) Typeface.ITALIC else 0),
+                        typefaceStyle(style.bold, style.italic),
                     )
                 }
                 fun advance(char: String): Float {
@@ -452,7 +457,7 @@ object NativeText {
             paint.textSize = 100f * run.height
             paint.textScaleX = run.width
             paint.letterSpacing = (run.tracking - 1f) * .5f
-            val flags = (if (run.bold) Typeface.BOLD else 0) or (if (run.italic) Typeface.ITALIC else 0)
+            val flags = typefaceStyle(run.bold, run.italic)
             val glyphs = run.text.codePoints().toArray().map { code ->
                 checkpoint()
                 if (code == 9 || code == 10) {

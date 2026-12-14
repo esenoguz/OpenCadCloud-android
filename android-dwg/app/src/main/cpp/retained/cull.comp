@@ -23,5 +23,6 @@ void main(){
  // Two pixels of conservative guard protect line endpoints at viewport boundaries.
  vec2 guard=view.style.yz;
  if(hi.x < -1.-guard.x || hi.y < -1.-guard.y || lo.x > 1.+guard.x || lo.y > 1.+guard.y) c=uvec4(0u);
+ if(view.lod.y>0. && (r.model.y&4u)!=0u)c.y*=5u;
  commands[i]=c;
 }

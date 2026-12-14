@@ -1,6 +1,8 @@
 package com.opencadcloud.bench
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /** Evict complete content-addressed groups, never a single file from a valid scene. */
 object SceneCache {
@@ -68,7 +70,15 @@ object SceneCache {
         return available < maxOf(512 * mb, 128 * mb + estimate * 24)
     }
 
-    private val key = Regex("^[a-f0-9]{64}(?:[.].*)?$")
+    // Only formats emitted by the decoder and SceneDirectory are disposable.
+    private val generated = Regex(
+        "[a-f0-9]{64}[.](?:json|occ|occ-[0-9]+[.]part|bvh(?:[.]part)?|" +
+            "scene(?:[.](?:tiles|preview|fill|snap|raw|phase|visible|visiblefill|blocks|tileindex|fillorder|coarse|fine|images))?(?:[.]part)?)"
+    )
+
+    private fun artifact(file: File) =
+        generated.matches(file.name) && Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+
     private val version = Regex("dwg-v[0-9]+-[a-z0-9-]+")
 
     /** Active decoder files must survive OS cache eviction, and must not enter backups. */
@@ -87,19 +97,18 @@ object SceneCache {
 
     /** Retire only generated artifacts from incompatible engine versions. Never DWGs. */
     fun retireVersions(parent: File, current: File) {
-        val generated =
-            Regex(
-                "[a-f0-9]{64}\\.(?:json|occ|bvh|scene(?:\\.(?:tiles|preview|fill|snap|raw|phase|part|visible|visiblefill|blocks|tileindex|fillorder|coarse|fine|images))?)"
-            )
         parent
             .listFiles()
             .orEmpty()
-            .filter { it.isDirectory && it != current && version.matches(it.name) }
+            .filter {
+                it != current && version.matches(it.name) &&
+                    Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS)
+            }
             .forEach { folder ->
                 folder
                     .listFiles()
                     .orEmpty()
-                    .filter { it.isFile && generated.matches(it.name) }
+                    .filter(::artifact)
                     .forEach { it.delete() }
             }
     }
@@ -109,47 +118,36 @@ object SceneCache {
         root: File,
         keep: String,
         requiredFree: Long,
+        budget: Long = Long.MAX_VALUE,
         freeBytes: () -> Long = { root.usableSpace },
     ) {
-        val groups =
-            root
-                .listFiles()
-                .orEmpty()
-                .filter { it.isFile && key.matches(it.name) }
-                .groupBy { it.name.take(64) }
-        for ((hash, files) in
-            groups.entries.sortedBy { it.value.maxOf { f -> f.lastModified() } }) {
-            if (freeBytes() >= requiredFree) break
+        if (budget == Long.MAX_VALUE && freeBytes() >= requiredFree) return
+        val groups = root.listFiles().orEmpty().filter(::artifact).groupBy { it.name.take(64) }
+        var total = groups.values.sumOf { files -> files.sumOf { it.length() } }
+        if (total <= budget && freeBytes() >= requiredFree) return
+        val oldestFirst = groups.entries.sortedBy { it.value.maxOf(File::lastModified) }
+        for ((hash, files) in oldestFirst) {
             if (hash == keep) continue
-            files.forEach { it.delete() }
+            // Invalidate the commit record first in case eviction is interrupted.
+            val record = files.firstOrNull { it.name == "$hash.occ" }
+            if (record != null) {
+                val bytes = record.length()
+                if (!record.delete()) continue
+                total -= bytes
+            }
+            for (file in files) {
+                if (file == record) continue
+                val bytes = file.length()
+                if (file.delete()) total -= bytes
+            }
+            if (total <= budget && freeBytes() >= requiredFree) break
         }
     }
 
     fun touch(root: File, hash: String) {
         val now = System.currentTimeMillis()
-        root
-            .listFiles()
-            .orEmpty()
-            .filter { it.name.startsWith(hash + ".") }
+        root.listFiles().orEmpty()
+            .filter { it.name.startsWith(hash + ".") && artifact(it) }
             .forEach { it.setLastModified(now) }
-    }
-
-    fun trim(root: File, keep: String, budget: Long) {
-        val groups =
-            root
-                .listFiles()
-                .orEmpty()
-                .filter { it.isFile && key.matches(it.name) }
-                .groupBy { it.name.take(64) }
-        var total = groups.values.sumOf { files -> files.sumOf { it.length() } }
-        for ((hash, files) in
-            groups.entries.sortedBy { it.value.maxOf { f -> f.lastModified() } }) {
-            if (total <= budget) break
-            if (hash == keep) continue
-            for (f in files) {
-                val bytes = f.length()
-                if (f.delete()) total -= bytes
-            }
-        }
     }
 }

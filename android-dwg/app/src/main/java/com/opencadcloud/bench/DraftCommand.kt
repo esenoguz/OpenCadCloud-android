@@ -95,7 +95,7 @@ internal data class DraftCommand(
             valid() &&
                 handle >= 0 &&
                 (!delete || handle > 0) &&
-                color in 1..7 &&
+                color in markupPalette &&
                 scale.isFinite() &&
                 scale > 0 &&
                 originX.isFinite() &&

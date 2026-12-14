@@ -2,26 +2,21 @@ import java.io.DataOutputStream
 import kotlin.math.abs
 
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id("org.jetbrains.kotlin.plugin.compose") }
-val acadSharpPreview = false
 android {
  namespace = "com.opencadcloud.bench"
  compileSdk = 36
  ndkVersion = "27.2.12479018"
  defaultConfig {
   applicationId = "com.opencadcloud.android"
-  manifestPlaceholders["appLabel"] = "OpenCadCloud"
+  manifestPlaceholders["appLabel"] = "OpenCadCloud DWG Viewer"
   minSdk = 26
   targetSdk = 36
   versionCode = 10000
   versionName = "1.0.0"
-  buildConfigField("boolean", "ACADSHARP_READER", acadSharpPreview.toString())
-  externalNativeBuild { cmake { arguments += "-DCG_ACADSHARP_PREVIEW=" + if (acadSharpPreview) "ON" else "OFF" } }
   buildConfigField("boolean", "RAM_FIRST", providers.gradleProperty("ramFirst").orElse("true").get())
   buildConfigField("boolean", "PARALLEL_PREPARE", providers.gradleProperty("parallelPrepare").orElse("true").get())
-  buildConfigField("boolean", "INDEPENDENT_ANNOTATIONS", providers.gradleProperty("independentAnnotations").orElse("false").get())
 
   externalNativeBuild { cmake { arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON" } }
-  externalNativeBuild { cmake { arguments += "-DCG_APP_INDEPENDENT_ANNOTATIONS=" + if (providers.gradleProperty("independentAnnotations").orNull == "true") "ON" else "OFF" } }
  }
  // Dependencies must not introduce incomplete 32-bit ABIs into the App Bundle.
  packaging { jniLibs.excludes += setOf("**/armeabi-v7a/**", "**/x86/**") }
@@ -34,7 +29,6 @@ android {
   }
  }
  buildFeatures { compose = true; buildConfig = true; aidl = true }
- if (acadSharpPreview) sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("generated/acadsharpJni"))
 
  sourceSets.getByName("main").java.srcDirs("../independent-engine/java", "../independent-engine/android")
  // Historical qualification libraries must not shadow the production writer in normal debug builds.

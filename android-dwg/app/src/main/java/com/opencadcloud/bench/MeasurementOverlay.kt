@@ -342,6 +342,8 @@ internal fun MeasurementOverlay(
             onMode,
             onClose,
             { snapSettings = true },
+            view.lineweights,
+            { view.lineweights = it },
             {
                 completed = true
                 snapped = null

@@ -1,16 +1,17 @@
 package com.opencadcloud.bench
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
@@ -95,7 +96,7 @@ internal fun CloudMarkupOverlay(
     var start by remember(binding?.uri, binding?.frame) { mutableStateOf(restoredPoints.getOrNull(0)) }
     var end by remember(binding?.uri, binding?.frame) { mutableStateOf(restoredPoints.getOrNull(1)) }
     var dialog by remember(binding?.uri, binding?.frame) { mutableStateOf(restoredPoints.size == 2) }
-    var color by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.optInt("color", 1)?.coerceIn(1, 7) ?: 1) }
+    var color by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.optInt("color", 1)?.takeIf { it in markupPalette } ?: 1) }
     var note by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.optString("note") ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
     var placing by remember { mutableStateOf(false) }
@@ -114,22 +115,24 @@ internal fun CloudMarkupOverlay(
                 value.getInt("color"), value.optLong("createdAt"))
         }.getOrNull())
     }
-    SideEffect {
+    // Camera frames do not change a draft. Serialize only when its contents change.
+    val staged = pending.toList()
+    val draftState = remember(staged, start, end, note, color, editing) {
         val state = org.json.JSONObject()
-            .put("pending", org.json.JSONArray().also { a -> pending.forEach { a.put(DraftSession.markup(it)) } })
+            .put("pending", org.json.JSONArray().also { a -> staged.forEach { a.put(DraftSession.markup(it)) } })
             .put("points", DraftSession.points(listOfNotNull(start, end)))
             .put("note", note).put("color", color)
         editing?.let {
             state.put("editing", org.json.JSONObject().put("handle", it.handle).put("note", it.note)
                 .put("rect", org.json.JSONArray(it.rect)).put("color", it.color).put("createdAt", it.createdAt))
         }
-        journal?.write(state)
+        state
     }
+    SideEffect { journal?.write(draftState) }
     var viewing by remember { mutableStateOf<MarkupEntry?>(null) }
     var visibleSize by remember { mutableStateOf(IntSize.Zero) }
     var footer by remember { mutableStateOf(0) }
     var deleting by remember { mutableStateOf<MarkupEntry?>(null) }
-    var camera by remember { mutableStateOf(view.transform) }
     SideEffect {
         onPendingSave(
             if (pending.isEmpty() && start == null && note.isBlank()) null
@@ -226,21 +229,37 @@ internal fun CloudMarkupOverlay(
         }
     }
     androidx.activity.compose.BackHandler { if (!saving) closeMarkup() }
-    DisposableEffect(view) {
-        view.onCameraChanged = { camera = view.transform }
-        onDispose { view.onCameraChanged = null }
-    }
     val cancellation = remember { GestureCancellation() }
     val inline = dialog && editing == null
     val layout = LocalAppLayout.current
     viewing?.bounds?.let { (a, b) -> MarkupFocus(view, a, b, visibleSize, footer.toFloat(), false) }
     Box(Modifier.fillMaxSize().onSizeChanged { visibleSize = it }) {
-        Canvas(
+        // Compose owns input and the editing caret. Vulkan draws every visible
+        // cloud and label, including the live draft, in the same pass as the DWG.
+        val placeholder = ui("Notunuzu yazın…")
+        val overlays = committed.toList() + pending.toList() + listOfNotNull(
+            start?.let { a -> end?.let { b ->
+                MarkupDraft(a, b, if (inline) note.ifEmpty { placeholder } else "", color)
+            } }
+        )
+        val hold = MarkupTextEdit(view, binding, saving || writing || editing != null,
+            onList, onChange, pending, overlays) { committed.clear() }
+        val currentHold by rememberUpdatedState(hold)
+        val stroke = with(LocalDensity.current) { 2.dp.toPx() }
+        LaunchedEffect(view, overlays, stroke) { view.setMarkup(overlays, stroke) }
+        DisposableEffect(view) { onDispose { view.setMarkup(emptyList(), 0f) } }
+        Box(
             Modifier.fillMaxSize()
                 .padding(bottom = layout.contentBottom)
                 .then(
                     if (placing)
                         Modifier.trackCancellation(cancellation).pointerInput(view) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val press = awaitLongPressOrCancellation(down.id)
+                                if (press != null) currentHold(press.position.x, press.position.y)
+                            }
+                        }.pointerInput(view) {
                             detectDragGestures(
                                 onDragStart = {
                                     start = view.transform.model(it.x, it.y)
@@ -272,49 +291,7 @@ internal fun CloudMarkupOverlay(
                         }
                     else Modifier
                 )
-        ) {
-            val previews = committed.toList() + pending.toList()
-            val clouds =
-                previews.map { it.start to it.end } +
-                    listOfNotNull(start?.let { a -> end?.let { a to it } })
-            clouds.forEachIndexed { index, points ->
-                val a = camera.screen(points.first)
-                val b = camera.screen(points.second)
-                run {
-                    val left = min(a.x, b.x).toFloat()
-                    val top = min(a.y, b.y).toFloat()
-                    val w = abs(a.x - b.x).toFloat()
-                    val h = abs(a.y - b.y).toFloat()
-                    val path = Path()
-                    path.moveTo(left, top)
-                    fun edge(x: Float, y: Float, dx: Float, dy: Float, nx: Float, ny: Float) {
-                        for (i in 0..7) {
-                            val t = (i + .5f) / 8
-                            val depth = hypot(dx, dy) / 8 * .42f
-                            path.quadraticTo(
-                                x + dx * t + nx * depth,
-                                y + dy * t + ny * depth,
-                                x + dx * (i + 1) / 8,
-                                y + dy * (i + 1) / 8,
-                            )
-                        }
-                    }
-                    edge(left, top, w, 0f, 0f, -1f)
-                    edge(left + w, top, 0f, h, 1f, 0f)
-                    edge(left + w, top + h, -w, 0f, 0f, 1f)
-                    edge(left, top + h, 0f, -h, -1f, 0f)
-                    path.close()
-                    drawPath(
-                        path,
-                        markupColor(previews.getOrNull(index)?.color ?: color),
-                        style = Stroke(2.dp.toPx()),
-                    )
-                }
-            }
-        }
-        (committed.toList() + pending.toList()).forEach { draft ->
-            MarkupPendingNote(draft, camera)
-        }
+        )
         if (placing && start == null)
             Surface(
                 Modifier.align(Alignment.Center).padding(horizontal = layout.edge),
@@ -342,8 +319,8 @@ internal fun CloudMarkupOverlay(
                     Text(
                         error
                             ?: if (viewing != null) ui("Markup görüntüleniyor")
-                            else if (saving) ui("İşlem sürüyor…")
                             else if (placing) ui("Bulut için bir alan sürükleyin")
+                            else if (saving) ui("Kaydediliyor…")
                             else ui("Yeni bir bulut ve not ekleyin")
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -382,7 +359,7 @@ internal fun CloudMarkupOverlay(
                             enabled = !saving && pending.isNotEmpty(),
                             modifier = Modifier.weight(1f),
                         ) {
-                            DockLabel("save", "Kaydet (${pending.size})")
+                            DockLabel("save", if (writing) ui("Kaydediliyor…") else ui("Kaydet") + " (${pending.size})")
                         }
                         TextButton(
                             onClick = {
@@ -406,7 +383,6 @@ internal fun CloudMarkupOverlay(
     if (inline && start != null && end != null)
         InlineMarkupEditor(
             view,
-            camera,
             start!!,
             end!!,
             note,
@@ -415,6 +391,7 @@ internal fun CloudMarkupOverlay(
             false,
             error,
             { note = it },
+            { start = it.start; end = it.end },
             {
                 dialog = false
                 start = null

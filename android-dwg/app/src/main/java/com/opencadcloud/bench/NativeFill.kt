@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 
 object NativeFill {
     init {
-        System.loadLibrary(if (BuildConfig.ACADSHARP_READER) "cgrenderpack" else "opencadcloud")
+        System.loadLibrary("opencadcloud")
     }
 
     external fun pack(

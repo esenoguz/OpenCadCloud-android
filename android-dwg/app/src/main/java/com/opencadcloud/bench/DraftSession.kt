@@ -96,7 +96,7 @@ internal object DraftSession {
         val p = points(value.getJSONArray("points"), 2)
         val note = value.getString("note")
         val color = value.getInt("color")
-        require(p.size == 2 && note.toByteArray().size <= 2048 && color in 1..7)
+        require(p.size == 2 && note.toByteArray().size <= 2048 && color in markupPalette)
         return MarkupDraft(p[0], p[1], note, color)
     }
 
@@ -110,6 +110,6 @@ internal object DraftSession {
         DraftCommand(DraftTool.valueOf(value.getString("tool")), points(value.getJSONArray("points"), 256),
             value.optBoolean("closed"), value.optString("text"), value.getInt("color"),
             if (value.has("height")) value.getDouble("height") else null, value.optLong("handle"))
-            .also { require(it.color in 1..7 && it.handle >= 0 && it.text.toByteArray().size <= 2048) }
+            .also { require(it.color in markupPalette && it.handle >= 0 && it.text.toByteArray().size <= 2048) }
     }.getOrNull()
 }

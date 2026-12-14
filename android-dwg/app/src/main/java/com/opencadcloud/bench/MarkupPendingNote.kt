@@ -1,60 +1,96 @@
 package com.opencadcloud.bench
 
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.*
 import kotlin.math.*
 
-/** Non-interactive preview remains visible while verified DWG bytes are written. */
-@Composable
-internal fun MarkupPendingNote(draft: MarkupDraft, camera: DrawingTransform) {
-    val density = LocalDensity.current
-    val measurer = rememberTextMeasurer()
-    val a = camera.screen(draft.start)
-    val b = camera.screen(draft.end)
-    val width = abs(a.x - b.x).toFloat()
-    val height = abs(a.y - b.y).toFloat()
-    val inset = min(width, height) * .08f
-    val w = (width - 2 * inset).toInt().coerceAtLeast(1)
-    val h = (height - 2 * inset).toInt().coerceAtLeast(1)
-    val font =
-        remember(draft.note, w, h, density) {
-            var low = .1f
-            var high = with(density) { 24.sp.toPx() }
-            repeat(12) {
-                val mid = (low + high) / 2
-                val result =
-                    measurer.measure(
-                        draft.note,
-                        TextStyle(fontSize = with(density) { mid.toSp() }),
-                        constraints = Constraints(maxWidth = w),
-                    )
-                if (result.size.height <= h && !result.hasVisualOverflow) low = mid else high = mid
+/** Same Unicode columns and line breaks as AnnotationGeometry.Create. No changes to saved text. */
+internal class MarkupLines(source: String) : OffsetMapping {
+    private val breaks = mutableListOf<Int>()
+    var columns = 1
+        private set
+    var rows = 1
+        private set
+    val display = buildString {
+        var column = 0
+        var index = 0
+        while (index < source.length) {
+            val point = source.codePointAt(index)
+            if (point == 10 || column == 24) {
+                if (point != 10) breaks.add(index)
+                append('\n')
+                rows++
+                column = 0
             }
-            with(density) { low.toSp() }
+            if (point != 10) {
+                appendCodePoint(point)
+                columns = max(columns, ++column)
+            }
+            index += Character.charCount(point)
         }
-    Box(
-        Modifier.offset {
-                IntOffset(
-                    (min(a.x, b.x) + inset).roundToInt(),
-                    (min(a.y, b.y) + inset).roundToInt(),
-                )
-            }
-            .size(with(density) { w.toDp() }, with(density) { h.toDp() }),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            draft.note,
-            color = markupColor(draft.color),
-            fontSize = font,
-            textAlign = TextAlign.Center,
-        )
+    }
+
+    override fun originalToTransformed(offset: Int) = offset + breaks.count { it <= offset }
+    override fun transformedToOriginal(offset: Int): Int {
+        var original = offset
+        for (at in breaks) if (original > at) original-- else break
+        return original
+    }
+
+    fun fit(w: Double, h: Double) = min(w * .8 / (columns * 1.2), h * .8 / (rows * 1.8))
+}
+
+internal fun markupTransform(text: AnnotatedString): TransformedText {
+    val lines = MarkupLines(text.text)
+    return TransformedText(AnnotatedString(lines.display), lines)
+}
+
+// Measure once in fixed text units. Zoom scales the entire paragraph, never its wrap width.
+internal const val MARKUP_EM = 36f
+internal const val MARKUP_FONT = MARKUP_EM * 1.33f
+internal const val MARKUP_LINE = MARKUP_EM * 1.8f
+
+@Composable
+internal fun markupNoteStyle(color: Color) = with(LocalDensity.current) {
+    // DWG specifies capital height. Android font size includes ascenders and descenders.
+    TextStyle(color = color, fontSize = MARKUP_FONT.toSp(), lineHeight = MARKUP_LINE.toSp(),
+        textAlign = TextAlign.Left)
+}
+
+@Composable
+internal fun markupParagraphWidth(lines: MarkupLines, style: TextStyle): Int {
+    val measurer = rememberTextMeasurer()
+    return remember(measurer, lines, style) {
+        // One fixed paragraph width also prevents a short final line drifting on zoom.
+        measurer.measure(lines.display, style, softWrap = false).size.width + 2
     }
 }
+
+internal fun Modifier.markupPosition(lines: MarkupLines, w: Int, a: MeasurePoint, b: MeasurePoint) =
+    layout { measurable, constraints ->
+        val child = measurable.measure(Constraints(minWidth = w, maxWidth = w, maxHeight = 60000))
+        val width = abs(a.x - b.x)
+        val height = abs(a.y - b.y)
+        val scale = minOf(lines.fit(width, height) / MARKUP_EM, width * .8 / w,
+            height * .8 / child.height.coerceAtLeast(1)).toFloat()
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            child.placeWithLayer(0, 0) {
+                transformOrigin = TransformOrigin(0f, 0f)
+                scaleX = scale
+                scaleY = scale
+                translationX = ((a.x + b.x) / 2 - child.width * scale / 2).toFloat()
+                translationY = ((a.y + b.y) / 2 - child.height * scale / 2).toFloat()
+            }
+        }
+    }

@@ -44,8 +44,11 @@ class CloudSessionStore(context: Context) {
         )
     }
 
+    // Opaque change token only. Never log or persist outside the existing preferences.
+    internal fun sessionRevision(): String? = prefs.getString("sealed", null)
+
     fun load(): String? {
-        val raw = prefs.getString("sealed", null) ?: return null
+        val raw = sessionRevision() ?: return null
         return runCatching {
                 val data = Base64.decode(raw, Base64.NO_WRAP)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")

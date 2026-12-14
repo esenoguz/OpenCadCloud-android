@@ -76,6 +76,8 @@ class MainActivity : ComponentActivity() {
         packageManager.hasSystemFeature("android.hardware.vulkan.version", 0x00401000)
     }
     private var details by mutableStateOf(false)
+    private var viewerRequest by mutableIntStateOf(0)
+    private var deferredIntentUri by mutableStateOf<Uri?>(null)
     private var markupPresented: (() -> Unit)? = null
     private var markupRefreshPending = false
     private var quietReload by mutableStateOf(false)
@@ -90,7 +92,12 @@ class MainActivity : ComponentActivity() {
     private var drawingUnit by mutableStateOf(0)
     private var scene: RenderScene? by mutableStateOf(null)
     private var snapIndex: SnapIndex? = null
+    private val markupCatalog = MarkupCatalog()
     private var currentOriginal: File? = null
+        set(value) {
+            markupCatalog.clear()
+            field = value
+        }
     private var saving by mutableStateOf(false)
     private var recentFiles by mutableStateOf(emptyList<LocalDrawing>())
     private val recentDrawings by lazy { RecentDrawings(File(filesDir, "recent-drawings")) }
@@ -135,6 +142,14 @@ class MainActivity : ComponentActivity() {
         refreshLocalFiles()
         val preferences = getSharedPreferences("appearance", MODE_PRIVATE)
         setContent {
+            // A second attachment can arrive while decoding or saving the first.
+            // Leave lastUri bound to the current document until the handoff.
+            LaunchedEffect(deferredIntentUri, busy, saving) {
+                if (!busy && !saving) deferredIntentUri?.let {
+                    deferredIntentUri = null
+                    openIntentUri(it)
+                }
+            }
             var light by remember { mutableStateOf(preferences.getBoolean("light", false)) }
             SideEffect {
                 androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
@@ -181,6 +196,7 @@ class MainActivity : ComponentActivity() {
                         status,
                         busy,
                         quietReload = quietReload,
+                        viewerRequest = viewerRequest,
                         scene != null,
                         draftBinding = draftBinding,
                         recentFiles = recentFiles,
@@ -359,6 +375,7 @@ class MainActivity : ComponentActivity() {
                                                 !lastReport.optBoolean("preview", false)
                                         ) {
                                             busy = false
+                                            if (!quietReload) viewerRequest++
                                             finishMarkupPreview()
                                             status = "Çizim hazır"
                                         }
@@ -459,7 +476,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState?.containsKey("documentUri") == true) {
             savedInstanceState.getString("documentUri")?.let { openIntentUri(Uri.parse(it)) }
         } else {
-            intent?.data?.let { openIntentUri(it) }
+            intent?.let(::openIncomingDrawing)
         }
     }
 
@@ -477,10 +494,29 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         if (!supportsVulkan) return
         setIntent(intent)
-        intent.data?.let { openIntentUri(it) }
+        openIncomingDrawing(intent)
+    }
+
+    private fun openIncomingDrawing(intent: Intent) {
+        val uri = if (intent.action == Intent.ACTION_SEND) {
+            val stream = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            (stream ?: intent.clipData?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.uri)
+                ?.takeIf { it.scheme == "content" }
+        } else intent.data
+        uri?.let(::openIntentUri)
     }
 
     private fun openIntentUri(uri: Uri) {
+        if (busy || saving) {
+            deferredIntentUri = uri
+            return
+        }
+        deferredIntentUri = null
         if (uri.scheme == "opencadcloud" && uri.host == "drawing") {
             val target = DrawingShortcuts(this).resolve(uri)
             if (target == null) {
@@ -709,154 +745,80 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun listDrafts(done: (Result<List<DraftEntry>>) -> Unit) {
+    private fun listDrafts(done: (Result<List<DraftEntry>>) -> Unit) =
+        listCatalog(drawings = true, parse = ::readDraftCatalog, done = done)
+
+    private fun listMarkups(done: (Result<List<MarkupEntry>>) -> Unit) {
+        if (!busy && !saving && currentOriginal != null) {
+            markupCatalog.get(draftBinding)?.let {
+                if (BuildConfig.DEBUG && android.util.Log.isLoggable("OccCatalog", android.util.Log.DEBUG))
+                    android.util.Log.d("OccCatalog", "cache hit")
+                done(Result.success(it))
+                return
+            }
+        }
+        listCatalog(drawings = false, parse = ::readMarkupCatalog) { result ->
+            result.onSuccess { markupCatalog.remember(draftBinding, it) }
+            done(result)
+        }
+    }
+
+    private fun <T> listCatalog(
+        drawings: Boolean,
+        parse: (String, Double, Double, Double) -> List<T>,
+        done: (Result<List<T>>) -> Unit,
+    ) {
         val source = currentOriginal
         if (busy || saving || source == null) {
             done(Result.failure(IllegalStateException("Çizimin hazır olmasını bekleyin.")))
             return
         }
+        val binding = draftBinding
+        val generation = serial
+        val trace = BuildConfig.DEBUG && android.util.Log.isLoggable("OccCatalog", android.util.Log.DEBUG)
+        val started = SystemClock.elapsedRealtime()
         val ox = lastReport.optDouble("modelOriginX", Double.NaN)
         val oy = lastReport.optDouble("modelOriginY", Double.NaN)
         val scale = modelScale
-        if (!ox.isFinite() || !oy.isFinite() || scale <= 0) {
+        if (drawings && (!ox.isFinite() || !oy.isFinite() || !scale.isFinite() || scale <= 0)) {
             done(Result.failure(IllegalStateException("Çizimi yeniden açın.")))
             return
         }
         saving = true
         worker.execute {
-            val folder =
-                File(noBackupFilesDir, "markup-jobs/${java.util.UUID.randomUUID()}").apply { mkdirs() }
+            val folder = File(noBackupFilesDir, "markup-jobs/" + java.util.UUID.randomUUID())
             try {
-                source.copyTo(File(folder, "input.dwg"))
-                main.post {
-                    MarkupWriter(applicationContext).drawings(folder) { problem ->
-                        worker.execute {
-                            val result = runCatching {
-                                check(problem == null) { problem!! }
-                                val data =
-                                    org.json.JSONArray(File(folder, "markups.json").readText())
-                                (0 until data.length()).mapNotNull { i ->
-                                    val item = data.getJSONObject(i)
-                                    val handle = item.getString("handle").toLong(16)
-                                    val raw = item.getJSONArray("points")
-                                    val pts =
-                                        List(raw.length()) { j ->
-                                            val a = raw.getJSONArray(j)
-                                            MeasurePoint(
-                                                (a.getDouble(0) - ox) / scale,
-                                                (a.getDouble(1) - oy) / scale,
-                                            )
-                                        }
-                                    val height =
-                                        item.getDouble("height").takeIf { it > 0 }?.div(scale)
-                                    val command =
-                                        DraftCommand(
-                                            DraftTool.entries[item.getInt("kind")],
-                                            pts,
-                                            item.optInt("closed") == 1,
-                                            color = item.getInt("color"),
-                                            textHeight = height,
-                                            handle = handle,
-                                        )
-                                    if (command.valid()) DraftEntry(handle, command)
-                                    else {
-                                        android.util.Log.i(
-                                            "DrawingEdit",
-                                            "Non-editable degenerate entity: ${item.getString("handle")}",
-                                        )
-                                        null // Selection eligibility only; source and rendered
-                                        // geometry are untouched.
-                                    }
-                                }
-                            }
-                            folder.deleteRecursively()
-                            main.post {
-                                saving = false
-                                done(result)
-                            }
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                folder.deleteRecursively()
-                main.post {
-                    saving = false
-                    done(Result.failure(e))
-                }
-            }
-        }
-    }
-
-    private fun listMarkups(done: (Result<List<MarkupEntry>>) -> Unit) {
-        val source = currentOriginal
-        if (busy || saving || source == null) {
-            done(Result.failure(IllegalStateException("Çizimin hazır olmasını bekleyin.")))
-            return
-        }
-        saving = true
-        worker.execute {
-            val folder =
-                File(noBackupFilesDir, "markup-jobs/${java.util.UUID.randomUUID()}").apply { mkdirs() }
-            try {
-                val copy = source.copyTo(File(folder, "input.dwg"))
-                val independent = BuildConfig.DEBUG && BuildConfig.INDEPENDENT_ANNOTATIONS &&
-                    copy.inputStream().use { input ->
-                        val signature = ByteArray(6)
-                        input.read(signature) == 6 && String(signature, Charsets.US_ASCII) == "AC1018"
-                    }
-                val sourceSize = copy.length()
-                if (independent) require(sourceSize in 1..128L * 1024 * 1024) {
+                check(folder.mkdirs()) { "Geçici klasör oluşturulamadı." }
+                val copy = source.copyTo(File(folder, "input.dwg"), bufferSize = 128 * 1024)
+                require(copy.length() in 1..128L * 1024 * 1024) {
                     "Açıklama listesi için dosya boyutu sınırı aşıldı."
                 }
-                val sourceHash = if (independent)
-                    CadTextGlyphs.sha256(copy).chunked(2).map { it.toInt(16).toByte() }.toByteArray() else null
+                val staged = SystemClock.elapsedRealtime()
                 main.post {
                     val writer = MarkupWriter(applicationContext)
-                    val list: ((String?) -> Unit) -> Unit = { callback ->
-                        if (sourceHash != null) writer.listIndependent(folder, sourceSize, sourceHash, callback)
-                        else writer.list(folder, callback)
-                    }
-                    list { problem ->
+                    val callback: (String?) -> Unit = { problem ->
+                        val listed = SystemClock.elapsedRealtime()
                         worker.execute {
                             val result = runCatching {
                                 check(problem == null) { problem!! }
-                                val entries =
-                                    org.json.JSONArray(File(folder, "markups.json").readText())
-                                List(entries.length()) { i ->
-                                    entries.getJSONObject(i).let {
-                                        val rect = it.getJSONArray("rect")
-                                        val r = List(4) { i -> rect.getDouble(i) }
-                                        val ox = lastReport.optDouble("modelOriginX", Double.NaN)
-                                        val oy = lastReport.optDouble("modelOriginY", Double.NaN)
-                                        val bounds =
-                                            if (ox.isFinite() && oy.isFinite() && modelScale > 0)
-                                                MeasurePoint(
-                                                    (r[0] - ox) / modelScale,
-                                                    (r[1] - oy) / modelScale,
-                                                ) to
-                                                    MeasurePoint(
-                                                        (r[0] + r[2] - ox) / modelScale,
-                                                        (r[1] + r[3] - oy) / modelScale,
-                                                    )
-                                            else null
-                                        MarkupEntry(
-                                            it.getString("handle"),
-                                            markupPlainText(it.getString("note")),
-                                            r,
-                                            bounds,
-                                            it.optInt("color", 1),
-                                            it.optLong("createdAt", 0),
-                                        )
-                                    }
-                                }
+                                parse(File(folder, "markups.json").readText(), ox, oy, scale)
                             }
                             folder.deleteRecursively()
                             main.post {
                                 saving = false
-                                done(result)
+                                if (generation == serial && binding == draftBinding && source == currentOriginal) {
+                                    if (trace) android.util.Log.d("OccCatalog",
+                                        "drawing=$drawings ok=" + result.isSuccess +
+                                            " copyMs=" + (staged - started) + " listMs=" + (listed - staged) +
+                                            " totalMs=" + (SystemClock.elapsedRealtime() - started))
+                                    done(result)
+                                } else {
+                                    done(Result.failure(IllegalStateException("Çizim değişti.")))
+                                }
                             }
                         }
                     }
+                    if (drawings) writer.drawings(folder, callback) else writer.list(folder, callback)
                 }
             } catch (e: Exception) {
                 folder.deleteRecursively()
@@ -1025,6 +987,8 @@ class MainActivity : ComponentActivity() {
         metrics = ""
         rendererFailed = false
         if (!quiet) {
+            details = false
+            viewerRequest++
             scene = null
             snapIndex = null
             currentOriginal = null
@@ -1092,7 +1056,7 @@ class MainActivity : ComponentActivity() {
                     android.util.Log.i("OccRam", "volatile=true freeBytes=$available")
                     File(noBackupFilesDir, "volatile-$id")
                 } else {
-                    val root = SceneCache.workspace(noBackupFilesDir, if (BuildConfig.ACADSHARP_READER) "dwg-v58-acadsharp-preview" else "dwg-v60-stable-faces")
+                    val root = SceneCache.workspace(noBackupFilesDir, "dwg-v60-stable-faces")
                     SceneCache.retireVersions(root.parentFile!!, root)
                     root
                         .listFiles()
@@ -1212,7 +1176,7 @@ class MainActivity : ComponentActivity() {
                         DecoderMemory.sceneBytes(
                             memory.totalMem, memory.availMem, memory.threshold, am.isLowRamDevice,
                         ),
-                        if (BuildConfig.ACADSHARP_READER) ACadSharpNative::coolMapping else NativeEngine::coolMapping,
+                        NativeEngine::coolMapping,
                         ramSource,
                     )
                 // Queue behind the content-verified record. Only map immutable sections
@@ -1261,8 +1225,11 @@ class MainActivity : ComponentActivity() {
                         if (imported != null) refreshLocalFiles()
                     }
 
-                    SceneCache.trim(root, key, 1024L * 1024 * 1024)
-                    SceneCache.makeRoom(root, key, maxOf(512L * 1024 * 1024, size * 24))
+                    SceneCache.makeRoom(
+                        root, key,
+                        requiredFree = maxOf(512L * 1024 * 1024, size * 24),
+                        budget = 1024L * 1024 * 1024,
+                    )
                     return durable.file to saveTarget
                 }
                 val (original, saveTarget) = try {
@@ -1378,7 +1345,7 @@ class MainActivity : ComponentActivity() {
                         .put("android", Build.VERSION.RELEASE)
                         .put(
                             "engine",
-                            if (BuildConfig.ACADSHARP_READER) "ACadSharp preview + existing OpenCadCloud renderer" else "LibreDWG 0.14 + OpenCadCloud patched source; direct-reader subset v3 text, fills and colors",
+                            "LibreDWG 0.14 + OpenCadCloud patched source; direct-reader subset v3 text, fills and colors",
                         )
                     main.post {
                         if (id != serial) return@post
@@ -1558,12 +1525,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (event.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE) {
-            if (event.action == android.view.KeyEvent.ACTION_UP) onBackPressedDispatcher.onBackPressed()
-            return true
-        }
-        return super.dispatchKeyEvent(event)
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (keyCode == android.view.KeyEvent.KEYCODE_ESCAPE) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (keyCode != android.view.KeyEvent.KEYCODE_ESCAPE) return super.onKeyUp(keyCode, event)
+        if (!event.isCanceled) onBackPressedDispatcher.onBackPressed()
+        return true
     }
 
     override fun onPause() {

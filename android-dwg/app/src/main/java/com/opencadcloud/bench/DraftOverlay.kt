@@ -53,7 +53,7 @@ internal fun DraftOverlay(
                             rows.forEach { (label, value) ->
                                 Column {
                                     Text(
-                                        label,
+                                        ui(label),
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -535,10 +535,11 @@ internal fun DraftOverlay(
                 .fillMaxWidth(),
         ) {
             Column(
-                Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()).padding(10.dp)
+                if (tool == null) Modifier
+                else Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()).padding(10.dp)
             ) {
                 if (tool == null) {
-                    Row(Modifier.fillMaxWidth()) {
+                    AdaptiveDockRow(2 + DraftTool.available.size) {
                         DockButton("back", ui("Geri"), modifier = Modifier.weight(1f)) { onClose() }
                         DockButton(
                             "file",

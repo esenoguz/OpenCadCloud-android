@@ -17,6 +17,13 @@ internal class GestureCadence {
         return score >= 2
     }
 
+    // Account for queue wakeup, acquisition and submission from the previous
+    // acquire start. Cap extra headroom on slower displays and scale at 90/120 Hz.
+    fun deadline(lastAcquireMs: Long, frameMs: Float): Long {
+        val headroom = minOf(3f, frameMs * .15f)
+        return lastAcquireMs + (frameMs * .8f - headroom).toLong().coerceAtLeast(1L)
+    }
+
     fun reset() {
         score = 0
         last = 0

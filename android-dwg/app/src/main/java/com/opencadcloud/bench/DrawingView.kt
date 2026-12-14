@@ -11,6 +11,14 @@ class DrawingView(
     firstFrame: (RenderScene) -> Unit,
 ) : FrameLayout(context) {
     private val vk = VulkanDrawingView(context, firstFrame, failed)
+    private val weightState = androidx.compose.runtime.mutableStateOf(true)
+    var lineweights: Boolean
+        get() = weightState.value
+        set(value) {
+            weightState.value = value
+            vk.setLineweights(value)
+        }
+
     private var light = false
     private var background: Int? = null
     var snapIndex: SnapIndex? = null
@@ -28,7 +36,7 @@ class DrawingView(
     val renderSurface: SurfaceView
         get() = vk
 
-    private fun clearColor() = background ?: if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
+    internal fun clearColor() = background ?: if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
 
     init {
         setBackgroundColor(clearColor())
@@ -91,6 +99,12 @@ class DrawingView(
     fun releaseMarkupCamera() {
         vk.releaseMarkupCamera()
     }
+
+    internal var onMarkupHold: ((Float, Float) -> Unit)?
+        get() = vk.onMarkupHold
+        set(value) { vk.onMarkupHold = value }
+
+    internal fun setMarkup(notes: List<MarkupDraft>, stroke: Float) = vk.setMarkup(notes, stroke)
 
     fun markupCamera(center: MeasurePoint, x: Float, y: Float, pixelsPerUnit: Float) {
         vk.markupCamera(center, x, y, pixelsPerUnit)

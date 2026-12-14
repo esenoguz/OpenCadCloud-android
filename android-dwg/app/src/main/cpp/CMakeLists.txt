@@ -3,8 +3,6 @@ project(opencadcloud LANGUAGES C CXX)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(ROOT ${CMAKE_CURRENT_LIST_DIR}/../../../..)
-option(CG_ACADSHARP_PREVIEW "Build ACadSharp Android preview bridge" OFF)
-if(NOT CG_ACADSHARP_PREVIEW)
 set(DWG ${ROOT}/third-party/libredwg-0.14)
 set(FILES dwg common codepages bits logging decode decode2 decode_r11 decode_r2007 reedsolomon print free hash dynapi classes dwg_api objects geom)
 foreach(f ${FILES})
@@ -31,29 +29,5 @@ foreach(symbol open open64 __open_2 __open64_2 fopen fopen64 mkstemp unlink remo
  target_link_options(opencadcloud PRIVATE "-Wl,--wrap=${symbol}")
 endforeach()
 
-else()
- # Existing application-owned GPU packing helpers, without the DWG reader.
- add_library(cgrenderpack SHARED gpu_pack.cpp)
- target_compile_options(cgrenderpack PRIVATE -O2 -fvisibility=hidden)
- target_link_options(cgrenderpack PRIVATE "-Wl,-z,max-page-size=16384")
-endif()
 # Vulkan 1.1 drawing renderer.
 add_subdirectory(retained)
-
-# Explicit development-only integration; the default application backend is unchanged.
-option(CG_APP_INDEPENDENT_ANNOTATIONS "Build independent annotation qualification backend" OFF)
-if(CG_APP_INDEPENDENT_ANNOTATIONS)
- set(CG_INDEPENDENT_JNI ON)
- set(BUILD_TESTING OFF)
- add_subdirectory(${ROOT}/independent-engine ${CMAKE_CURRENT_BINARY_DIR}/independent-engine)
-endif()
-
-if(CG_ACADSHARP_PREVIEW)
- add_library(acadbridge SHARED ${ROOT}/acadsharp-reader/android_reader.cpp decoder_io.cpp)
- target_compile_options(acadbridge PRIVATE -O2 -fvisibility=hidden)
- target_link_libraries(acadbridge log dl)
- target_link_options(acadbridge PRIVATE "-Wl,-z,max-page-size=16384")
- foreach(symbol open open64 __open_2 __open64_2 fopen fopen64 mkstemp unlink remove rename stat stat64)
-  target_link_options(acadbridge PRIVATE "-Wl,--wrap=${symbol}")
- endforeach()
-endif()

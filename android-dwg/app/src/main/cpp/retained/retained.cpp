@@ -68,6 +68,12 @@ struct Meta {
   VkDrawIndirectCommand command;
   uint32_t model[4];
 };
+const uint32_t markupVertex[] = {
+#include "markup.vert.inc"
+};
+const uint32_t markupFragment[] = {
+#include "markup.frag.inc"
+};
 const uint32_t gridVertex[] = {
 #include "grid.vert.inc"
 };
@@ -178,8 +184,11 @@ public:
   Buffer readback{};
   std::array<float,4> clearColor{16.f/255,23.f/255,32.f/255,1};
   float lightStyle{};
+  bool weightsEnabled=true;
 
-  VkPipeline gridPipeline{};
+  VkPipeline gridPipeline{}, markupPipeline{};
+  struct Overlay { Buffer storage{}; VkDescriptorSet set{}; uint64_t version{}; };
+  std::vector<Overlay> overlays;
   VkPipelineCache pipelineCache{};
   void openCache(JNIEnv *env, jbyteArray data) {
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -211,6 +220,7 @@ public:
     if (device)
       vkDeviceWaitIdle(device);
     if (device) {
+      if (markupPipeline) vkDestroyPipeline(device, markupPipeline, nullptr);
       if (gridPipeline) vkDestroyPipeline(device, gridPipeline, nullptr);
       if (pipelineCache) vkDestroyPipelineCache(device, pipelineCache, nullptr);
       if (pool)
@@ -760,10 +770,14 @@ public:
     VkShaderModule gvs = shader(gridVertex, sizeof(gridVertex)),
                    gfs = shader(gridFragment, sizeof(gridFragment));
     VkShaderModule preview = packedPreview ? shader(previewSpv,sizeof(previewSpv)) : VK_NULL_HANDLE;
-    for (int kind = 0; kind < (packedPreview ? 9 : 8); kind++) {
+    auto mvs=shader(markupVertex,sizeof(markupVertex));
+    auto mfs=shader(markupFragment,sizeof(markupFragment));
+    for (int kind = 0; kind <= 9; kind++) {
+      if (kind==8 && !packedPreview) continue;
+      const bool markup=kind==9;
       const bool packed = kind == 8;
       if (!winding && (kind == 5 || kind == 6)) continue;
-      bool grid = kind == 7;
+      bool grid = kind == 7 || markup;
       bool image = kind == 4;
       uint32_t stride = packed ? 8 : ((kind < 4 && kind % 2 == 1) || image) ? 16 : 12;
       VkVertexInputBindingDescription bind{0, stride,
@@ -826,9 +840,9 @@ public:
       blend.pAttachments = &ba;
       std::array<VkPipelineShaderStageCreateInfo, 2> stages{
           {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-            VK_SHADER_STAGE_VERTEX_BIT, grid ? gvs : image ? ivs : packed ? preview : vs, "main", nullptr},
+            VK_SHADER_STAGE_VERTEX_BIT, markup ? mvs : grid ? gvs : image ? ivs : packed ? preview : vs, "main", nullptr},
            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-            VK_SHADER_STAGE_FRAGMENT_BIT, grid ? gfs : image ? ifs : fs, "main", nullptr}}};
+            VK_SHADER_STAGE_FRAGMENT_BIT, markup ? mfs : grid ? gfs : image ? ifs : fs, "main", nullptr}}};
       VkGraphicsPipelineCreateInfo gp{
           VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
       gp.stageCount = 2;
@@ -856,11 +870,11 @@ public:
       gp.renderPass = renderPass;
       result =
           vkCreateGraphicsPipelines(device, pipelineCache, 1, &gp, nullptr,
-                                    grid ? &gridPipeline : image ? &imagePipeline : &pipelines[packed ? 6 : kind >= 5 ? kind - 1 : kind]);
+                                    markup ? &markupPipeline : grid ? &gridPipeline : image ? &imagePipeline : &pipelines[packed ? 6 : kind >= 5 ? kind - 1 : kind]);
       VKC(result);
     }
     if(preview) vkDestroyShaderModule(device,preview,nullptr);
-    for (auto s : {vs, fs, ivs, ifs, gvs, gfs})
+    for (auto s : {vs, fs, ivs, ifs, gvs, gfs, mvs, mfs})
       vkDestroyShaderModule(device, s, nullptr);
   }
   VkCommandBuffer command() {
@@ -1097,10 +1111,14 @@ public:
   }
   std::vector<uint8_t> needed;
   std::vector<Page> staged;
-  int stream(JNIEnv *env, jobject src, float sx,float sy,float x,float y,bool trim) {
+  int stream(JNIEnv *env, jobject src, float sx,float sy,float x,float y,bool trim,bool residentOnly) {
     if (streamId<0) return 1;
     std::array<float,4> view{sx,sy,x,y};
-    if (!planValid || (view!=lastView && !containsView(sx,sy,x,y)) || trim) {
+    // During gestures reuse completed tiles only. Planning and mapped-file
+    // faults are deferred until the camera settles on its final viewport.
+    const bool covered=planValid && (view==lastView || containsView(sx,sy,x,y));
+    if(residentOnly)return covered && cursor==staged.size() ? 1 : 0;
+    if (!covered || trim) {
       for (size_t i=0;i<fences.size();++i) if (detailFence[i]) {
         auto status=vkGetFenceStatus(device,fences[i]);
         if (status==VK_NOT_READY) return 0;
@@ -1285,6 +1303,7 @@ public:
       __android_log_print(ANDROID_LOG_INFO,"OccTiming","motionBytes=%zu savedVertices=%llu",reduced.size()*12,(unsigned long long)saved);
       std::vector<motion::Vertex>().swap(reduced);
     }
+    std::vector<const uint8_t*> sources(n);
     GeometryUpload upload;
     for (int i = 0; i < n; i++) {
       jobject b = env->GetObjectArrayElement(data, i);
@@ -1293,6 +1312,7 @@ public:
         const auto *src = env->GetDirectBufferAddress(b);
         require(src != nullptr, "Missing geometry data");
         auto *dest=static_cast<char *>(geometry.mapped) + offsets[i];
+        sources[i]=static_cast<const uint8_t*>(src);
         upload.add(dest, src, lengths[i], packed[i] != 0);
       }
       env->DeleteLocalRef(b);
@@ -1338,7 +1358,16 @@ public:
         meta[i].command.instanceCount=0;
       }
       meta[i].model[0] = d.model;
-      meta[i].model[1] = d.mode;
+      bool weighted=streamed(d);
+      if(!weighted && !d.triangles && d.count){
+        // Scan original CPU vertices, never read back mapped GPU memory.
+        const size_t stride=packed[d.buffer]?12:d.stride;
+        const auto *src=sources[d.buffer]+size_t(d.first)*stride;
+        for(uint32_t j=0;j<d.count;j+=2)
+          if(src[size_t(j)*stride+11]<192){weighted=true;break;}
+      }
+
+      meta[i].model[1] = d.mode | (weighted ? 4u : 0u);
       meta[i].model[2]=d.pad[1];
       meta[i].model[3]=d.pad[2];
     }
@@ -1390,7 +1419,8 @@ public:
     si.addressModeU = si.addressModeV = si.addressModeW =
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VKC(vkCreateSampler(device, &si, nullptr, &sampler));
-    uint32_t setCount = images.size() * (1 + textures.size());
+    overlays.resize(images.size());
+    uint32_t setCount = images.size() * (2 + textures.size());
     VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, setCount},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, setCount * 3},
@@ -1431,7 +1461,7 @@ public:
         properties.deviceName, int(multiDraw), (unsigned long long)allocationBytes, count[0],
         count[1], count[2], offsets.size(), extent.width, extent.height);
   }
-  VkDescriptorSet descriptor(size_t i, Texture *texture) {
+  VkDescriptorSet descriptor(size_t i, Texture *texture, const Buffer *overlay=nullptr) {
     VkDescriptorSetAllocateInfo ai{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = descriptors;
@@ -1444,6 +1474,7 @@ public:
         {matrices.buffer, 0, matrices.size},
         {metadata.buffer, 0, metadata.size},
         {indirect[i].buffer, 0, indirect[i].size}};
+    if(overlay)infos[1]={overlay->buffer,0,overlay->size};
     std::array<VkWriteDescriptorSet, 5> writes{};
     for (uint32_t b = 0; b < 4; b++) {
       auto &w = writes[b];
@@ -1470,6 +1501,42 @@ public:
     vkUpdateDescriptorSets(device, texture ? 5 : 4, writes.data(), 0, nullptr);
     return set;
   }
+  // Called exclusively on the render worker after the acquired image fence.
+  // Never mutate a descriptor or a buffer still being consumed by another frame.
+  void markup(JNIEnv *env, jbyteArray data, uint64_t version) {
+    const uint32_t i=pendingImage;
+    require(i<overlays.size(),"No acquired markup image");
+    auto &o=overlays[i];
+    if(o.version==version)return;
+    if(!data){
+      if(o.storage.mapped)std::memset(o.storage.mapped,0,16);
+      o.version=version;
+      return;
+    }
+    constexpr uint32_t limit=2*1024*1024;
+    const uint32_t length=env->GetArrayLength(data);
+    require(length>=16 && length<=limit,"Markup size");
+    if(!o.storage.buffer){
+      // Only drawings being annotated need an overlay. Reuse this slot on edits.
+      o.storage=buffer(limit,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+      o.set=descriptor(i,nullptr,&o.storage);
+      for(int level=0;level<3;++level){
+        vkFreeCommandBuffers(device,pool,1,&commands[i][level]);
+        record(i,level);
+      }
+    }
+    auto *words=static_cast<uint32_t*>(o.storage.mapped);
+    env->GetByteArrayRegion(data,0,length,reinterpret_cast<jbyte*>(words));
+    const uint32_t count=words[0];
+    require(count<=(length-16)/48,"Invalid markup records");
+    for(uint32_t j=0;j<count;++j){
+      const auto *r=words+4+12*j;
+      require(r[7]<=length && uint64_t(r[5])*r[6]<=length-r[7],"Invalid markup mask");
+    }
+    const VkDrawIndirectCommand cmd{6,count*33,0,0};
+    std::memcpy(words,&cmd,sizeof(cmd));
+    o.version=version;
+  }
   void record(size_t image, int level) {
     auto c = command();
     commands[image][level] = c;
@@ -1480,6 +1547,7 @@ public:
       vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timings, 2 * image);
     }
     const bool compact=compactDraws();
+    if (image==0) submissions[level]=0;
     if (compact && image==0) drawRuns[level].clear();
     if (!compact) {
       vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, compute);
@@ -1557,7 +1625,7 @@ public:
                draws[i + n].stride == d.stride &&
                draws[i + n].triangles == d.triangles)
           n++;
-      uint32_t model[] = {multiDraw ? i : d.model, multiDraw ? 0 : d.mode};
+      uint32_t model[] = {multiDraw ? i : d.model, multiDraw ? 0 : static_cast<const Meta*>(metadata.mapped)[i].model[1]};
       vkCmdPushConstants(c, pipelineLayout, VK_SHADER_STAGE_ALL, 0, 8, model);
       if(compact){
         if(image==0)drawRuns[level].push_back({i,n});
@@ -1574,11 +1642,18 @@ public:
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                             0, 1, &sets[image], 0, nullptr);
     vkCmdDrawIndirect(c, cameras[image].buffer, 80, 1, 16);
+    const auto &overlay=overlays[image];
+    if(overlay.set){
+      vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_GRAPHICS,markupPipeline);
+      vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelineLayout,0,1,&overlay.set,0,nullptr);
+      vkCmdDrawIndirect(c,overlay.storage.buffer,0,1,16);
+    }
     vkCmdEndRenderPass(c);
     if (timings) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timings, 2 * image + 1);
     VKC(vkEndCommandBuffer(c));
   }
-  void style(uint32_t color, bool light) {
+  void style(uint32_t color, bool light, bool weights) {
+    weightsEnabled=weights;
     std::array<float,4> next{float((color>>16)&255)/255,float((color>>8)&255)/255,float(color&255)/255,1};
     lightStyle=light?1.f:0.f;
     if(next==clearColor)return;
@@ -1671,7 +1746,7 @@ public:
     float values[] = {
         sx, sy, px, py, lightStyle, 4.f / extent.width, 4.f / extent.height, float(columns),
         gx, gy, step, radius, ((ink>>16)&255)/255.f, ((ink>>8)&255)/255.f, (ink&255)/255.f, (ink>>24)/255.f,
-        motionPixels, 0, 0, 0};
+        motionPixels, weightsEnabled ? 1.f : 0.f, 0, 0};
     VkDrawIndirectCommand grid{6, columns*rows, 0, 0};
     std::memcpy(cameras[i].mapped, values, sizeof(values));
     std::memcpy(static_cast<char *>(cameras[i].mapped)+80, &grid, sizeof(grid));
@@ -1696,6 +1771,7 @@ public:
           auto cmd=meta[k].command;
           if(!cmd.instanceCount || !cmd.vertexCount)continue;
           const auto &d=draws[k];
+          if(values[17]>0 && (meta[k].model[1]&4u))cmd.instanceCount*=5;
           if(motion::eligible(d.pad[2],motionPixels)){
             reducedFrame=true;
             cmd.firstVertex=d.pad[1];
@@ -1888,8 +1964,14 @@ Java_com_opencadcloud_bench_VulkanNative_stats(JNIEnv *e, jobject, jlong h) {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_opencadcloud_bench_VulkanNative_style(JNIEnv *e,jobject,jlong h,jint color,jboolean light) {
-  try { reinterpret_cast<Renderer*>(h)->style(uint32_t(color),light); }
+Java_com_opencadcloud_bench_VulkanNative_markup(JNIEnv *e,jobject,jlong h,jbyteArray data,jlong version) {
+  try { reinterpret_cast<Renderer*>(h)->markup(e,data,version); }
+  catch(const std::exception& x){error(e,x);}
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_opencadcloud_bench_VulkanNative_style(JNIEnv *e,jobject,jlong h,jint color,jboolean light,jboolean weights) {
+  try { reinterpret_cast<Renderer*>(h)->style(uint32_t(color),light,weights); }
   catch(const std::exception& x){error(e,x);}
 }
 
@@ -1910,8 +1992,8 @@ Java_com_opencadcloud_bench_VulkanNative_pipelineCache(JNIEnv *e, jobject, jlong
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_stream(JNIEnv *e,jobject,jlong h,jobject src,
-    jfloat sx,jfloat sy,jfloat x,jfloat y,jboolean trim) {
-  try { return reinterpret_cast<Renderer *>(h)->stream(e,src,sx,sy,x,y,trim); }
+    jfloat sx,jfloat sy,jfloat x,jfloat y,jboolean trim,jboolean residentOnly) {
+  try { return reinterpret_cast<Renderer *>(h)->stream(e,src,sx,sy,x,y,trim,residentOnly); }
   catch (const std::exception &ex) { error(e,ex); return -1; }
 }
 
