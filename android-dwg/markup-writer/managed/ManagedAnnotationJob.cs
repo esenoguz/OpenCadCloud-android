@@ -67,7 +67,7 @@ internal static class ManagedAnnotationJob
         if(string.IsNullOrEmpty(input) || string.IsNullOrEmpty(output) || target==0 || target>long.MaxValue ||
             text==null || text.IndexOf('\0')>=0 || new UTF8Encoding(false,true).GetByteCount(text)>2048 ||
             !double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height) ||
-            width<=0 || height<=0 || !double.IsFinite(x+width) || !double.IsFinite(y+height) || color<1 || color>7)
+            width<=0 || height<=0 || !double.IsFinite(x+width) || !double.IsFinite(y+height) || !AnnotationGeometry.ValidColor(color))
             throw new InvalidDataException("Invalid managed annotation update request");
         var before=SourceRecordSnapshot.Fingerprint(input);
         var document=ReadSource(input);

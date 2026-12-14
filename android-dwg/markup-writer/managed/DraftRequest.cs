@@ -14,7 +14,7 @@ internal sealed record DraftRequest(int Operation, ulong Target, DraftKind Kind,
     internal static DraftRequest Parse(ReadOnlySpan<byte> payload, int operation, ulong target, int color)
     {
         if(operation is <3 or >5 || (operation==3 ? target!=0 : target==0 || target>long.MaxValue) ||
-            color is <1 or >7 || payload.Length is 0 or >32768 || payload.IndexOf((byte)0)>=0)
+            !AnnotationGeometry.ValidColor(color) || payload.Length is 0 or >32768 || payload.IndexOf((byte)0)>=0)
             throw new InvalidDataException("Invalid drafting request");
         string value;
         try { value=Utf8.GetString(payload); }

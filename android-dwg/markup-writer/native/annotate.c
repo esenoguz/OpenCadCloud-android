@@ -1,3 +1,4 @@
+#include "palette.h"
 /* Isolated annotation producer. Output is an untrusted donor until the gate passes. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,7 +128,7 @@ static double number(const char *s) {
 }
 int cg_annotation_donor(int argc, char **argv) {
   if (argc != 11 || !strcmp(argv[1], argv[2]) || access(argv[2], F_OK) == 0) return 2;
-  int color=atoi(argv[10]);if(color<1 || color>7)return 2;
+  int color=atoi(argv[10]);if(!valid_palette_color(color))return 2;
   int operation=atoi(argv[8]);uint64_t target=strtoull(argv[9],NULL,16);
   if(operation<0 || operation>2 || (operation && (!target || target==UINT64_MAX)))return 2;
   double x=number(argv[3]), y=number(argv[4]), w=number(argv[5]), h=number(argv[6]);

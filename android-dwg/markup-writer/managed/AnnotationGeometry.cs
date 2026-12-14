@@ -11,6 +11,7 @@ using CSMath;
 // Detached graph only; the protected transaction owns identity and publication.
 internal static class AnnotationGeometry
 {
+    internal static bool ValidColor(int index) => index is (>=1 and <=9) or 30 or 40 or 110 or 150 or 200 or 230;
     internal sealed record Group(BlockRecord Block, Insert Reference, LwPolyline Cloud, MText Note);
 
     internal static Group CreateReserved(string input,SourceHandleReservation reservation,long createdAt,
@@ -49,7 +50,7 @@ internal static class AnnotationGeometry
     {
         ArgumentNullException.ThrowIfNull(layer);ArgumentNullException.ThrowIfNull(style);
         var name=BlockName(reservedBlockHandle,createdAt);
-        if(string.IsNullOrEmpty(text) || text.Contains('\0') || color is <1 or >7 ||
+        if(string.IsNullOrEmpty(text) || text.Contains('\0') || !AnnotationGeometry.ValidColor(color) ||
             !double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height) ||
             width<=0 || height<=0 || !double.IsFinite(x+width) || !double.IsFinite(y+height))
             throw new InvalidDataException("Invalid annotation box or text");

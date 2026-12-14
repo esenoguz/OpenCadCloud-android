@@ -1,3 +1,4 @@
+#include "palette.h"
 /* Bounded additive drafting donor; existing object bytes are never published from here. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,7 +46,7 @@ static int dimension_style(Dwg_Data *d,Dwg_Object_Entity *e,double height){
 static int editable(Dwg_Data *d,Dwg_Object *o,dwg_point_2d *points,unsigned *n,double *height,int *closed){
  if(!o || o->supertype!=DWG_SUPERTYPE_ENTITY)return -1;
  Dwg_Object_Entity *e=o->tio.entity;
- if(e->num_reactors || (e->xdicobjhandle && e->xdicobjhandle->absolute_ref) || e->has_ds_data || e->has_full_visualstyle || e->has_face_visualstyle || e->has_edge_visualstyle || e->shadow_flags || e->invisible || e->preview_exists || e->color.flag || e->color.index<1 || e->color.index>7)return -1;
+ if(e->num_reactors || (e->xdicobjhandle && e->xdicobjhandle->absolute_ref) || e->has_ds_data || e->has_full_visualstyle || e->has_face_visualstyle || e->has_edge_visualstyle || e->shadow_flags || e->invisible || e->preview_exists || e->color.flag || !valid_palette_color(e->color.index))return -1;
  Dwg_Object *layer=e->layer?dwg_ref_object(d,e->layer):NULL;
  if(layer && layer->fixedtype==DWG_TYPE_LAYER){Dwg_Object_LAYER *l=layer->tio.object->tio.LAYER;if(l->off||l->frozen||l->locked)return -1;}
  *closed=0;*height=0;*n=2;
@@ -107,7 +108,7 @@ int cg_edit_donor(int argc,char **argv){
  if(argc!=11 || access(argv[2],F_OK)==0 || !strcmp(argv[1],argv[2]))return 30;
  int operation=atoi(argv[8]);uint64_t target=strtoull(argv[9],NULL,16);
  if(operation<3||operation>5||((operation==4||operation==5)&&!target))return 30;
- int color=atoi(argv[10]);if(color<1||color>7)return 30;
+ int color=atoi(argv[10]);if(!valid_palette_color(color))return 30;
  /* type, closed, text height, point count, coordinates, newline, optional UTF-8 text. */
  const char *s=argv[7];char *end;long kind=strtol(s,&end,10);s=end;
  long closed=strtol(s,&end,10);s=end;double height=strtod(s,&end);s=end;

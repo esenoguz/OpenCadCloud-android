@@ -19,7 +19,7 @@ internal static class DraftEditPolicy
             entity.Handle==0 || entity.Handle>long.MaxValue || entity.XDictionary!=null ||
             entity.Reactors.Any() || (!allowData && entity.ExtendedData.Any()) || entity.IsInvisible ||
             entity.HasProxyGeometries || entity.BookColor!=null ||
-            entity.Color.IsTrueColor || entity.Color.Index is <1 or >7 ||
+            entity.Color.IsTrueColor || !AnnotationGeometry.ValidColor(entity.Color.Index) ||
             entity.DwgShadowFlags!=0 || entity.DwgVisualStyle1.HasValue ||
             entity.DwgVisualStyle2.HasValue || entity.DwgVisualStyle3.HasValue)
             return false;
