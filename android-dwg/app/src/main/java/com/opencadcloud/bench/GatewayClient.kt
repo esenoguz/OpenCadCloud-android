@@ -8,7 +8,7 @@ import java.net.URI
 import java.net.URLEncoder
 import org.json.JSONObject
 
-internal const val CLOUD_ORIGIN = "https://cadgateway.com"
+internal const val CLOUD_ORIGIN = "https://opencadcloud.com"
 
 data class CloudProject(val id: String, val name: String)
 
