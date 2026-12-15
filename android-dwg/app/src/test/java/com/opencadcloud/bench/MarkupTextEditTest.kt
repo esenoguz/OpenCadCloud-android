@@ -6,6 +6,16 @@ import org.junit.Test
 class MarkupTextEditTest {
     private val draft = MarkupDraft(MeasurePoint(.6, .4), MeasurePoint(-.6, -.4), "NOTE", 3)
 
+    @Test fun movingRecoloredCloudKeepsSizeAndLabel() {
+        val moved = draft.copy(color = 30).moveBy(.15, -.05)
+        assertEquals(.75, moved.start.x, 1e-9)
+        assertEquals(.35, moved.start.y, 1e-9)
+        assertEquals(-.45, moved.end.x, 1e-9)
+        assertEquals(-.45, moved.end.y, 1e-9)
+        assertEquals(30, moved.color)
+        assertEquals(draft.note, moved.note)
+    }
+
     @Test fun allCornersKeepOppositePointFixed() {
         for (i in 0..3) {
             val r = draft.dragCorner(i, .1, .05, .02)

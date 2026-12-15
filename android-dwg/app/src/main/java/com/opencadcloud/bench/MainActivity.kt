@@ -150,7 +150,7 @@ class MainActivity : ComponentActivity() {
                     openIntentUri(it)
                 }
             }
-            var light by remember { mutableStateOf(preferences.getBoolean("light", false)) }
+            var light by remember { mutableStateOf(preferences.getBoolean("light", true)) }
             SideEffect {
                 androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
                     .apply {
@@ -349,7 +349,7 @@ class MainActivity : ComponentActivity() {
                         onCloseDrawing = { closeDrawing() },
                         onLocalOpen = { f ->
                             lastUri = Uri.fromFile(f.file)
-                            open(lastUri!!, false, f.name)
+                            open(lastUri!!, false, f.name, refreshCloud = true)
                         },
                         modelScale = modelScale,
                         unitCode = drawingUnit,
@@ -400,7 +400,7 @@ class MainActivity : ComponentActivity() {
                         onReport = { details = true },
                         onCloudOpen = { file, name ->
                             lastUri = file
-                            open(file, false, name)
+                            open(file, false, name, refreshCloud = true)
                         },
                     )
                     if (rendererFailed)
@@ -939,7 +939,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun open(uri: Uri, force: Boolean, sourceName: String? = null, quiet: Boolean = false,
-                     ramRetry: Boolean = false) {
+                     ramRetry: Boolean = false, refreshCloud: Boolean = false, fallback: File? = null) {
         val origin = drawingOrigins.getString(uri.toString(), null)?.let(Uri::parse)
         val localOrigin =
             origin
@@ -958,7 +958,8 @@ class MainActivity : ComponentActivity() {
                 (localOrigin || DrawingSync(applicationContext).linked(origin))
         ) {
             lastUri = origin
-            open(origin, force, sourceName, quiet, ramRetry)
+            open(origin, force, sourceName, quiet, ramRetry, refreshCloud,
+                uri.path?.takeIf { uri.scheme == "file" }?.let(::File) ?: fallback)
             return
         }
         DrawingSaveCoordinator.pending?.let { transaction ->
@@ -966,7 +967,7 @@ class MainActivity : ComponentActivity() {
             busy = true
             status = "Devam eden kayıt tamamlanıyor…"
             transaction.whenComplete { _, _ -> main.post {
-                if (!isDestroyed) { busy = false; open(uri, force, sourceName, quiet, ramRetry) }
+                if (!isDestroyed) { busy = false; open(uri, force, sourceName, quiet, ramRetry, refreshCloud, fallback) }
             } }
             return
         }
@@ -1011,7 +1012,7 @@ class MainActivity : ComponentActivity() {
             main.removeCallbacks(timedOut)
             busy = false
             android.util.Log.i("OccRam", "retryAfterStorageFailure=true")
-            open(uri, force, sourceName, quiet, ramRetry = true)
+            open(uri, force, sourceName, quiet, ramRetry = true, fallback = fallback)
             return true
         }
         main.postDelayed(timedOut, 330000)
@@ -1027,6 +1028,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
             try {
+                if (refreshCloud) {
+                    // Network and permission failures leave the last verified local DWG usable.
+                    try { DrawingSync(applicationContext).refreshForOpen(uri) }
+                    catch (_: Exception) { /* offline open */ }
+                    if (id != serial) return@execute
+                }
                 val localFile = if (uri.scheme == "file") File(uri.path!!) else null
                 // Read both columns in one provider round trip. Keep single-column
                 // fallback for providers which reject a combined projection.
@@ -1064,7 +1071,7 @@ class MainActivity : ComponentActivity() {
                 // Recheck usable space before moving all reader spill files into RAM.
                 if (!quiet && !ramRetry && id == serial && SceneCache.needsRam(available, sizeHint)) {
                     try {
-                        val cache = SceneCache.workspace(noBackupFilesDir, "dwg-v60-stable-faces")
+                        val cache = SceneCache.workspace(noBackupFilesDir, "dwg-v62-block-lineweights")
                         SceneCache.retireVersions(cache.parentFile!!, cache)
                         SceneCache.reclaimForOpen(cache, hint ?: "-", SceneCache.workspaceBytes(sizeHint))
                         available = noBackupFilesDir.usableSpace
@@ -1086,7 +1093,7 @@ class MainActivity : ComponentActivity() {
                     android.util.Log.i("OccRam", "volatile=true freeBytes=$available")
                     File(noBackupFilesDir, "volatile-$id")
                 } else {
-                    val root = SceneCache.workspace(noBackupFilesDir, "dwg-v60-stable-faces")
+                    val root = SceneCache.workspace(noBackupFilesDir, "dwg-v62-block-lineweights")
                     SceneCache.retireVersions(root.parentFile!!, root)
                     root
                         .listFiles()
@@ -1121,7 +1128,13 @@ class MainActivity : ComponentActivity() {
                 val ramSource = ram?.let { SceneInput(it::input) }
                 val hash = MessageDigest.getInstance("SHA-256")
                 var size = 0L
-                contentResolver.openInputStream(uri)!!.use { src ->
+                val stream = try {
+                    contentResolver.openInputStream(uri) ?: throw java.io.FileNotFoundException()
+                } catch (e: Exception) {
+                    if (fallback?.isFile != true) throw e
+                    fallback.inputStream()
+                }
+                stream.use { src ->
                     (ram?.output(input) ?: input.outputStream()).use { dst ->
                         val buf = ByteArray(if (sizeHint in 1..65536L) 65536 else 256 * 1024)
                         while (true) {
@@ -1303,7 +1316,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     val sceneStart = SystemClock.elapsedRealtime()
-                    val data = readScene()
+                    val data = readScene().also { it.markupSlots = json.optJSONObject("markupSlots") }
                     val sceneReady = SystemClock.elapsedRealtime()
                     if (ram == null) {
                         SceneCache.touch(root, key)

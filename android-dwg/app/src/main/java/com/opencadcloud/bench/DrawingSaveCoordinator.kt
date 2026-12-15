@@ -49,7 +49,10 @@ internal object DrawingSaveCoordinator {
                 val sourceHash = CadTextGlyphs.sha256(copy)
                 val metadata = CadTextGlyphs.sidecar(request.source)
                     .takeIf { it.isFile && CadTextGlyphs.matches(it, sourceHash) }?.let(CadTextGlyphs::read)
-                val complete: (String?) -> Unit = { problem ->
+                val history = if (request.drawing) null else runCatching {
+                    MarkupHistory(app.noBackupFilesDir, request.target.toString(), markupOwner(app))
+                }.getOrNull()
+                val publish: (String?) -> Unit = { problem ->
                     io.execute {
                         try {
                             check(problem == null) { problem!! }
@@ -91,15 +94,28 @@ internal object DrawingSaveCoordinator {
                             }
                             val updated = if (target.scheme == "file") File(target.path!!) else request.source
                             val syncProblem = runCatching {
-                                DrawingSync(app).let { if (it.linked(target)) it.enqueue(target, request.name, output) }
+                                // Only a successfully committed original may advance its existing cloud version.
+                                if (fallback == null)
+                                    DrawingSync(app).enqueue(target, request.name, output, linkedOnly = true)
                             }.exceptionOrNull()
                             val message = when {
                                 syncProblem != null -> "DWG kaydedildi; bulut: ${syncProblem.message}"
                                 fallback != null -> "Değişiklikler Dosyalarım’a kaydedildi. $saveProblem"
                                 else -> ""
                             }
+                            if (fallback == null) runCatching {
+                                history?.archive(sourceHash, File(folder, "markups.json"))
+                            }
                             finish(DrawingSaveResult(target, updated, hash, message), null)
                         } catch (e: Exception) { finish(null, e) }
+                    }
+                }
+                // History is optional and cannot invalidate a verified save.
+                val complete: (String?) -> Unit = { problem ->
+                    if (problem != null || history == null) publish(problem)
+                    else main.post {
+                        try { MarkupWriter(app).list(folder) { publish(null) } }
+                        catch (_: Exception) { publish(null) }
                     }
                 }
                 main.post {

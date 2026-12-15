@@ -123,12 +123,12 @@ internal fun RecordProjectFields(
     onLogin: () -> Unit,
 ) {
     val project =
-        draft["_project"]?.let { id ->
+        draft["_project"]?.takeIf { it.isNotBlank() }?.let { id ->
             gateway.projects.firstOrNull { it.id == id } ?: CloudProject(id, id)
         }
     val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(draft["_drawing"], gateway.client) {
-        while (draft["_version"].isNullOrBlank() && !draft["_drawing"].isNullOrBlank()) {
+        while (!RecordWorkflow.standalone(draft) && draft["_version"].isNullOrBlank() && !draft["_drawing"].isNullOrBlank()) {
             val binding =
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     DrawingSync(context.applicationContext)
@@ -148,8 +148,6 @@ internal fun RecordProjectFields(
             kotlinx.coroutines.delay(1500)
         }
     }
-    if (draft["_version"].isNullOrBlank())
-        Text(ui("Senkronizasyon bekleniyor"), color = MaterialTheme.colorScheme.onSurfaceVariant)
     var assignees by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
     LaunchedEffect(project?.id, gateway.user) {
@@ -189,6 +187,10 @@ internal fun RecordProjectFields(
         ) {
             draft[label] = it
         }
+    }
+    if (project?.id == "personal") {
+        Text(ui("Atananlar") + " · " + gateway.user, modifier = Modifier.padding(top = 12.dp))
+        return
     }
     OutlinedButton(
         onClick = { assignees = true },

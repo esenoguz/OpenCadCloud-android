@@ -126,6 +126,36 @@ static double number(const char *s) {
   if (*end || !isfinite(v)) { fprintf(stderr, "Invalid coordinate\n"); exit(2); }
   return v;
 }
+/* Return an editable shared layer without changing the drawing's current layer. */
+int cg_output_layer(Dwg_Data *d,uint64_t *handle,uint64_t *control,int *created) {
+  unsigned count=d->num_objects;
+  Dwg_Object_LAYER *base=NULL;
+  for(unsigned i=0;i<count;i++) {
+    Dwg_Object *o=&d->object[i];
+    if(o->fixedtype==DWG_TYPE_LAYER_CONTROL)*control=o->handle.value;
+    if(o->fixedtype!=DWG_TYPE_LAYER)continue;
+    Dwg_Object_LAYER *layer=o->tio.object->tio.LAYER;
+    char *name=NULL;int allocated=0;
+    if(dwg_dynapi_entity_utf8text(layer,"LAYER","name",&name,&allocated,NULL) && name) {
+      if(!strcmp(name,"0"))base=layer;
+      if(!strcasecmp(name,"OpenCadCloud")) {
+        if(allocated)free(name);
+        if(layer->off || layer->frozen || layer->locked)return 1;
+        *handle=o->handle.value;
+        return !*handle;
+      }
+    }
+    if(allocated)free(name);
+  }
+  if(!*control || !base)return 1;
+  Dwg_Object_LAYER *layer=dwg_add_LAYER(d,"OpenCadCloud");if(!layer)return 1;
+  layer->color.index=1;layer->color.method=0xc3;layer->color.rgb=0xc3000001;layer->linewt=dxf_revcvt_lweight(100);
+  if(base->plotstyle)layer->plotstyle=dwg_add_handleref(d,5,base->plotstyle->absolute_ref,NULL);
+  if(base->ltype)layer->ltype=dwg_add_handleref(d,5,base->ltype->absolute_ref,NULL);
+  *handle=d->object[layer->parent->objid].handle.value;*created=1;
+  return !*handle;
+}
+
 int cg_annotation_donor(int argc, char **argv) {
   if (argc != 11 || !strcmp(argv[1], argv[2]) || access(argv[2], F_OK) == 0) return 2;
   int color=atoi(argv[10]);if(!valid_palette_color(color))return 2;
@@ -191,25 +221,11 @@ int cg_annotation_donor(int argc, char **argv) {
   for(unsigned i=0;i<dwg.num_objects;i++) {
     Dwg_Object *o=&dwg.object[i];
     if(o->fixedtype==DWG_TYPE_BLOCK_CONTROL)block_control=o->handle.value;
-    if(o->fixedtype==DWG_TYPE_LAYER_CONTROL)layer_control=o->handle.value;
-    if(o->fixedtype!=DWG_TYPE_LAYER)continue;
-    char *name=NULL;int allocated=0;
-    if(dwg_dynapi_entity_utf8text(o->tio.object->tio.LAYER,"LAYER","name",&name,&allocated,NULL) && name && !strcasecmp(name,"OpenCadCloud"))
-      markup_layer=o->handle.value;
-    if(allocated)free(name);
   }
-  if(operation!=2 && !markup_layer) {
-    Dwg_Object_LAYER *layer=dwg_add_LAYER(&dwg,"OpenCadCloud");if(!layer)return 13;
-    layer->color.index=1;layer->color.method=0xc3;layer->color.rgb=0xc3000001;layer->linewt=dxf_revcvt_lweight(100);
-    /* Use the original layer-0 plotstyle/linetype, never a guessed handle. */
-    for(unsigned i=0;i<count;i++)if(dwg.object[i].fixedtype==DWG_TYPE_LAYER) {
-      Dwg_Object_LAYER *old=dwg.object[i].tio.object->tio.LAYER;
-      if(old->plotstyle)layer->plotstyle=dwg_add_handleref(&dwg,5,old->plotstyle->absolute_ref,NULL);
-      if(old->ltype)layer->ltype=dwg_add_handleref(&dwg,5,old->ltype->absolute_ref,NULL);
-      break;
-    }
-    markup_layer=dwg.object[layer->parent->objid].handle.value;layer_created=1;
-    model=dwg_model_space_object(&dwg);block=model->tio.object->tio.BLOCK_HEADER;
+  if(operation!=2) {
+    if(cg_output_layer(&dwg,&markup_layer,&layer_control,&layer_created))return 13;
+    model=dwg_model_space_object(&dwg);if(!model)return 13;
+    block=model->tio.object->tio.BLOCK_HEADER;
   }
   if(operation==2) {
     if(ac15) {

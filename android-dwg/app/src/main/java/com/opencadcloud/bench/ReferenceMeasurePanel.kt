@@ -79,6 +79,12 @@ internal fun ReferenceMeasurePanel(
                 Modifier.fillMaxWidth().padding(top = 10.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
+                if (area && canUndo && !completed) {
+                    Box(Modifier.weight(1f).heightIn(min = 54.dp)
+                        .clickable(role = Role.Button, onClick = onUndo)
+                        .semantics { contentDescription = ui("Son noktayı geri al") },
+                        contentAlignment = Alignment.Center) { DockLabel("undo", ui("Geri al"), ToolText) }
+                }
                 listOf(ui("Distance") to false, ui("Area") to true).forEach { (label, isArea) ->
                     val chosen = area == isArea
                     val color = if (chosen) ToolBlue else ToolText
@@ -107,23 +113,28 @@ internal fun ReferenceMeasurePanel(
                 }
             }
             Row(
-                Modifier.fillMaxWidth().height(LocalAppLayout.current.actionHeight),
+                Modifier.fillMaxWidth().height(layout.actionHeight),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(
-                    onClick = onClose,
-                    modifier = Modifier.semantics { contentDescription = ui("Ölçümü kapat") },
-                ) {
-                    DockLabel("close", ui("Kapat"), ToolText)
+                @Composable
+                fun RowScope.action(icon: String, label: String, description: String = label,
+                    enabled: Boolean = true, tint: Color = ToolText, click: () -> Unit) {
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight()
+                            .clickable(enabled = enabled, role = Role.Button, onClick = click)
+                            .semantics { contentDescription = description },
+                        contentAlignment = Alignment.Center,
+                    ) { DockLabel(icon, label, tint) }
                 }
-                TextButton(onClick = onSnap) { DockLabel("settings", ui("Snap"), ToolText) }
+                action("close", ui("Kapat"), ui("Ölçümü kapat"), click = onClose)
+                action("settings", ui("Snap"), click = onSnap)
                 val tint = if (lineweights) ToolBlue else ToolText
                 Column(
-                    Modifier.heightIn(min = 48.dp).toggleable(
+                    Modifier.weight(1.35f).fillMaxHeight().toggleable(
                         value = lineweights,
                         role = Role.Switch,
                         onValueChange = onLineweights,
-                    ).padding(horizontal = 4.dp),
+                    ),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
@@ -139,27 +150,12 @@ internal fun ReferenceMeasurePanel(
                         color = tint, fontSize = LocalAppLayout.current.label,
                         lineHeight = LocalAppLayout.current.labelLine, maxLines = 1)
                 }
-                if (area && canUndo && !completed)
-                    TextButton(
-                        onClick = onUndo,
-                        modifier = Modifier.semantics { contentDescription = ui("Son noktayı geri al") },
-                    ) {
-                        DockLabel("undo", ui("Geri al"), ToolText)
-                    }
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    if (completed)
-                        TextButton(onClick = onNew) { DockLabel("measure", ui("Yeni ölçüm"), ToolText) }
-                }
-                TextButton(
-                    onClick = onConfirm,
-                    enabled = valid && !completed,
-                    modifier = Modifier.semantics { contentDescription = ui("Ölçümü onayla") },
-                ) {
-                    DockLabel(
-                        "check",
-                        ui("Onayla"),
-                        if (valid) ToolBlue else ToolBlue.copy(alpha = .35f),
-                    )
+                action(DraftTool.LINEAR.icon, ui("Linear")) { onMode("linear") }
+                action(DraftTool.ALIGNED.icon, ui("Aligned")) { onMode("aligned") }
+                when {
+                    completed -> action("measure", ui("Yeni ölçüm"), click = onNew)
+                    else -> action("check", ui("Onayla"), ui("Ölçümü onayla"),
+                        enabled = valid, tint = if (valid) ToolBlue else ToolBlue.copy(alpha = .35f), click = onConfirm)
                 }
             }
         }

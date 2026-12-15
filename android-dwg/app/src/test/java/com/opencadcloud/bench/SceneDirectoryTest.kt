@@ -338,6 +338,23 @@ class SceneDirectoryTest {
         assertNull(SceneCache.candidateKey(history, listOf(recent), size))
     }
 
+    @Test fun recentSnapshotsPreferTheirSourceWithoutCombiningDistinctDocuments() {
+        fun item(folder: String, text: String): LocalDrawing {
+            val f = File(temp.newFolder(folder), "plan.dwg").apply { writeText(text) }
+            return LocalDrawing(f, f.name, f.length())
+        }
+        val snapshot = item("private", "one")
+        val download = item("download", "one")
+        val other = item("other", "one")
+        val changed = item("changed", "two")
+        val paths = mapOf(download.file to "downloads/1", other.file to "cloud/2")
+        assertEquals(listOf(download), recentRows(listOf(snapshot, download), paths::get))
+        assertEquals(listOf(download, other), recentRows(listOf(download, other), paths::get))
+        assertEquals(listOf(download, changed), recentRows(listOf(download, changed), paths::get))
+        assertEquals(listOf(download), recentRows(listOf(download, other)) { "same" })
+        assertTrue(snapshot.file.exists())
+    }
+
     @Test fun changedRecentFileRequiresTheObservedHash() {
         val history = temp.newFolder("history")
         val folder = File(history, key).apply { mkdir() }

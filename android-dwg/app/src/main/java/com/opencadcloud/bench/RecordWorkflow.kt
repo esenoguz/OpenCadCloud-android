@@ -4,12 +4,38 @@ import org.json.JSONArray
 
 /** Validation shared by the action and the durable outbox. Draft binding is immutable. */
 internal object RecordWorkflow {
+    // Only an unlinked device drawing may create a standalone item. Never detach a
+    // pending or changed cloud drawing from the version that owns its coordinates.
+    fun bindPin(draft: MutableMap<String, String>, link: Map<String, String>, owner: String, name: String) {
+        val space = link["_project"]?.takeIf { it.isNotBlank() } ?: "personal"
+        if (draft["_project"] != space)
+            listOf("Şirket", "Tür", "Konum", "Atananlar", "_assignments").forEach { draft.remove(it) }
+        listOf("_version", "_fileVersion", "_syncedHash", "_localPin").forEach { draft.remove(it) }
+        draft["_project"] = space
+        draft.putAll(link)
+        if (link.isEmpty()) draft["_localPin"] = "true"
+        else if (draft["_sourceHash"].isNullOrBlank() || draft["_sourceHash"] != link["_syncedHash"])
+            draft.remove("_version")
+        if (space == "personal" && owner.isNotBlank()) {
+            draft["_assignments"] = JSONArray().put(
+                org.json.JSONObject().put("type", "user").put("id", owner)
+            ).toString()
+            draft["Atananlar"] = name
+        }
+    }
+
+    fun standalone(fields: Map<String, String>) =
+        fields["_project"] == "personal" && fields["_localPin"] == "true" &&
+            fields["_version"].isNullOrBlank()
+
     fun merge(
         local: List<LocalRecord>,
         remote: List<LocalRecord>,
         authoritative: Boolean,
     ): List<LocalRecord> {
         val retained = local.filter { it.phase != "synced" || it.kind == "Not" || !authoritative }
+        val pins = local.filter { it.remote.isNotBlank() && standalone(it.fields) }
+            .associateBy { Triple(it.project, it.kind, it.remote) }
         return retained +
             remote.filter { server ->
                 retained.none {
@@ -17,6 +43,10 @@ internal object RecordWorkflow {
                         it.project == server.project &&
                         it.kind == server.kind
                 }
+            }.map { server ->
+                val pin = pins[Triple(server.project, server.kind, server.remote)]
+                if (pin == null || pin.owner != server.owner) server
+                else server.copy(fields = pin.fields + server.fields)
             }
     }
 
@@ -33,7 +63,7 @@ internal object RecordWorkflow {
         canSave(kind, fields, owner) &&
             owner.isNotBlank() &&
             !fields["_project"].isNullOrBlank() &&
-            (!fields.containsKey("_drawing") || !fields["_version"].isNullOrBlank()) &&
+            (!fields.containsKey("_drawing") || standalone(fields) || !fields["_version"].isNullOrBlank()) &&
             runCatching { JSONArray(fields["_assignments"] ?: "[]").length() == 1 }
                 .getOrDefault(false)
 }

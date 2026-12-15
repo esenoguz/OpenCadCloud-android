@@ -36,6 +36,8 @@ class RenderScene(
     imageFillBoundaries: List<Int>? = null,
     val volatileStorage: Boolean = false,
 ) {
+    internal var markupSlots: org.json.JSONObject? = null
+
     // Only the file reader supplies a page-release callback for mapped buffers.
     internal fun releaseUploadedBlocks() = blocks.releaseUploadedPages(cool)
 

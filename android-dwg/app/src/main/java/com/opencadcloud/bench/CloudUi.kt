@@ -357,6 +357,7 @@ class GatewayState(
                                         org.json
                                             .JSONObject()
                                             .put("fields", org.json.JSONObject(result.fields))
+                                            .put("attachmentCount", result.attachmentCount ?: 0)
                                             .put(
                                                 "principals",
                                                 org.json.JSONArray().apply {
@@ -396,6 +397,7 @@ class GatewayState(
                                             )
                                         }
                                     },
+                                    json.optInt("attachmentCount").takeIf { it > 0 },
                                 )
                             }
                         }
@@ -638,7 +640,7 @@ class GatewayState(
 }
 
 @Composable
-fun GatewayLogin(state: GatewayState, onSuccess: () -> Unit) {
+fun GatewayLogin(state: GatewayState, showBrand: Boolean = true, onSuccess: () -> Unit) {
     val server = CLOUD_ORIGIN
     val loginScope = rememberCoroutineScope()
     var accountDialog by remember { mutableStateOf("") }
@@ -728,7 +730,7 @@ fun GatewayLogin(state: GatewayState, onSuccess: () -> Unit) {
             }
         }
     } else {
-        Column(
+        if (showBrand) Column(
             Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {

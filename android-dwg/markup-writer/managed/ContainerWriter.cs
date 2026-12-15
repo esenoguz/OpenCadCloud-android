@@ -108,7 +108,7 @@ internal static partial class ContainerWriter
         var newMap = Handles(donor, fh);
         var added = newMap.Keys.Except(oldMap.Keys).ToArray();
         if (added.Length != block.Added(operation)+(layer!=0?1:0)) throw new InvalidDataException("Unexpected new handles");
-        if(operation>=3 && (!added.OrderBy(h=>h).SequenceEqual(block.DrawingAdded.OrderBy(h=>h)) || added.Any(oldMap.ContainsKey)))throw new InvalidDataException("Drawing handle mismatch");
+        if(operation>=3 && (!added.Where(h=>layer==0 || h!=layer).OrderBy(h=>h).SequenceEqual(block.DrawingAdded.OrderBy(h=>h)) || added.Any(oldMap.ContainsKey)))throw new InvalidDataException("Drawing handle mismatch");
         if(layer!=0 && (!added.Contains(layer) || !oldMap.ContainsKey(layerControl))) throw new InvalidDataException("Invalid layer handles");
         if(operation is 1 or 2 && (!oldMap.ContainsKey(target) || !oldMap.ContainsKey(target+1)))
             throw new InvalidDataException("Markup handles not found");

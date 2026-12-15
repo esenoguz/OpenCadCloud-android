@@ -68,6 +68,8 @@ internal fun CloudMarkupOverlay(
     onUploadCloud: () -> Unit,
     onBatchSave: (List<MarkupDraft>, (String?) -> Unit) -> Unit,
     onPendingSave: ((((String?) -> Unit) -> Unit)?) -> Unit,
+    client: GatewayClient?,
+    filename: String,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val preferences = remember {
@@ -100,7 +102,8 @@ internal fun CloudMarkupOverlay(
     var note by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.optString("note") ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
     var placing by remember { mutableStateOf(false) }
-    var listOpen by remember { mutableStateOf(false) }
+    var listOpen by remember(binding) { mutableStateOf(false) }
+    var importing by remember(binding) { mutableStateOf(false) }
     var listLoading by remember { mutableStateOf(false) }
     var entries by remember { mutableStateOf(emptyList<MarkupEntry>()) }
     var listError by remember { mutableStateOf<String?>(null) }
@@ -304,7 +307,7 @@ internal fun CloudMarkupOverlay(
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
             }
-        if (!inline)
+        if (!inline && !LocalMarkupCanvas.current.value)
             Glass(
                 Modifier.align(Alignment.BottomCenter)
                     .widthIn(max = layout.dockWidth)
@@ -552,7 +555,17 @@ internal fun CloudMarkupOverlay(
                 }
             }
         }
-    if (listOpen)
+    if (importing && binding != null)
+        MarkupVersionPicker(binding, filename, client, entries,
+            onBack = { importing = false },
+            onImport = { drafts ->
+                pending.addAll(drafts)
+                error = null
+                listOpen = false
+                importing = false
+                placing = false
+            })
+    if (listOpen && !importing)
         AlertDialog(
             properties = DialogProperties(usePlatformDefaultWidth = false),
             modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(.94f),
@@ -629,7 +642,20 @@ internal fun CloudMarkupOverlay(
                         }
                 }
             },
-            confirmButton = { TextButton(onClick = { listOpen = false }) { Text(ui("Geri")) } },
+            confirmButton = {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = { importing = true },
+                        enabled = binding != null && !listLoading && listError == null && !saving && !writing && pending.isEmpty(),
+                    ) {
+                        Glyph("down")
+                        Spacer(Modifier.width(6.dp))
+                        Text(transferText("Markupları aktar", "Import markups"))
+                    }
+                    TextButton(onClick = { listOpen = false }) { Text(ui("Geri")) }
+                }
+            },
         )
     deleting?.let { entry ->
         AlertDialog(

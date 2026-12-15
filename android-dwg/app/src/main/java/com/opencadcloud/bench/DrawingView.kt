@@ -104,7 +104,8 @@ class DrawingView(
         get() = vk.onMarkupHold
         set(value) { vk.onMarkupHold = value }
 
-    internal fun setMarkup(notes: List<MarkupDraft>, stroke: Float) = vk.setMarkup(notes, stroke)
+    internal fun setMarkup(notes: List<MarkupDraft>, stroke: Float, hiddenHandle: String? = null) =
+        vk.setMarkup(notes, stroke, hiddenHandle)
 
     fun markupCamera(center: MeasurePoint, x: Float, y: Float, pixelsPerUnit: Float) {
         vk.markupCamera(center, x, y, pixelsPerUnit)

@@ -58,7 +58,7 @@ internal class LinkedFolders(private val context: Context) {
             roots = (roots + uri).distinct()
             prefs.edit().putStringSet("uris", roots.map { it.toString() }.toSet()).apply()
             path = emptyList()
-        rememberPath()
+            rememberPath()
             error = ""
         } catch (e: Exception) {
             error = ui("Klasöre kalıcı erişim alınamadı. Lütfen yeniden seçin.")
@@ -72,6 +72,7 @@ internal class LinkedFolders(private val context: Context) {
     }
 
     fun enter(item: LinkedDocument) {
+        if (path.any { it.uri == item.uri }) return
         path = path + item
         rememberPath()
         error = ""
@@ -162,20 +163,23 @@ internal class LinkedFolders(private val context: Context) {
 }
 
 @Composable
-internal fun rememberLinkedFolders(): LinkedFolders {
+internal fun rememberLinkedFolders(onAdded: () -> Unit): LinkedFolders {
     val context = LocalContext.current
     val state = remember { LinkedFolders(context.applicationContext) }
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
-            it?.let(state::add)
+            if (it != null) {
+                state.add(it)
+                if (state.error.isEmpty()) onAdded()
+            }
         }
     SideEffect { state.pick = { picker.launch(null) } }
     return state
 }
 
 @Composable
-internal fun LinkedFoldersPanel(state: LinkedFolders, onOpen: (Uri, String) -> Unit) {
-    var items by remember { mutableStateOf(emptyList<LinkedDocument>()) }
+internal fun LinkedFoldersPanel(state: LinkedFolders, openFile: () -> Unit, onOpen: (Uri, String) -> Unit) {
+    var items by remember(state.roots, state.path) { mutableStateOf(emptyList<LinkedDocument>()) }
     var loading by remember { mutableStateOf(true) }
     LaunchedEffect(state.roots, state.path) {
         items = emptyList()
@@ -197,10 +201,13 @@ internal fun LinkedFoldersPanel(state: LinkedFolders, onOpen: (Uri, String) -> U
         }
     }
     if (state.path.isNotEmpty()) {
-        TextButton(onClick = state::up) {
-            Glyph("up")
-            Spacer(Modifier.width(8.dp))
-            Text(state.path.joinToString(" / ") { it.name })
+        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            TextButton(onClick = state::up, modifier = Modifier.weight(1f)) {
+                Glyph("up")
+                Spacer(Modifier.width(8.dp))
+                Text(state.path.joinToString(" / ") { it.name })
+            }
+            TextButton(onClick = state::removeCurrentRoot) { Text(ui("Klasörü kaldır")) }
         }
     }
     if (state.error.isNotEmpty()) Text(uiMessage(state.error), color = MaterialTheme.colorScheme.error)
@@ -211,7 +218,7 @@ internal fun LinkedFoldersPanel(state: LinkedFolders, onOpen: (Uri, String) -> U
         }
     }
     if (!loading && state.path.isNotEmpty() && items.isEmpty() && state.error.isEmpty())
-        Text(ui("Bu klasörde DWG yok."), style = MaterialTheme.typography.bodySmall)
+        EmptyFolderActions(openFile) { state.pick() }
 }
 
 @Composable

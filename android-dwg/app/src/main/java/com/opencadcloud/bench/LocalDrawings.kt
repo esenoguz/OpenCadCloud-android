@@ -11,11 +11,11 @@ class LocalDrawings(private val root: File) {
 
     /** The caller has already copied and hashed this immutable private DWG. */
     @Synchronized
-    fun saveVerified(name: String, source: File, sha256: String): Saved {
+    fun saveVerified(name: String, source: File, sha256: String, reuse: Boolean = true): Saved {
         require(sha256.matches(Regex("[a-f0-9]{64}")) && source.isFile)
         root.mkdirs()
         val dir = File(root, sha256)
-        dir.listFiles()
+        if (reuse) dir.listFiles()
             ?.firstOrNull {
                 it.isFile &&
                     it.name.endsWith(".dwg", true) &&

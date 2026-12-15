@@ -9,6 +9,8 @@ import androidx.compose.ui.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.*
 
+internal const val DEFAULT_DRAWING_BACKGROUND = "#273344"
+
 @Composable
 internal fun DrawingBackgroundDialog(
     selected: String,
@@ -22,7 +24,7 @@ internal fun DrawingBackgroundDialog(
             "theme" to ui("Temaya göre"),
             "#1B1E21" to ui("Koyu gri"),
             "#000000" to ui("Siyah"),
-            "#273344" to ui("Gece mavisi"),
+            DEFAULT_DRAWING_BACKGROUND to ui("Gece mavisi"),
             "#FFFFFF" to ui("Beyaz"),
             "#E8EDF3" to ui("Açık gri"),
         )

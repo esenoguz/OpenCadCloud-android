@@ -37,9 +37,7 @@ static void writeBlockInstances(const std::string& path,const std::vector<BlockI
  for(size_t id=0;id<meshes.size();++id){
   auto mesh=meshes[id];auto f=frames[id];
   auto put=[&](double x,double y,uint32_t rgb,bool line){
-   unsigned alpha=(rgb&0x1000000)?254:255;
-   if(line)alpha-=(rgb&0x2000000)?2:((rgb&0x4000000)?4:0);
-   auto color=(rgb>>16&255)|(rgb&0xff00)|((rgb&255)<<16)|(alpha<<24);
+   const auto color=DirectSections::rgba(rgb,line);
    chunk.push_back({float((x-f.x)/f.scale),float((y-f.y)/f.scale),color});
    if(chunk.size()==8192)flush();
   };

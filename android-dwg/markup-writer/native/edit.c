@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include "dwg.h"
 #include "dwg_api.h"
+extern int cg_output_layer(Dwg_Data *,uint64_t *,uint64_t *,int *);
 extern int cg_model_json(Dwg_Data *,const char *);
 extern int cg_layer_json(Dwg_Data *,const char *);
 extern int cg_block_json(Dwg_Data *,const char *);
@@ -132,6 +133,13 @@ int cg_edit_donor(int argc,char **argv){
  char proof[4096];if(strlen(argv[2])+40>=sizeof proof)return 30;
  snprintf(proof,sizeof proof,"%s.before-model.json",argv[2]);if(cg_model_json(&d,proof))return 31;
  snprintf(proof,sizeof proof,"%s.before-block.json",argv[2]);if(cg_block_json(&d,proof))return 31;
+ uint64_t layer=0,layerControl=0;int layerCreated=0;
+ if(operation==3){
+  snprintf(proof,sizeof proof,"%s.before-layer.json",argv[2]);if(cg_layer_json(&d,proof))return 31;
+  if(cg_output_layer(&d,&layer,&layerControl,&layerCreated))return 36;
+  model=dwg_model_space_object(&d);if(!model)return 31;
+  b=model->tio.object->tio.BLOCK_HEADER;
+ }
  unsigned long long control=0,display=0,primary=0;
  for(unsigned i=0;i<count;i++)if(d.object[i].fixedtype==DWG_TYPE_BLOCK_CONTROL)control=d.object[i].handle.value;
  dwg_point_3d a=pt(points[0].x,points[0].y),z=pt(points[1].x,points[1].y);
@@ -190,16 +198,23 @@ serialize:
  unsigned long long handles[32];unsigned added=0;uint64_t highest=0;
  for(unsigned i=0;i<d.num_objects;i++){
   Dwg_Object *o=&d.object[i];if(o->handle.value>highest)highest=o->handle.value;
-  if(i>=count){if(!(operation==4&&o->handle.value==target))handles[added++]=o->handle.value;if(o->supertype==DWG_SUPERTYPE_ENTITY){o->tio.entity->color.index=color;o->tio.entity->color.rgb=0;o->tio.entity->color.flag=0;if(!(operation==4&&o->handle.value==target))o->tio.entity->linewt=dxf_revcvt_lweight(25);}}
+  if(i>=count && !(layerCreated && o->handle.value==layer)){
+   if(o->supertype==DWG_SUPERTYPE_ENTITY){
+    if(operation==3)o->tio.entity->layer=dwg_add_handleref(&d,5,layer,NULL);
+    else if(operation==4)o->tio.entity->layer=oldEntity->layer;
+    if(!o->tio.entity->layer)return 33;
+   }
+   if(!(operation==4&&o->handle.value==target))handles[added++]=o->handle.value;if(o->supertype==DWG_SUPERTYPE_ENTITY){o->tio.entity->color.index=color;o->tio.entity->color.rgb=0;o->tio.entity->color.flag=0;if(!(operation==4&&o->handle.value==target))o->tio.entity->linewt=dxf_revcvt_lweight(25);}}
  }
  uint64_t seed=highest+1;if(d.header_vars.HANDSEED&&d.header_vars.HANDSEED->absolute_ref>seed)seed=d.header_vars.HANDSEED->absolute_ref;
  model=dwg_model_space_object(&d);unsigned *types=calloc(d.num_objects,sizeof(unsigned));if(!types)return 33;
- for(unsigned i=0;i<d.num_objects;i++){Dwg_Object *o=&d.object[i];types[i]=o->type;if(i<count&&o!=model&&!(display&&o->handle.value==control))o->type=DWG_TYPE_UNUSED;}
+ for(unsigned i=0;i<d.num_objects;i++){Dwg_Object *o=&d.object[i];types[i]=o->type;if(i<count&&o!=model&&!(layerCreated&&o->handle.value==layerControl)&&!(display&&o->handle.value==control))o->type=DWG_TYPE_UNUSED;}
  int err=dwg_write_file(argv[2],&d);for(unsigned i=0;i<d.num_objects;i++)d.object[i].type=types[i];free(types);if(err>=DWG_ERR_CRITICAL)return 34;
  snprintf(proof,sizeof proof,"%s.annotation.json",argv[2]);FILE *f=fopen(proof,"w");if(!f)return 34;
- fprintf(f,"{\"originalObjects\":%u,\"objects\":%u,\"nextHandle\":%llu,\"layer\":0,\"layerControl\":0,\"layerCreated\":0,\"group\":[0,0,0,0],\"groupCreated\":0,\"oldGrouped\":0,\"blockControl\":%llu,\"drawingBlock\":%llu,\"modelAdded\":%llu,\"drawingAdded\":[",count,d.num_objects,(unsigned long long)seed,control,display,primary);
+ fprintf(f,"{\"originalObjects\":%u,\"objects\":%u,\"nextHandle\":%llu,\"layer\":%llu,\"layerControl\":%llu,\"layerCreated\":%d,\"group\":[0,0,0,0],\"groupCreated\":0,\"oldGrouped\":0,\"blockControl\":%llu,\"drawingBlock\":%llu,\"modelAdded\":%llu,\"drawingAdded\":[",count,d.num_objects,(unsigned long long)seed,(unsigned long long)layer,(unsigned long long)layerControl,layerCreated,control,display,primary);
  for(unsigned i=0;i<added;i++)fprintf(f,"%s%llu",i?",":"",handles[i]);fprintf(f,"],\"drawingTarget\":%llu}",(unsigned long long)target);fclose(f);dwg_free(&d);
  Dwg_Data r={0};if(dwg_read_file(argv[2],&r)>=DWG_ERR_CRITICAL)return 35;
  snprintf(proof,sizeof proof,"%s.after-model.json",argv[2]);err=cg_model_json(&r,proof);
+ if(layerCreated){snprintf(proof,sizeof proof,"%s.after-layer.json",argv[2]);err|=cg_layer_json(&r,proof);}
  if(display){snprintf(proof,sizeof proof,"%s.after-block.json",argv[2]);err|=cg_block_json(&r,proof);}dwg_free(&r);return err?35:0;
 }

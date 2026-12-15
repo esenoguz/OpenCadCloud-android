@@ -164,6 +164,7 @@ internal class VulkanDrawingView(
     private var light = false
     private var background: Int? = null
     private var lineweights = true
+    private var hasWeightedPreview = false
     fun setLineweights(value: Boolean) = enqueue {
         lineweights = value
         styleDirty = true
@@ -174,9 +175,11 @@ internal class VulkanDrawingView(
     private val camera = Viewport()
     private var overlayEncoder: MarkupPacket? = null
     private var overlayBytes: ByteArray? = null
+    private var hiddenSlot = 0
     private var overlayVersion = 0L
 
-    internal fun setMarkup(notes: List<MarkupDraft>, stroke: Float) = enqueue {
+    internal fun setMarkup(notes: List<MarkupDraft>, stroke: Float, hiddenHandle: String?) = enqueue {
+        hiddenSlot = hiddenHandle?.let { source?.markupSlots?.optInt(it.uppercase(), 0) } ?: 0
         if (notes.isEmpty()) {
             overlayEncoder = null
             overlayBytes = null
@@ -352,6 +355,7 @@ internal class VulkanDrawingView(
             s.releaseUploadedBlocks()
             s.releaseUploadedPages()
             android.util.Log.i("OccUpload", "earlyPack=${early != null} packMs=${createStart - prepareStart} createMs=${created - createStart} releaseMs=${android.os.SystemClock.elapsedRealtime() - created}")
+            hasWeightedPreview = VulkanNative.hasWeightedPreview(handle)
             loadedLevels = data.residentLevels
             loadedArea = data.coverage
             loaded = s
@@ -364,9 +368,10 @@ internal class VulkanDrawingView(
         var displayLevel = level
         worker.removeCallbacks(pump)
         val moving = android.os.SystemClock.uptimeMillis() < motionUntil
-        // Use the cheapest resident overview during motion. At deep zoom
-        // keep the intermediate lines so small features remain navigable.
-        val preview = if (camera.zoom > 12f && 1 in loadedLevels) 1 else loadedLevels.first
+        // Avoid jumping from the intermediate grid to the coarse overview for
+        // weighted drawings. Keep the existing residency and detail fences.
+        val preview = if ((camera.zoom > 12f || (lineweights && hasWeightedPreview)) &&
+            1 in loadedLevels) 1 else loadedLevels.first
         if (moving) {
             displayLevel = minOf(level, preview)
         }
@@ -416,7 +421,7 @@ internal class VulkanDrawingView(
                 next.panX,
                 next.panY,
                 displayLevel,
-                grid.x, grid.y, grid.step, .6f * gridDensity, gridInk, moving,
+                grid.x, grid.y, grid.step, .6f * gridDensity, gridInk, moving, hiddenSlot,
             )
         if (submitted == 0) {
             worker.removeCallbacks(retryFrame)
@@ -454,6 +459,11 @@ internal class VulkanDrawingView(
             sceneRevision = generation
             broken = false
             useWindow = false
+            if (hiddenSlot != 0) {
+                hiddenSlot = 0
+                overlayBytes = null
+                overlayVersion++
+            }
             source = data
             initial = early?.takeIf { generation == revision && !paused && it.scene === data }
             prepared = null

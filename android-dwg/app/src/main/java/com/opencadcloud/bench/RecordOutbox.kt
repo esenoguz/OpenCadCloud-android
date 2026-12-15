@@ -253,7 +253,17 @@ internal class RecordOutbox(
                 if (!ready.value || client.accountId.isBlank()) return@withLock
                 for (row in
                     rows.value.filter { it.owner == client.accountId && it.remote.isBlank() }) {
+                    if (row.kind == "Not" || RecordWorkflow.standalone(row.fields)) continue
                     val binding = resolveBinding(row)
+                    // Recover device pins saved before personal tracking had a space ID.
+                    if (row.phase == "pending" && row.project.isBlank() &&
+                        row.fields.containsKey("_drawing") && row.fields["_version"].isNullOrBlank() &&
+                        binding.isEmpty() && row.fields["_owner"] == row.owner) {
+                        val fields = row.fields.toMutableMap()
+                        RecordWorkflow.bindPin(fields, emptyMap(), row.owner, row.owner)
+                        put(row.copy(fields = fields, error = ""))
+                        continue
+                    }
                     if (
                         binding["_owner"] == row.owner &&
                             (row.project.isBlank() || binding["_project"] == row.project) &&
@@ -304,7 +314,11 @@ internal class RecordOutbox(
                                 ) // Validate before marking the network mutation as uncertain.
                                 // Read-only preflight keeps offline records retryable without
                                 // risking duplicate creates.
-                                client.recordChoices(row.project)
+                                val choices = client.recordChoices(row.project)
+                                val count = row.fields["_attachmentUris"].orEmpty().lineSequence().count { it.isNotBlank() }
+                                require(choices.acceptsAttachments(count)) {
+                                    ui("Ekler") + " · " + ui("En fazla") + " " + choices.attachmentCount
+                                }
                                 row = row.copy(phase = "sending", error = "")
                                 put(row)
                                 val response =
@@ -331,13 +345,14 @@ internal class RecordOutbox(
                                 row.fields["_attachmentUris"].orEmpty().lines().filter {
                                     it.isNotBlank()
                                 }
+                            val byteLimit by lazy { client.attachmentLimit(row.project) }
                             uris.forEachIndexed { index, uri ->
                                 var metadata = row.uploaded[uri]?.let { JSONObject(it) }
                                 if (metadata == null) {
                                     val attachment =
                                         File(Uri.parse(uri).path ?: error("Ek bulunamadı."))
                                     require(
-                                        attachment.length() <= client.attachmentLimit(row.project)
+                                        attachment.length() <= byteLimit
                                     ) {
                                         "Ek dosya projenin boyut sınırını aşıyor."
                                     }
@@ -380,6 +395,13 @@ internal class RecordOutbox(
                                             row.remote,
                                             row.fields["_version"].orEmpty(),
                                         )
+                                }
+                            }
+                            if (uris.isNotEmpty()) {
+                                val linked = remote.optJSONArray("attachments") ?: JSONArray()
+                                val ids = (0 until linked.length()).map { linked.getJSONObject(it).getString("id") }.toSet()
+                                check(uris.all { uri -> row.uploaded[uri]?.let { JSONObject(it).getString("id") in ids } == true }) {
+                                    ui("Ekler") + " · " + ui("Senkronizasyon bekleniyor")
                                 }
                             }
                             put(row.copy(phase = "synced", error = ""))

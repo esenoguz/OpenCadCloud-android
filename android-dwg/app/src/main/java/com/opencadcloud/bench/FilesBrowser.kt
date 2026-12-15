@@ -22,15 +22,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 internal class FilesLocation {
-    var recent by mutableStateOf(false)
     var folders by mutableStateOf(emptyList<File>())
 
     fun back(): Boolean =
         when {
-            recent -> {
-                recent = false
-                true
-            }
             folders.isNotEmpty() -> {
                 folders = folders.dropLast(1)
                 true
@@ -66,16 +61,21 @@ internal fun LibraryRow(name: String, folder: Boolean, detail: String = "", onCl
 internal fun LocalLibraryPanel(
     root: File,
     location: FilesLocation,
+    hasLinkedRoots: Boolean,
+    openFile: () -> Unit,
+    addFolder: () -> Unit,
     onOpen: (LocalDrawing) -> Unit,
 ) {
     val library = remember(root) { DrawingLibrary(root) }
     val id = location.folders.lastOrNull()?.let(library::id) ?: "root"
+    var ready by remember(id) { mutableStateOf(false) }
     var entries by remember(id) { mutableStateOf(emptyList<File>()) }
     var error by remember(id) { mutableStateOf("") }
     LaunchedEffect(id) {
         while (true) {
             val result = withContext(Dispatchers.IO) { runCatching { library.entries(id) } }
             entries = result.getOrDefault(emptyList())
+            ready = true
             error = if (result.isFailure) ui("Klasör okunamadı. Üst klasöre dönebilirsiniz.") else ""
             delay(2000)
         }
@@ -97,13 +97,40 @@ internal fun LocalLibraryPanel(
             else onOpen(LocalDrawing(file, file.name, file.length()))
         }
     }
-    if (entries.isEmpty() && error.isEmpty())
-        Text(
-            ui("Kaydettiğiniz veya bu klasöre eklediğiniz DWG’ler burada görünür."),
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(8.dp),
-        )
+    if (ready && entries.isEmpty() && error.isEmpty() && (id != "root" || !hasLinkedRoots))
+        EmptyFolderActions(openFile, addFolder)
+}
+
+@Composable
+internal fun EmptyFolderActions(openFile: () -> Unit, addFolder: () -> Unit) {
+    val openLabel = when (AppLanguage.code) {
+        "en" -> "Open File"
+        "tr" -> "Dosya Aç"
+        else -> ui("Çizimi aç")
+    }
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Row(
+            Modifier.widthIn(max = 348.dp).fillMaxWidth().padding(top = 32.dp, bottom = 16.dp)
+                .height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            @Composable
+            fun RowScope.FolderButton(icon: String, label: String, action: () -> Unit) {
+                FilledTonalButton(
+                    onClick = action,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 15.dp),
+                ) {
+                    Glyph(icon)
+                    Spacer(Modifier.width(8.dp))
+                    Text(label, style = MaterialTheme.typography.titleSmall)
+                }
+            }
+            FolderButton("file", openLabel, openFile)
+            FolderButton("files", ui("Klasör Ekle"), addFolder)
+        }
+    }
 }
 
 @Composable

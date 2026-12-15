@@ -17,10 +17,11 @@ import kotlinx.coroutines.withContext
 internal fun SyncFlowPage() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val sync = remember(context) { DrawingSync(context) }
+    val sync = remember(context) { DrawingSync(context.applicationContext) }
     val dateFormat = remember(androidx.compose.ui.platform.LocalConfiguration.current) {
         java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
     }
+    val requested = remember { mutableStateListOf<String>() }
     var acting by remember { mutableStateOf<String?>(null) }
     var entries by remember { mutableStateOf(emptyList<SyncFlowEntry>()) }
     var wifiOnly by remember { mutableStateOf(false) }
@@ -74,16 +75,18 @@ internal fun SyncFlowPage() {
                             )
                             TextButton(
                                 enabled =
-                                    acting == null &&
+                                    acting == null && item.id !in requested &&
                                         item.state in setOf("pending", "error", "cancelled"),
                                 onClick = {
-                                    acting = item.id
+                                    requested.add(item.id)
                                     scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                                runCatching { sync.retry(item.id) }
-                                            }
-                                            .onFailure { failure = it.message.orEmpty() }
-                                        acting = null
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                runCatching { sync.uploadNow(item.id) }
+                                            }.onFailure { failure = it.message.orEmpty() }
+                                        } finally {
+                                            requested.remove(item.id)
+                                        }
                                     }
                                 },
                             ) {

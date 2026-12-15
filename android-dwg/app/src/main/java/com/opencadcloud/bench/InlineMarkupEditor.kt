@@ -89,15 +89,35 @@ internal fun InlineMarkupEditor(
             }
         }
         // Behind the text, handles and dock. A drag or a second finger cancels the tap.
-        Box(Modifier.fillMaxSize().pointerInput(Unit) {
+        val latest by rememberUpdatedState(MarkupDraft(a, b, note, color))
+        val resize by rememberUpdatedState(onResize)
+        Box(Modifier.fillMaxSize().pointerInput(saving) {
+            if (saving) return@pointerInput
             awaitEachGesture {
                 val down = awaitFirstDown()
                 down.consume()
+                val base = latest
+                val transform = camera
+                val u = transform.screen(base.start)
+                val v = transform.screen(base.end)
+                val inside = down.position.x.toDouble() in min(u.x,v.x)..max(u.x,v.x) &&
+                    down.position.y.toDouble() in min(u.y,v.y)..max(u.y,v.y)
+                var moving = false
                 while (true) {
                     val event = awaitPointerEvent()
                     val change = event.changes.singleOrNull() ?: break
-                    if (change.id != down.id || change.isConsumed ||
-                        (change.position - down.position).getDistance() > viewConfiguration.touchSlop) break
+                    if (change.id != down.id || change.isConsumed) break
+                    val delta = change.position - down.position
+                    if (moving || delta.getDistance() > viewConfiguration.touchSlop) {
+                        if (!inside) break
+                        moving = true
+                        dragged = true
+                        change.consume()
+                        val unit = 2.0 / (transform.zoom * min(transform.width, transform.height))
+                        resize(base.moveBy(delta.x * unit, -delta.y * unit))
+                        if (!change.pressed) break
+                        continue
+                    }
                     if (!change.pressed) {
                         change.consume()
                         if (change.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis)
@@ -107,27 +127,12 @@ internal fun InlineMarkupEditor(
                 }
             }
         })
-        if (original != null) {
-            // The saved label is baked into the DWG until the verified save finishes.
-            val u = camera.screen(original.start)
-            val v = camera.screen(original.end)
-            val old = remember(original) { MarkupLines(original.note) }
-            val width = markupParagraphWidth(old, style)
-            val scale = min(old.fit(abs(u.x-v.x), abs(u.y-v.y)) / MARKUP_EM,
-                abs(u.x-v.x) * .8 / width)
-            Canvas(Modifier.fillMaxSize()) {
-                val w = (width * scale * 1.15).toFloat() + 4
-                val h = (old.rows * MARKUP_LINE * scale * 1.1).toFloat() + 4
-                drawRect(Color(view.clearColor()), Offset(((u.x+v.x)-w).toFloat()/2,
-                    ((u.y+v.y)-h).toFloat()/2), Size(w,h))
-            }
-        }
         BasicTextField(
             note,
             { if (it.toByteArray(Charsets.UTF_8).size <= 2048 && '\u0000' !in it) onNote(it) },
             modifier = Modifier.markupPosition(lines, markupParagraphWidth(lines, style), p, q).focusRequester(focus),
             enabled = !saving,
-            textStyle = if (original == null) style.copy(color = Color.Transparent) else style,
+            textStyle = style.copy(color = Color.Transparent),
             visualTransformation = transformation,
             keyboardOptions =
                 androidx.compose.foundation.text.KeyboardOptions(
@@ -150,7 +155,6 @@ internal fun InlineMarkupEditor(
                 }
             },
         )
-        val latest by rememberUpdatedState(MarkupDraft(a, b, note, color))
         val radius = with(LocalDensity.current) { 24.dp.roundToPx() }
         for (i in 0..3) {
             val x = if (i % 2 == 0) min(p.x,q.x) else max(p.x,q.x)

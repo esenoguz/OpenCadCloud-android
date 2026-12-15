@@ -21,6 +21,18 @@ internal sealed class AnnotationAddition
         SelectedDonor.Sections donor,AnnotationCandidate.GroupBinding group,ulong cloud)
     {this.source=source;this.reservation=reservation;this.donor=donor;Group=group;Cloud=cloud;}
 
+    internal const string OutputLayer = "OpenCadCloud";
+
+    internal static Layer AddOutputLayer(CadDocument document, ulong handle)
+    {
+        var basis=document.Layers["0"];
+        var layer=new Layer(OutputLayer) {Handle=handle,Color=new Color((short)1),
+            LineWeight=LineWeightType.W100,LineType=basis.LineType,PlotStyleName=basis.PlotStyleName,
+            MaterialHandle=basis.MaterialHandle};
+        document.Layers.Add(layer);
+        return layer;
+    }
+
     internal static AnnotationAddition Prepare(string input,string layerName,string styleName,long createdAt,
         double x,double y,double width,double height,string text,int color,int maximumBytes)
     {
@@ -41,13 +53,7 @@ internal sealed class AnnotationAddition
         var beforeModel=document.Entities.Select(e=>e.Handle).ToArray();
         var beforeBlocks=document.BlockRecords.Select(b=>b.Handle).ToArray();
         var beforeLayers=document.Layers.Select(l=>l.Handle).ToArray();
-        if(createLayer) {
-            var basis=document.Layers["0"];
-            layer=new Layer("OpenCadCloud") {Handle=reservation.First+6,Color=new Color((short)1),
-                LineWeight=LineWeightType.W100,LineType=basis.LineType,PlotStyleName=basis.PlotStyleName,
-                MaterialHandle=basis.MaterialHandle};
-            document.Layers.Add(layer);
-        }
+        if(createLayer)layer=AddOutputLayer(document,reservation.First+6);
         var group=AnnotationGeometry.CreateReserved(input,reservation,createdAt,x,y,width,height,text,color,layer,style);
         var links=document.Header.Version==ACadVersion.AC1015?
             Ac15DeletionLinks.PrepareAddition(input,document,group.Reference.Handle,maximumBytes):null;

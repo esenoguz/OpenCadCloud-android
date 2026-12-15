@@ -11,6 +11,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlin.math.*
 
+internal fun MarkupDraft.moveBy(dx: Double, dy: Double) = copy(
+    start = MeasurePoint(start.x + dx, start.y + dy),
+    end = MeasurePoint(end.x + dx, end.y + dy),
+)
+
 internal fun MarkupDraft.dragCorner(corner: Int, dx: Double, dy: Double, minSize: Double): MarkupDraft {
     val left = min(start.x, end.x)
     val right = max(start.x, end.x)
@@ -108,8 +113,10 @@ internal fun MarkupTextEdit(
         var problem by remember(selected) { mutableStateOf<String?>(null) }
         val stroke = with(LocalDensity.current) { 2.dp.toPx() }
         val restore by rememberUpdatedState(previews)
-        val cancel = { if (!saving) target = null }
-        val save: () -> Unit = {
+        var submitting by remember(selected) { mutableStateOf(false) }
+        val cancel = { if (!saving && !submitting) target = null }
+        val save: () -> Unit = submit@{
+            if (saving || submitting) return@submit
             val updated = draft.copy(note = draft.note.trim())
             val entry = selected.entry
             if (entry == null) {
@@ -117,8 +124,11 @@ internal fun MarkupTextEdit(
                 target = null
             } else {
                 val resize = updated.start != selected.draft.start || updated.end != selected.draft.end
+                submitting = true
+                view.releaseMarkupCamera()
                 onChange(entry, updated.start.takeIf { resize }, updated.end.takeIf { resize },
                     updated.note, updated.color, false) { error ->
+                    submitting = false
                     problem = error
                     if (error == null) {
                         target = null
@@ -130,17 +140,14 @@ internal fun MarkupTextEdit(
         DisposableEffect(view) { onDispose { view.setMarkup(restore, stroke) } }
         val placeholder = ui("Notunuzu yazın…")
         LaunchedEffect(view, draft, previews) {
-            val others = previews.filterNot { it === selected.draft }
-            val preview = when {
-                selected.entry == null -> others + draft.copy(note = draft.note.ifEmpty { placeholder })
-                draft.start == selected.draft.start && draft.end == selected.draft.end -> others
-                else -> others + draft.copy(note = "", color = 4)
-            }
-            view.setMarkup(preview, stroke)
+            val others = previews.filterNot { it === selected.draft || (selected.entry != null && it == selected.draft) }
+            val preview = draft.copy(note = draft.note.ifEmpty { placeholder })
+            view.setMarkup(others + preview, stroke, selected.entry?.handle)
         }
         androidx.activity.compose.BackHandler(onBack = cancel)
         Box(Modifier.fillMaxSize().zIndex(10f)) {
-            InlineMarkupEditor(view, draft.start, draft.end, draft.note, draft.color,
+            if (submitting) LinearProgressIndicator()
+            else InlineMarkupEditor(view, draft.start, draft.end, draft.note, draft.color,
                 { draft = draft.copy(color = it) }, saving, problem,
                 { draft = draft.copy(note = it) }, { draft = it }, cancel, save,
                 null, null, save, selected.entry?.let { selected.draft })

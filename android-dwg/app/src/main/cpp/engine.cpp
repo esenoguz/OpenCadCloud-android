@@ -72,6 +72,25 @@ struct TextTemplate {std::vector<float> outline;std::vector<FilledTriangle> fill
 #include "block_instances.inc"
 #include "hatch_reuse.h"
 struct Scene {
+ // Reserved weight 31 carries a per-scene cloud slot, palette index and original
+ // line weight. Geometry, foreground and snap flags stay intact.
+ std::map<uint64_t,unsigned> cloudSlots;
+ void tagCloud(Dwg_Object* o){
+  const auto h=o->handle.value;
+  if(o->fixedtype==DWG_TYPE_LWPOLYLINE){
+   auto p=o->tio.entity->tio.LWPOLYLINE;
+   if(!p || !(p->flag&512) || p->num_points!=32 || !p->bulges || p->num_bulges!=32)return;
+   for(unsigned i=0;i<32;i++)if(!(std::abs(p->bulges[i]-.414213562373095)<=1e-8))return;
+   if(cloudSlots.size()<32767)cloudSlots.emplace(h,cloudSlots.size()+1);
+  }else if(o->fixedtype!=DWG_TYPE_MTEXT || cloudSlots.empty())return;
+  auto slot=cloudSlots.find(o->fixedtype==DWG_TYPE_MTEXT?h-1:h);
+  if(slot==cloudSlots.end())return;
+  constexpr unsigned palette[]={1,2,3,4,5,6,7,8,9,30,40,110,150,200,230};
+  for(unsigned i=0;i<15;i++)if((ink&0xffffff)==dwg_rgb_palette_index(palette[i])){
+   ink=(ink&0x07000000u)|0xf8000000u|(slot->second<<9)|(i<<5)|(ink>>27);
+   return;
+  }
+ }
  HatchReuse hatchReuse;
  NestedSpline nestedSpline;
  std::vector<CadClip> activeClips;unsigned clippedInserts=0;
@@ -440,6 +459,7 @@ struct Scene {
   if(weight==29)weight=layer ? (layer->linewt & 31u) : 31u;
   if(weight==30)weight=blockColor>>27;
   ink=(ink&0x1ffffffu)|((weight<=23 ? weight : 0u)<<27);
+  tagCloud(o);
   switch(o->fixedtype){
    case DWG_TYPE_OLE2FRAME:ole(e->tio.OLE2FRAME,m);break;
    case DWG_TYPE_LEADER:leader(e->tio.LEADER,m,layer,blockColor);break;
@@ -692,6 +712,19 @@ std::string cadDecode(CadEngineHost& host,const char* in,const char* out,int64_t
   __android_log_print(ANDROID_LOG_INFO,"OccGeometry","workerLimit=%u textFaces=%llu otherFaces=%llu",workers,(unsigned long long)textFaces,(unsigned long long)(fillCount-textFaces));
   __android_log_print(ANDROID_LOG_INFO,"OccGeometry","pipeline=%d hatches=%zu hatchLines=%zu patternLines=%zu rawLines=%zu",int(pipeline),scene.hatchCount,scene.hatchLines,scene.patternLines,scene.segments);
   bool first=true;for(auto& p:scene.skipped){if(!first)result+=",";first=false;result+="\""+p.first+"\":"+std::to_string(p.second);}result+="},\"modelScale\":"+scaleText.str()+",\"insunits\":"+std::to_string(units)+"}";
+  if(!scene.cloudSlots.empty()){
+   result.pop_back();
+   result+=",\"markupSlots\":{";
+   bool comma=false;
+   for(const auto& slot:scene.cloudSlots){
+    char key[32];
+    snprintf(key,sizeof(key),"%llX",(unsigned long long)slot.first);
+    if(comma)result+=",";
+    result+="\""+std::string(key)+"\":"+std::to_string(slot.second);
+    comma=true;
+   }
+   result+="}}";
+  }
   bool nativeComplete=true;for(const auto& item:scene.skipped)if(item.second&&item.first!="hidden_entity"&&item.first!="hidden_layer")nativeComplete=false;
   std::ostringstream origin;origin<<",\"nativeComplete\":"<<(nativeComplete?"true":"false");origin<<std::setprecision(17)<<",\"modelOriginX\":"<<cx<<",\"modelOriginY\":"<<cy;result.pop_back();result+=origin.str();result+=",\"readerSpilledBytes\":"+std::to_string(spilledBytes)+",\"prepareThreads\":"+std::to_string(prepareThreads)+"}";
  }catch(const std::exception& e){result="{\"error\":\""+std::string(e.what())+"\"}";}

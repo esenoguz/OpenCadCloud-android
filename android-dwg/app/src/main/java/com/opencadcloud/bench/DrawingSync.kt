@@ -126,12 +126,15 @@ internal class DrawingSync(
                 .toList()
         }
 
-    fun retry(id: String) {
+    fun retry(id: String): String {
+        var operation = ""
         synchronized(lock) {
             change(id) { row ->
                 check(row.getString("account") == account()) { "Oturum değişti." }
                 check(row.optString("state") != "conflict") { "Önce sürüm çakışmasını çözün." }
                 check(id !in transferring) { "Yükleme zaten sürüyor." }
+                check(row.optString("state") in setOf("pending", "error", "cancelled"))
+                operation = row.getString("operation")
                 if (row.optString("state") == "cancelled") row.put("state", "pending")
                 row.put("error", "")
                     .put("updated", System.currentTimeMillis())
@@ -139,7 +142,25 @@ internal class DrawingSync(
                 // Keep operation, hash and snapshot: server receipt makes retries idempotent.
             }
         }
+        check(operation.isNotBlank()) { "Yükleme kaydı bulunamadı." }
         scheduleWork(context)
+        return operation
+    }
+
+    // A tap authorizes only this immutable snapshot, never a subsequent edit or folder sync.
+    fun uploadNow(id: String) {
+        val operation = retry(id)
+        if (!SyncNetworkPolicy.allows(context, manual = true)) return
+        syncLock.lock()
+        try {
+            if (operationCancelled(id, operation)) return
+            val session = CloudSessionStore(context).load() ?: return
+            val client = GatewayClient(CLOUD_ORIGIN)
+            client.restoreSession(session)
+            synchronizeLocked(client, { false }, manualOperation = operation)
+        } finally {
+            syncLock.unlock()
+        }
     }
 
     fun cancel(id: String) =
@@ -199,6 +220,27 @@ internal class DrawingSync(
             )
         }
 
+    fun linkRevision() = synchronized(lock) { indexRevision }
+
+    // A missing entry is local-only. An empty digest is linked but not confirmed current.
+    fun recentLinks(files: List<LocalDrawing>): Map<File, String> {
+        val user = account() ?: return emptyMap()
+        val rows = synchronized(lock) { read() }
+        val byUri = (0 until rows.length()).asSequence().map(rows::getJSONObject)
+            .filter { it.optString("account") == user }
+            .associateBy { it.optString("uri") }
+        val origins = context.getSharedPreferences("drawing-origins", Context.MODE_PRIVATE)
+        return buildMap {
+            for (entry in files) {
+                val uri = Uri.fromFile(entry.file).toString()
+                val row = byUri[origins.getString(uri, uri)] ?: continue
+                val confirmed = row.optString("state") == "synced" && row.optString("error").isEmpty() &&
+                    row.optString("fileId").isNotEmpty() && row.optString("baseVersion").isNotEmpty()
+                put(entry.file, if (confirmed) row.optString("syncedHash") else "")
+            }
+        }
+    }
+
     fun linked(uri: Uri): Boolean =
         synchronized(lock) {
             val user = account()
@@ -224,6 +266,15 @@ internal class DrawingSync(
             }
         }
         require(target.length() in 1..(128L * 1024 * 1024)) { "DWG boyut sınırı aşıldı." }
+    }
+
+    fun markupLink(uri: String, owner: String): Pair<String, String>? = synchronized(lock) {
+        if (owner.isBlank() || account() != owner) return@synchronized null
+        val rows = read()
+        (0 until rows.length()).asSequence().map(rows::getJSONObject)
+            .firstOrNull { it.optString("uri") == uri && it.optString("account") == owner &&
+                it.optString("fileId").isNotBlank() }
+            ?.let { it.getString("project") to it.getString("fileId") }
     }
 
     fun recordBinding(uri: Uri): Map<String, String> =
@@ -278,15 +329,16 @@ internal class DrawingSync(
         name: String,
         source: File? = null,
         destination: CloudDestination? = null,
+        linkedOnly: Boolean = false,
     ) {
-        val user = account() ?: error("Buluta yüklemek için giriş yapın.")
+        val user = account() ?: if (linkedOnly) return else error("Buluta yüklemek için giriş yapın.")
         synchronized(lock) {
             val rows = read()
             val row =
                 (0 until rows.length()).asSequence().map(rows::getJSONObject).firstOrNull {
                     it.getString("account") == user && it.getString("uri") == uri.toString()
                 }
-                    ?: JSONObject()
+                    ?: if (linkedOnly) return else JSONObject()
                         .put("id", java.util.UUID.randomUUID().toString())
                         .put("account", user)
                         .put("uri", uri.toString())
@@ -305,11 +357,12 @@ internal class DrawingSync(
                 ) {
                     return@synchronized
                 }
+                val conflict = row.optString("state") == "conflict"
                 row.put("snapshot", snapshot.path)
                     .put("operation", operation)
                     .put("hash", hash)
                     .put("bytes", snapshot.length())
-                    .put("state", "pending")
+                    .put("state", if (conflict) "conflict" else "pending")
                     .put("error", "")
                     .put("updated", System.currentTimeMillis())
                 write(rows)
@@ -353,6 +406,7 @@ internal class DrawingSync(
                             existing
                                 .put("baseVersion", drawing.version)
                                 .put("versionNumber", drawing.number)
+                                .put("error", "")
                                 .put("syncedHash", hash)
                             write(rows)
                         } else enqueue(uri, drawing.name, local)
@@ -632,20 +686,99 @@ internal class DrawingSync(
         }
     }
 
+    // Invoked by the open worker after the previous viewer has been released.
+    fun refreshForOpen(uri: Uri) {
+        val session = CloudSessionStore(context).load() ?: return
+        val user = JSONObject(session).optString("account")
+        val row = synchronized(lock) {
+            val rows = read()
+            (0 until rows.length()).asSequence().map(rows::getJSONObject).firstOrNull {
+                it.optString("uri") == uri.toString() && it.optString("account") == user &&
+                    it.optString("state") == "synced" && it.optString("fileId").isNotBlank()
+            }
+        } ?: return
+        if (!SyncNetworkPolicy.allows(context, manual = true)) return
+        val client = GatewayClient(CLOUD_ORIGIN)
+        client.restoreSession(session, offline = true)
+        pull(client, row, opening = true)
+    }
+
+    private fun pull(client: GatewayClient, row: JSONObject, opening: Boolean) {
+        val uri = Uri.parse(row.getString("uri"))
+        val id = row.getString("id")
+        val project = row.getString("project")
+        val base = row.getString("baseVersion")
+        val digest = row.getString("syncedHash")
+        val head = client.syncHead(project, row.getString("fileId"))
+        fun valid(current: JSONObject) = current.optString("state") == "synced" &&
+            current.optString("baseVersion") == base && current.optString("syncedHash") == digest &&
+            current.optString("uri") == uri.toString() && current.optString("fileId") == head.id &&
+            current.optString("account") == client.accountId && account() == client.accountId
+        if (!opening && activeUri == uri.toString()) {
+            if (head.version != base) change(id) {
+                if (valid(it)) it.put("error", "Bulutta yeni sürüm var; çizim kapatılınca indirilecek.")
+            }
+            return
+        }
+        if (opening && activeUri != uri.toString()) return
+        if (opening && head.version == base && row.optString("error").isEmpty()) return
+        val temp = if (uri.scheme == "file") null else File.createTempFile("local-", ".dwg", root)
+        try {
+            val local = temp?.also { copy(uri, it) } ?: File(requireNotNull(uri.path))
+            if (CadTextGlyphs.sha256(local) != digest) {
+                if (!opening) enqueue(uri, row.getString("name"), local, linkedOnly = true)
+                return
+            }
+            if (head.version == base) {
+                if (row.optString("error").isNotEmpty()) change(id) { if (valid(it)) it.put("error", "") }
+                return
+            }
+            val incoming = File.createTempFile("remote-", ".dwg", root)
+            try {
+                val changed = client.downloadIfChanged(project, head, incoming, digest) {} != null
+                val hash = if (changed) CadTextGlyphs.sha256(incoming) else digest
+                synchronized(lock) {
+                    val rows = read()
+                    val current = (0 until rows.length()).asSequence().map(rows::getJSONObject)
+                        .firstOrNull { it.optString("id") == id } ?: return
+                    if (!valid(current) || opening != (activeUri == uri.toString())) return
+                    if (hash != digest) {
+                        MarkupCommit(context).replace(uri, incoming, digest, hash)
+                        if (uri.scheme == "file") CadTextGlyphs.copySidecar(incoming, File(uri.path!!))
+                    }
+                    current.put("baseVersion", head.version).put("versionNumber", head.number)
+                        .put("syncedHash", hash).put("error", "")
+                    write(rows)
+                }
+            } finally {
+                incoming.delete()
+                CadTextGlyphs.sidecar(incoming).delete()
+            }
+        } finally {
+            temp?.delete()
+        }
+    }
+
     private fun synchronizeLocked(
         client: GatewayClient,
         cancelled: () -> Boolean,
         onlyUri: String? = null,
+        manualOperation: String? = null,
     ): Boolean {
-        if (!networkAllowed() || cancelled()) return true
-        val stopped = { cancelled() || !networkAllowed() }
-        var retry = if (onlyUri == null) FolderSync(context).synchronize(client, stopped) else false
+        val stopped = {
+            cancelled() || if (manualOperation != null) !SyncNetworkPolicy.allows(context, manual = true)
+                else !networkAllowed()
+        }
+        if (stopped()) return true
+        var retry = if (onlyUri == null && manualOperation == null) FolderSync(context).synchronize(client, stopped) else false
         val rows = synchronized(lock) { read() }
         val ordered =
             (0 until rows.length()).map(rows::getJSONObject).sortedByDescending {
                 it.optLong("manualRequested")
             }
         for (row in ordered) {
+            if (manualOperation != null && (row.optString("operation") != manualOperation ||
+                    row.optString("state") !in setOf("pending", "error"))) continue
             if (onlyUri != null && row.getString("uri") != onlyUri) continue
             if (stopped()) return true
             if (
@@ -727,65 +860,7 @@ internal class DrawingSync(
                     }
                     source.delete()
                 } else if (row.has("fileId")) {
-                    val uri = Uri.parse(row.getString("uri"))
-                    val head = client.syncHead(row.getString("project"), row.getString("fileId"))
-                    // Never replace a drawing while it is open for viewing/editing.
-                    if (activeUri == uri.toString()) {
-                        if (head.version != row.getString("baseVersion"))
-                            change(id) {
-                                it.put(
-                                    "error",
-                                    "Bulutta yeni sürüm var; çizim kapatılınca indirilecek.",
-                                )
-                            }
-                        continue
-                    }
-                    val local = File.createTempFile("local-", ".dwg", root)
-                    try {
-                        copy(uri, local)
-                        if (CadTextGlyphs.sha256(local) != row.getString("syncedHash")) {
-                            enqueue(uri, row.getString("name"), local)
-                            continue
-                        }
-                        if (head.version == row.getString("baseVersion")) {
-                            if (row.optString("error").isNotEmpty())
-                                change(id) { it.put("error", "") }
-                            continue
-                        }
-                        val incoming = File.createTempFile("remote-", ".dwg", root)
-                        try {
-                            client.download(row.getString("project"), head, incoming) {}
-                            synchronized(lock) {
-                                val currentRows = read()
-                                val current =
-                                    (0 until currentRows.length())
-                                        .map(currentRows::getJSONObject)
-                                        .first { it.getString("id") == id }
-                                if (
-                                    current.optString("state") != "synced" ||
-                                        activeUri == uri.toString() ||
-                                        account() != client.accountId
-                                )
-                                    return@synchronized
-                                val hash = CadTextGlyphs.sha256(incoming)
-                                MarkupCommit(context)
-                                    .replace(uri, incoming, row.getString("syncedHash"), hash)
-                                if (uri.scheme == "file")
-                                    CadTextGlyphs.copySidecar(incoming, File(uri.path!!))
-                                current
-                                    .put("baseVersion", head.version)
-                                    .put("versionNumber", head.number)
-                                    .put("syncedHash", hash)
-                                    .put("error", "")
-                                write(currentRows)
-                            }
-                        } finally {
-                            incoming.delete()
-                            CadTextGlyphs.sidecar(incoming).delete()
-                        }
-                    } finally {
-                        local.delete()
-                    }
+                    pull(client, row, opening = false)
                 }
             } catch (e: Exception) {
                 change(id) { current ->

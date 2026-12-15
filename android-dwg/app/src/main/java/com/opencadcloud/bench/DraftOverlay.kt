@@ -35,6 +35,7 @@ internal fun DraftOverlay(
     onUploadCloud: () -> Unit,
     onFileInfo: ((Result<List<Pair<String, String>>>) -> Unit) -> Unit,
     onPendingSave: ((((String?) -> Unit) -> Unit)?) -> Unit,
+    initialTool: DraftTool? = null,
 ) {
     var infoOpen by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<Result<List<Pair<String, String>>>?>(null) }
@@ -77,8 +78,12 @@ internal fun DraftOverlay(
     val snapOptions by rememberSnapOptions()
     val layout = LocalAppLayout.current
     val journal = rememberDraftJournal(binding, "edit")
-    val restored = remember(journal) { DraftSession.command(journal?.restore()?.optJSONObject("command")) }
-    var tool by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.tool) }
+    val restored = remember(journal) {
+        DraftSession.command(journal?.restore()?.optJSONObject("command"))?.takeIf {
+            it.points.isNotEmpty() || it.text.isNotEmpty() || it.handle > 0
+        }
+    }
+    var tool by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.tool ?: initialTool) }
     var points by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.points ?: emptyList<MeasurePoint>()) }
     var text by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.text ?: "") }
     var color by remember(binding?.uri, binding?.frame) { mutableIntStateOf(restored?.color ?: 7) }
@@ -95,10 +100,21 @@ internal fun DraftOverlay(
         }
         journal?.write(org.json.JSONObject().put("command", snapshot?.let(DraftSession::command)))
     }
+    LaunchedEffect(tool, initialTool) {
+        if (initialTool != null && tool == null && !selecting) onClose()
+    }
     var deleting by remember { mutableStateOf(false) }
     var selectedPoint by remember { mutableIntStateOf(-1) }
     var hit by remember { mutableStateOf<SnapHit?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    fun leaveTool() {
+        if (saving) return
+        tool = null
+        points = emptyList()
+        hit = null
+        editing = null
+    }
+    androidx.activity.compose.BackHandler(enabled = initialTool != null && tool != null) { leaveTool() }
     var revision by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     var viewport by remember { mutableStateOf(IntSize(1, 1)) }
@@ -287,13 +303,15 @@ internal fun DraftOverlay(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val originalPoints = points
-                    val handleRadius = with(handleDensity) {
-                        when (down.type) {
-                            PointerType.Mouse -> 12.dp
-                            PointerType.Stylus, PointerType.Eraser -> 24.dp
-                            else -> Measurement.HANDLE_RADIUS_DP.dp
-                        }.toPx()
-                    }
+                        val dimension = tool == DraftTool.LINEAR || tool == DraftTool.ALIGNED
+                        val handleRadius = with(handleDensity) {
+                            when (down.type) {
+                                PointerType.Mouse -> 12.dp
+                                PointerType.Stylus, PointerType.Eraser -> 24.dp
+                                else -> if (dimension) 24.dp else Measurement.HANDLE_RADIUS_DP.dp
+                            }.toPx()
+                        }
+                        if (dimension) hit = null
                         var moved = false
                         var multi = false
                         var placing = false
@@ -340,6 +358,16 @@ internal fun DraftOverlay(
                             lens.capture(activePoint!!) { lensFrame = it }
                             return result
                         }
+                        fun overlaps(point: MeasurePoint, ignore: Int = -1) = dimension && points.indices.any { i ->
+                            i != ignore && hypot(points[i].x - point.x, points[i].y - point.y) <= 1e-12
+                        }
+                        fun appendPoint(position: Offset) {
+                            if (points.size >= (tool?.limit ?: 0)) return
+                            val point = pick(position)
+                            if (overlaps(point)) return
+                            points = points + point
+                            error = null
+                        }
                         if (!currentSaving && !selecting) pick(down.position + grabOffset)
                         do {
                             val event = awaitPointerEvent()
@@ -351,6 +379,10 @@ internal fun DraftOverlay(
                             val change = event.changes.firstOrNull { it.id == down.id }
                             if (!currentSaving) {
                                 if (event.changes.count { it.pressed } > 1) {
+                                    if (dimension && !multi) {
+                                        points = originalPoints
+                                        hit = null
+                                    }
                                     multi = true
                                     activePoint = null
                                     lensFrame = null
@@ -383,15 +415,17 @@ internal fun DraftOverlay(
                                     if (selecting && !moved && !multi && !change.pressed) {
                                         selectedAt(change.position)?.let { select(it) }
                                     } else if (dragged >= 0 && !multi) {
-                                        if (moved || placing)
-                                            points =
-                                                points.toMutableList().also {
-                                                    it[dragged] = pick(change.position + grabOffset)
-                                                }
+                                        if (moved || placing) {
+                                            val point = pick(change.position + grabOffset)
+                                            if (!overlaps(point, dragged))
+                                                points = points.toMutableList().also { it[dragged] = point }
+                                        } else if (dimension && !change.pressed) {
+                                            // A tap inside the first handle may still specify a second point.
+                                            hit = null
+                                            appendPoint(change.position)
+                                        }
                                     } else if (!selecting && !multi && placing) {
-                                        val p = pick(change.position)
-                                        if (!change.pressed && points.size < (tool?.limit ?: 0))
-                                            points = points + p
+                                        if (change.pressed) pick(change.position) else appendPoint(change.position)
                                     } else if (moved || multi) {
                                         activePoint = null
                                         lensFrame = null
@@ -413,11 +447,7 @@ internal fun DraftOverlay(
                                                 viewConfiguration.longPressTimeoutMillis
                                     ) {
                                         if (selecting) continue
-                                        val p = pick(change.position)
-                                        if (points.size < (tool?.limit ?: 0)) {
-                                            points = points + p
-                                            error = null
-                                        }
+                                        appendPoint(change.position)
                                     }
                                 }
                             }
@@ -459,6 +489,8 @@ internal fun DraftOverlay(
                             val ends = command!!.dimensionEnds()
                             val a = screen(ends.first)
                             val b = screen(ends.second)
+                            drawLine(ink, p[0], a, 1.dp.toPx())
+                            drawLine(ink, p[1], b, 1.dp.toPx())
                             line(a, b)
                             val delta = b - a
                             val length = delta.getDistance().coerceAtLeast(1f)
@@ -539,7 +571,8 @@ internal fun DraftOverlay(
                 else Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()).padding(10.dp)
             ) {
                 if (tool == null) {
-                    AdaptiveDockRow(2 + DraftTool.available.size) {
+                    val tools = listOf(DraftTool.LINE, DraftTool.MTEXT)
+                    AdaptiveDockRow(2 + tools.size) {
                         DockButton("back", ui("Geri"), modifier = Modifier.weight(1f)) { onClose() }
                         DockButton(
                             "file",
@@ -551,11 +584,10 @@ internal fun DraftOverlay(
                             infoOpen = true
                             onFileInfo { info = it }
                         }
-                        DraftTool.available.forEach { entry ->
+                        tools.forEach { entry ->
                             DockButton(
                                 entry.icon,
-                                if (entry == DraftTool.LINEAR) ui("Linear")
-                                else if (entry == DraftTool.ALIGNED) ui("Aligned") else entry.label,
+                                entry.label,
                                 modifier = Modifier.weight(1f),
                                 enabled = !saving,
                             ) {
@@ -572,7 +604,11 @@ internal fun DraftOverlay(
                 } else {
                     Text(
                         if (editing != null) ui("{{p0}} · Noktaları sürükleyin", editing!!.label)
-                        else tool!!.hint,
+                        else if (command?.dimension == true) {
+                            val label = if (tool == DraftTool.LINEAR) ui("Linear") else ui("Aligned")
+                            if (points.size == 2) ui("{{p0}} · Noktaları sürükleyin", label)
+                            else "$label   " + points.size + " / 2"
+                        } else tool!!.hint,
                         style = MaterialTheme.typography.bodySmall,
                     )
                     if (tool == DraftTool.MTEXT && points.size == 2)
@@ -597,15 +633,7 @@ internal fun DraftOverlay(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                         TextButton(
                             enabled = !saving,
-                            onClick = {
-                                if (tool == null) onClose()
-                                else {
-                                    tool = null
-                                    points = emptyList()
-                                    hit = null
-                                    editing = null
-                                }
-                            },
+                            onClick = ::leaveTool,
                         ) {
                             DockLabel("back", ui("Geri"))
                         }

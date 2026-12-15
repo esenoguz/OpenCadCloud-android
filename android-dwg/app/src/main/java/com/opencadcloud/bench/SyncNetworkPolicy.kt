@@ -20,16 +20,17 @@ internal object SyncNetworkPolicy {
         DrawingSync.schedule(context, replace = true)
     }
 
-    fun permits(wifiOnly: Boolean, connected: Boolean, wifi: Boolean) =
-        connected && (!wifiOnly || wifi)
+    fun permits(wifiOnly: Boolean, connected: Boolean, wifi: Boolean, manual: Boolean = false) =
+        connected && (manual || !wifiOnly || wifi)
 
-    fun allows(context: Context): Boolean {
+    fun allows(context: Context, manual: Boolean = false): Boolean {
         val manager = context.getSystemService(ConnectivityManager::class.java)
         val caps = manager.getNetworkCapabilities(manager.activeNetwork)
         return permits(
             wifiOnly(context),
             caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true,
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true,
+            manual,
         )
     }
 }

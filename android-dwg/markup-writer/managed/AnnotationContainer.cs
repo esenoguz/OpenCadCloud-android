@@ -44,7 +44,7 @@ internal static partial class ContainerWriter
         };
         var block=new BlockChange(Array.Empty<ulong>(),false,false,addition.BlockControl,
             System.Linq.Enumerable.ToArray(addition.AddedHandles),addition.Handle,addition.Block);
-        SaveCore(input,null,output,addition.Next,3,0,0,0,block,addition.Version==ACadVersion.AC1015,
+        SaveCore(input,null,output,addition.Next,3,0,addition.AddedLayer,addition.LayerControl,block,addition.Version==ACadVersion.AC1015,
             sections,addition.Version,addition.Links==null?null:addition.Links.Apply);
         addition.VerifySource(input);
     }

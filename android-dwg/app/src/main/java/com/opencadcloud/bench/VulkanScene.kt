@@ -278,9 +278,10 @@ internal object VulkanNative {
     external fun pickTile(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray, rows: DoubleArray): Int
     // 0 retries, 1 submitted the requested level, 2 may contain simplified blocks.
     external fun draw(handle: Long, sx: Float, sy: Float, px: Float, py: Float, level: Int,
-        gridX: Float, gridY: Float, step: Float, radius: Float, ink: Int, moving: Boolean): Int
+        gridX: Float, gridY: Float, step: Float, radius: Float, ink: Int, moving: Boolean, hiddenSlot: Int): Int
 
     external fun markup(handle: Long, data: ByteArray?, version: Long)
+    external fun hasWeightedPreview(handle: Long): Boolean
     external fun style(handle: Long, color: Int, light: Boolean, lineweights: Boolean)
 
     external fun capture(handle: Long, path: String)

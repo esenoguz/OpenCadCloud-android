@@ -338,6 +338,13 @@ internal fun Glyph(kind: String, color: Color = LocalContentColor.current) {
                 drawCircle(color, 2.5f * s, Offset(12 * s, 10 * s), style = Stroke(1.6f * s))
                 path(6f, 16f, 12f, 23f, 18f, 16f)
             }
+            "issues" -> {
+                for (i in 0..2) {
+                    val y = 5f + i * 7f
+                    drawCircle(color, 1.6f * s, Offset(3.5f * s, y * s))
+                    line(9f, y, 22f, y)
+                }
+            }
             "tasks" -> {
                 for (i in 0..2) {
                     path(2f, 5f + i * 7, 4f, 7f + i * 7, 7f, 3f + i * 7)
@@ -554,7 +561,7 @@ internal fun PocketUi(
     var route by rememberSaveable { mutableStateOf("viewer") }
     // Once visited, switch the two empty-home panels through layer properties, not screen composition.
     val canRetain = !loaded && !busy && recentFiles.isEmpty() && status == "DWG seçerek başlayın"
-    val page by remember(canRetain) {
+    val basePage by remember(canRetain) {
         derivedStateOf(structuralEqualityPolicy()) {
             if (canRetain && route == "hub") "viewer" else route
         }
@@ -563,8 +570,14 @@ internal fun PocketUi(
     val layout = LocalAppLayout.current
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
-    val linkedFolders = rememberLinkedFolders()
     val filesLocation = rememberFilesLocation()
+    val linkedFolders = rememberLinkedFolders { filesLocation.folders = emptyList() }
+    val libraryPrefs = remember { context.getSharedPreferences("browser-scroll", android.content.Context.MODE_PRIVATE) }
+    var libraryTab by rememberSaveable {
+        mutableStateOf(LibraryTab.entries.firstOrNull { it.name == libraryPrefs.getString("last-tab", null) }
+            ?: LibraryTab.RECENT)
+    }
+    val localTab = if (libraryTab == LibraryTab.CLOUD) LibraryTab.RECENT else libraryTab
 
     val gateway = remember {
         GatewayState(
@@ -575,6 +588,13 @@ internal fun PocketUi(
             context.applicationContext,
         )
     }
+    val cloudTab = basePage == "libraryCloud"
+    val page = when {
+        cloudTab -> if (gateway.user.isEmpty()) "connect" else "cloud"
+        basePage == "trackingLogin" -> "connect"
+        else -> basePage
+    }
+    val showFolderAction = libraryTab == LibraryTab.FILES && (!loaded || page == "files")
     val currentIdentity by rememberUpdatedState("${gateway.client?.accountId}:${draftBinding?.uri}")
     var uploadPicker by remember(draftBinding?.uri, gateway.client) { mutableStateOf(false) }
     var uploadError by remember { mutableStateOf<String?>(null) }
@@ -629,6 +649,7 @@ internal fun PocketUi(
                     gateway.projects.firstOrNull { it.id == d.project }
                         ?: CloudProject(d.project, d.project)
                 }
+                ?: if (gateway.client != null) CloudProject("personal", ui("Kişisel Alan")) else null
             if (gateway.drawingProject?.id != project?.id) {
                 gateway.bindDrawingProject(project)
             }
@@ -643,7 +664,7 @@ internal fun PocketUi(
         context.getSharedPreferences("drawing-display", android.content.Context.MODE_PRIVATE)
     }
     var drawingBackground by remember {
-        mutableStateOf(drawingPrefs.getString("background", "theme") ?: "theme")
+        mutableStateOf(drawingPrefs.getString("background", DEFAULT_DRAWING_BACKGROUND) ?: DEFAULT_DRAWING_BACKGROUND)
     }
     var backgroundDialog by remember { mutableStateOf(false) }
     LaunchedEffect(viewer, drawingBackground) {
@@ -727,6 +748,11 @@ internal fun PocketUi(
             "Not" -> noteDraft
             else -> issueDraft
         }
+    val attachmentCount = recordDraft["_attachmentUris"].orEmpty().lineSequence().count { it.isNotBlank() }
+    val attachmentChoices = gateway.recordChoices?.takeIf {
+        draftKind != "Not" && it.project == recordDraft["_project"]
+    }
+    val tooManyAttachments = attachmentChoices?.acceptsAttachments(attachmentCount) == false
     val outbox = remember { RecordOutbox(context.applicationContext) }
     val allRecords by outbox.rows.collectAsState()
     val recordsReady by outbox.ready.collectAsState()
@@ -734,6 +760,7 @@ internal fun PocketUi(
     var editingRecordId by rememberSaveable { mutableStateOf<String?>(null) }
     var recordSaving by remember { mutableStateOf(false) }
     var recordError by remember { mutableStateOf("") }
+    val trackingSpace = gateway.drawingProject?.id ?: "personal"
     var serverRecords by
         remember(gateway.client, gateway.drawingProject?.id) {
             mutableStateOf<List<LocalRecord>>(emptyList())
@@ -747,19 +774,18 @@ internal fun PocketUi(
         allRecords.filter {
             (it.owner.isEmpty() || it.owner == gateway.client?.accountId) &&
                 (it.kind == "Not" ||
-                    it.project == gateway.drawingProject?.id ||
+                    it.project == trackingSpace ||
                     (it.project.isBlank() && it.fields["_drawing"] == draftBinding?.uri))
         }
     val records = RecordWorkflow.merge(localRecords, serverRecords, serverRecordsLoaded)
     LaunchedEffect(page, gateway.client, gateway.drawingProject?.id, syncedRecordSnapshot) {
         if (page == "issues" || page == "tasks") {
             val client = gateway.client
-            val project = gateway.drawingProject
-            if (client != null && project != null) {
+            if (client != null) {
                 try {
                     recordError = ""
                     val kind = if (page == "tasks") "Görev" else "Issue"
-                    val rows = withContext(Dispatchers.IO) { client.listRecords(kind, project.id) }
+                    val rows = withContext(Dispatchers.IO) { client.listRecords(kind, trackingSpace) }
                     serverRecords = serverRecords.filter { it.kind != kind } + rows
                     serverRecordsLoaded = true
                 } catch (e: Exception) {
@@ -945,11 +971,74 @@ internal fun PocketUi(
         tool = ""
         points = emptyList()
     }
+    fun rememberLibraryTab(tab: LibraryTab) {
+        libraryTab = tab
+        libraryPrefs.edit().putString("last-tab", tab.name).apply()
+    }
+    fun openLibrary() {
+        navigate(if (libraryTab == LibraryTab.CLOUD) "libraryCloud" else "files")
+    }
+    fun selectLibraryTab(tab: LibraryTab) {
+        rememberLibraryTab(tab)
+        tool = ""
+        if (tab == LibraryTab.CLOUD) route = "libraryCloud"
+        else {
+            route = if (loaded) "files" else "viewer"
+        }
+    }
+    @Composable
+    fun DrawingLibraryPanel() {
+        DrawingTabs(recentFiles, localTab, ::selectLibraryTab, linkedFolders, filesLocation,
+            openFile = { if (!busy && !saving) onOpen() },
+            onDocumentOpen = { uri, name ->
+                if (!busy && !saving) {
+                    rememberLibraryTab(LibraryTab.FILES)
+                    navigate("viewer")
+                    onDocumentOpen(uri, name)
+                }
+            },
+            onOpen = { file ->
+                if (!busy && !saving) {
+                    rememberLibraryTab(localTab)
+                    navigate("viewer")
+                    onLocalOpen(file)
+                }
+            },
+        )
+    }
     fun showDrawing() {
         route = "viewer"
         history = emptyList()
         tool = ""
         points = emptyList()
+    }
+    var pendingTracking by rememberSaveable(viewerRequest) { mutableStateOf<String?>(null) }
+    fun openTracking(action: String) {
+        val client = gateway.client
+        if (client == null || gateway.user.isBlank()) {
+            pendingTracking = action
+            navigate("trackingLogin")
+            return
+        }
+        pendingTracking = null
+        when (action) {
+            "issues", "tasks" -> navigate(action)
+            "Issue", "Görev" -> {
+                showDrawing()
+                draftKind = action
+                val target = if (action == "Issue") issueDraft else taskDraft
+                target["_project"] = trackingSpace
+                target["_drawing"] = draftBinding?.uri.orEmpty()
+                target["_owner"] = client.accountId
+                editingRecordId = null
+                tool = "pin"
+            }
+        }
+    }
+    // Resume only after composition has switched to the signed-in account's drafts.
+    LaunchedEffect(route, gateway.client, gateway.user, pendingTracking) {
+        if (route == "trackingLogin" && gateway.client != null && gateway.user.isNotBlank())
+            pendingTracking?.let { openTracking(it) } ?: showDrawing()
     }
     fun back() {
         if (!recordSaving) showDrawing()
@@ -983,22 +1072,28 @@ internal fun PocketUi(
                 RetainedPanel({ route == "viewer" }, retain = canRetain) {
                     DrawingDotBackground(viewer, Accent.copy(alpha = .24f), loaded)
                     if (!loaded && !busy)
-                        RecentDrawingsPanel(recentFiles, onOpen) { file -> onLocalOpen(file) }
+                        DrawingLibraryPanel()
                 }
             }
-            if (page == "viewer" && tool == "edit")
+            val dimension = when (tool) {
+                "linear" -> DraftTool.LINEAR
+                "aligned" -> DraftTool.ALIGNED
+                else -> null
+            }
+            if (page == "viewer" && (tool == "edit" || dimension != null))
                 viewer?.let { view ->
                     DraftOverlay(
                         view,
                         draftBinding,
                         modelScale,
                         saving || busy,
-                        { tool = "" },
+                        { tool = if (dimension == null) "" else "measure" },
                         onDraftSave,
                         onDraftList,
                         onUploadCloud,
                         onFileInfo,
                         { pendingShareSave = it },
+                        initialTool = dimension,
                     )
                 }
             if (route == "viewer" && loaded && tool.isEmpty())
@@ -1019,6 +1114,8 @@ internal fun PocketUi(
                         onUploadCloud,
                         onMarkupBatchSave,
                         { pendingShareSave = it },
+                        client = gateway.client,
+                        filename = filename,
                     )
                 }
             if (page == "viewer" && tool == "pin") {
@@ -1068,15 +1165,9 @@ internal fun PocketUi(
                     )
                 }
             if (page != "viewer") Box(Modifier.fillMaxSize().background(Base))
-            if (page == "recent")
-                RecentDrawingsPanel(recentFiles, onOpen) { file ->
-                    if (!busy && !saving) {
-                        navigate("viewer")
-                        onLocalOpen(file)
-                    }
-                }
+            if (page == "files") DrawingLibraryPanel()
             val panelPage = if (retainMenu) "hub" else page
-            if (panelPage != "viewer" && panelPage != "recent") RetainedPanel(
+            if (panelPage != "viewer" && panelPage != "files") RetainedPanel(
                 visible = { route != "viewer" },
                 retain = retainMenu,
             ) {
@@ -1087,7 +1178,7 @@ internal fun PocketUi(
                         .fillMaxHeight()
                         .background(Base)
                         .then(
-                            if (page == "files" || page == "cloud" || page == "sync-flow") Modifier
+                            if (page == "cloud" || page == "sync-flow") Modifier
                             else {
                                 val scroll = rememberScrollState()
                                 if (retainMenu) LaunchedEffect(scroll) {
@@ -1099,17 +1190,17 @@ internal fun PocketUi(
                             }
                         )
                         .padding(
-                            start = layout.edge * 1.8f,
-                            end = layout.edge * 1.8f,
-                            top = layout.gap * 2,
+                            start = if (cloudTab) 18.dp else layout.edge * 1.8f,
+                            end = if (cloudTab) 18.dp else layout.edge * 1.8f,
+                            top = if (cloudTab) 18.dp else layout.gap * 2,
                             bottom = layout.contentBottom,
                         )
                 ) {
+                    if (cloudTab) LibraryHeader(LibraryTab.CLOUD, ::selectLibraryTab)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             when (panelPage) {
                                 "hub" -> "OpenCadCloud"
-                                "files" -> ui("Dosyalarım")
                                 "cloud" -> ui("Bulut")
                                 "settings" -> ui("Tercihler")
                                 "sync-flow" -> ui("Eşitleme akışı")
@@ -1239,47 +1330,12 @@ internal fun PocketUi(
                                 navigate("settings")
                             }
                         }
-                        "files" -> {
-                            if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
-                            BrowserPanes(
-                                location =
-                                    filesLocation.folders.toString() +
-                                        linkedFolders.path.toString(),
-                                navigation = {
-                                    LibraryRow(ui("Dosyalarım"), true) {
-                                        linkedFolders.home()
-                                        filesLocation.folders = emptyList()
-                                    }
-                                    LinkedRoots(linkedFolders) {
-                                        filesLocation.folders = emptyList()
-                                    }
-                                },
-                            ) {
-                                if (filesLocation.folders.isEmpty()) {
-                                    LinkedFoldersPanel(linkedFolders) { uri, name ->
-                                        if (!busy && !saving) {
-                                            navigate("viewer")
-                                            onDocumentOpen(uri, name)
-                                        }
-                                    }
-                                }
-                                if (linkedFolders.path.isEmpty())
-                                    LocalLibraryPanel(
-                                        java.io.File(context.filesDir, "drawings"),
-                                        filesLocation,
-                                    ) { file ->
-                                        if (!busy && !saving) {
-                                            navigate("viewer")
-                                            onLocalOpen(file)
-                                        }
-                                    }
-                            }
-                        }
                         "cloud" -> {
                             GatewayFiles(
                                 gateway,
                                 { navigate("connect") },
                                 { file, name ->
+                                    rememberLibraryTab(LibraryTab.CLOUD)
                                     navigate("viewer")
                                     onCloudOpen(file, name)
                                 },
@@ -1373,10 +1429,12 @@ internal fun PocketUi(
                             }
                         }
                         "connect" -> {
-                            GatewayLogin(gateway) {
-                                history = listOf("viewer")
-                                route = "cloud"
-                                tool = ""
+                            GatewayLogin(gateway, showBrand = !cloudTab) {
+                                if (route != "trackingLogin" && route == basePage) {
+                                    history = listOf("viewer")
+                                    if (!cloudTab) route = "cloud"
+                                    tool = ""
+                                }
                             }
                         }
                         "issues",
@@ -1391,9 +1449,7 @@ internal fun PocketUi(
                                     Entry(
                                         (if (record.number.isNotBlank()) "#${record.number} · "
                                         else "") + record.fields["Başlık"].orEmpty(),
-                                        (if (record.number.isBlank() && type != "Not")
-                                            "Numara bekleniyor · "
-                                        else "") + record.status,
+                                        uiMessage(record.status),
                                         if (type == "Görev") "tasks" else "pin",
                                     ) {
                                         selectedRecordId = record.id
@@ -1459,7 +1515,7 @@ internal fun PocketUi(
                                     NoteFields(gateway, recordDraft) { navigate("connect") }
                                 else {
                                     Text(
-                                        ui("Açık · Cihaza kaydedilecek"),
+                                        if (recordDraft["_project"] == "personal") ui("Kişisel Alan") else ui("Açık · Cihaza kaydedilecek"),
                                         fontSize = 12.sp,
                                         color = Muted,
                                     )
@@ -1533,7 +1589,8 @@ internal fun PocketUi(
                                             Spacer(Modifier.width(12.dp))
                                             Column(Modifier.weight(1f)) {
                                                 Text(
-                                                    ui("Foto / dosya ekle"),
+                                                    ui("Foto / dosya ekle") +
+                                                        (attachmentChoices?.attachmentCount?.let { " · $attachmentCount / $it" } ?: ""),
                                                     fontWeight = FontWeight.Medium,
                                                 )
                                                 Text(
@@ -1545,6 +1602,9 @@ internal fun PocketUi(
                                             Glyph("attach", recordAccent)
                                         }
                                     }
+                                    if (tooManyAttachments)
+                                        Text(ui("Ekler") + " · " + ui("En fazla") + " " + attachmentChoices?.attachmentCount,
+                                            color = MaterialTheme.colorScheme.error)
                                     key(draftKind) {
                                         AttachmentPreview(
                                             recordDraft["Ekler"].orEmpty(),
@@ -1599,23 +1659,15 @@ internal fun PocketUi(
                 CompactActions(
                     Modifier.align(Alignment.BottomCenter).padding(bottom = layout.popupBottom)
                 ) {
-                    FilesBarButton("files", ui("Issue listesi"), Modifier.weight(1f)) {
-                        navigate("issues")
+                    FilesBarButton("issues", ui("Issue listesi"), Modifier.weight(1f)) {
+                        openTracking("issues")
                     }
                     FilesBarButton("tasks", ui("Görevler"), Modifier.weight(1f)) {
-                        navigate("tasks")
+                        openTracking("tasks")
                     }
                     listOf("Issue" to "pin", "Görev" to "tasks").forEach { (kind, icon) ->
                         FilesBarButton(icon, ui("{{p0}} oluştur", ui(kind)), Modifier.weight(1f)) {
-                            points = emptyList()
-                            draftKind = kind
-                            val target = if (kind == "Issue") issueDraft else taskDraft
-                            val p = gateway.drawingProject
-                            target["_project"] = p?.id.orEmpty()
-                            target["_drawing"] = draftBinding?.uri.orEmpty()
-                            target["_owner"] = gateway.client?.accountId.orEmpty()
-                            editingRecordId = null
-                            tool = "pin"
+                            openTracking(kind)
                         }
                     }
                 }
@@ -1624,8 +1676,14 @@ internal fun PocketUi(
                     Modifier.align(Alignment.BottomCenter).padding(bottom = layout.popupBottom)
                 ) {
                     FilesBarButton("files", ui("Aç"), Modifier.weight(1f), !busy && !saving) {
-                        navigate("viewer")
-                        onOpen()
+                        if (loaded) openLibrary() else {
+                            navigate("viewer")
+                            onOpen()
+                        }
+                    }
+                    if (loaded) FilesBarButton("line", ui("Çizim"), Modifier.weight(1f), !busy && !saving) {
+                        tool = "edit"
+                        points = emptyList()
                     }
                     FilesBarButton(
                         "save",
@@ -1669,11 +1727,11 @@ internal fun PocketUi(
                     }
                 }
             if (
-                !(page == "viewer" &&
+                !LocalMarkupCanvas.current.value && !(page == "viewer" &&
                     (tool == "measure" ||
                         tool == "area" ||
                         tool == "cloudMarkup" ||
-                        tool == "edit"))
+                        tool == "edit" || dimension != null))
             ) DockPanels(page, retainMenu, { route == "hub" }) { dockPage ->
                 Glass(
                     Modifier.align(Alignment.BottomCenter)
@@ -1684,9 +1742,9 @@ internal fun PocketUi(
                     AdaptiveDockRow(
                         when {
                             tool == "pin" -> 3
-                            dockPage == "viewer" -> if (loaded) 7 else 5
+                            dockPage == "viewer" -> if (loaded) 5 else if (showFolderAction) 4 else 3
                             dockPage == "new" -> 3
-                            dockPage == "files" -> 4
+                            dockPage == "files" -> if (showFolderAction) 4 else 3
                             dockPage == "cloud" -> 3
                             else -> 2
                         }
@@ -1710,21 +1768,14 @@ internal fun PocketUi(
                                             recordDraft["_frame"] = draftBinding?.frame.orEmpty()
                                             recordDraft["_sourceHash"] =
                                                 draftBinding?.revision.orEmpty()
-                                            draftBinding?.let { binding ->
-                                                recordDraft.putAll(
-                                                    DrawingSync(context.applicationContext)
-                                                        .recordBinding(
-                                                            android.net.Uri.parse(binding.uri)
-                                                        )
-                                                )
-                                            }
-                                            if (
-                                                recordDraft["_sourceHash"] !=
-                                                    recordDraft["_syncedHash"]
-                                            ) {
-                                                recordDraft.remove("_version")
-                                                if (gateway.drawingProject != null) onUploadCloud()
-                                            }
+                                            val link = draftBinding?.let { binding ->
+                                                DrawingSync(context.applicationContext)
+                                                    .recordBinding(android.net.Uri.parse(binding.uri))
+                                            }.orEmpty()
+                                            RecordWorkflow.bindPin(recordDraft, link,
+                                                gateway.client?.accountId.orEmpty(), gateway.user)
+                                            if (link.isNotEmpty() && recordDraft["_version"].isNullOrBlank())
+                                                onUploadCloud()
                                             recordDraft.putIfAbsent(
                                                 "_remoteId",
                                                 java.util.UUID.randomUUID()
@@ -1782,6 +1833,7 @@ internal fun PocketUi(
                                     },
                                     enabled =
                                         recordsReady &&
+                                            !tooManyAttachments &&
                                             !recordSaving &&
                                             RecordWorkflow.canSave(
                                                 draftKind,
@@ -1811,11 +1863,6 @@ internal fun PocketUi(
                                             points = emptyList()
                                         } else message = ui("Önce bir DWG açın.")
                                     }
-                                if (loaded)
-                                    DockButton("edit", ui("Edit"), modifier = Modifier.weight(1f)) {
-                                        tool = "edit"
-                                        points = emptyList()
-                                    }
                                 DockButton(
                                     "settings",
                                     ui("İşlemler"),
@@ -1824,15 +1871,9 @@ internal fun PocketUi(
                                 ) {
                                     tool = if (tool == "fileActions") "" else "fileActions"
                                 }
-                                DockButton(
-                                    "files",
-                                    ui("Dosyalar"),
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    navigate("files")
-                                }
-                                DockButton("cloud", ui("Cloud"), modifier = Modifier.weight(1f)) {
-                                    navigate(if (gateway.user.isEmpty()) "connect" else "cloud")
+                                if (showFolderAction) FolderAction(linkedFolders, !busy && !saving)
+                                if (loaded) DockButton("files", ui("Dosyalar"), modifier = Modifier.weight(1f), enabled = !busy && !saving) {
+                                    openLibrary()
                                 }
                                 DockButton(
                                     "pin",
@@ -1863,9 +1904,7 @@ internal fun PocketUi(
                                         else {
                                             val target =
                                                 if (kind == "Issue") issueDraft else taskDraft
-                                            val p = gateway.drawingProject
-
-                                            target["_project"] = p?.id.orEmpty()
+                                            target["_project"] = trackingSpace
                                             target["_drawing"] = draftBinding?.uri.orEmpty()
                                             target["_owner"] = gateway.client?.accountId.orEmpty()
                                             navigate("viewer")
@@ -1884,25 +1923,11 @@ internal fun PocketUi(
                                 DockButton("back", ui("Geri"), modifier = Modifier.weight(1f)) {
                                     back()
                                 }
-                                DockButton(
-                                    "history",
-                                    ui("Son açılanlar"),
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    navigate("recent")
+                                DockButton("files", ui("Aç"), modifier = Modifier.weight(1f), enabled = !busy && !saving) {
+                                    navigate("viewer")
+                                    onOpen()
                                 }
-                                DockButton(
-                                    if (linkedFolders.path.isEmpty()) "files" else "trash",
-                                    if (linkedFolders.path.isEmpty()) ui("Klasör Ekle")
-                                    else ui("Klasörü kaldır"),
-                                    modifier = Modifier.weight(1f),
-                                    enabled = !busy && !saving,
-                                ) {
-                                    filesLocation.recent = false
-                                    filesLocation.folders = emptyList()
-                                    if (linkedFolders.path.isEmpty()) linkedFolders.pick()
-                                    else linkedFolders.removeCurrentRoot()
-                                }
+                                if (showFolderAction) FolderAction(linkedFolders, !busy && !saving)
                                 DockButton("menu", ui("Menü"), modifier = Modifier.weight(1f)) {
                                     navigate("hub")
                                 }

@@ -17,6 +17,8 @@ internal sealed class DraftAddition
     internal ulong Next=>reservation.Next;
     internal Ac15DeletionLinks Links {get;}
     internal IReadOnlyList<ulong> AddedHandles {get; private init;}
+    internal ulong AddedLayer {get; private init;}
+    internal ulong LayerControl {get; private init;}
     internal ulong Block {get; private init;}
     internal ulong BlockControl {get; private init;}
     private DraftAddition(SourceRecordSnapshot source,SourceHandleReservation reservation,
@@ -29,14 +31,20 @@ internal sealed class DraftAddition
         bool dimension=request.Kind is DraftKind.Linear or DraftKind.Aligned or DraftKind.Diameter;
         var before=SourceRecordSnapshot.Fingerprint(input);
         var document=ManagedAnnotationJob.ReadSource(input);
-        if(!document.Layers.TryGetValue(layerName,out var layer) || !layer.IsOn ||
-            (layer.Flags&(LayerFlags.Frozen|LayerFlags.Locked|LayerFlags.XrefDependent))!=0 ||
+        bool createLayer=!document.Layers.TryGetValue(layerName,out var layer);
+        if(layerName!=AnnotationAddition.OutputLayer ||
+            (!createLayer && (!layer.IsOn || (layer.Flags&(LayerFlags.Frozen|LayerFlags.Locked|LayerFlags.XrefDependent))!=0)) ||
             !document.TextStyles.TryGetValue("Standard",out var style))
             throw new InvalidDataException("Drafting requires editable layer and text style");
-        var source=SourceRecordSnapshot.Capture(input,document,dimension?
-            new[]{document.ModelSpace.Handle,document.BlockRecords.Handle}:new[]{document.ModelSpace.Handle},maximumBytes);
+        var controls=new List<ulong>{document.ModelSpace.Handle};
+        if(dimension)controls.Add(document.BlockRecords.Handle);
+        if(createLayer)controls.Add(document.Layers.Handle);
+        var source=SourceRecordSnapshot.Capture(input,document,controls.ToArray(),maximumBytes);
         source.RequireUneditedPreservation(document,maximumBytes);
-        var reservation=SourceHandleReservation.Capture(input,dimension?8:1);
+        int count=dimension?8:1;
+        var reservation=SourceHandleReservation.Capture(input,count+(createLayer?1:0));
+        var originalLayers=document.Layers.Select(l=>l.Handle).ToArray();
+        if(createLayer)layer=AnnotationAddition.AddOutputLayer(document,reservation.First+(ulong)count);
         if(SourceRecordSnapshot.Fingerprint(input)!=before)throw new InvalidDataException("Source changed during drafting decode");
         var original=document.Entities.Select(e=>e.Handle).ToArray();
         var originalBlocks=document.BlockRecords.Select(b=>b.Handle).ToArray();
@@ -66,12 +74,16 @@ internal sealed class DraftAddition
             !document.BlockRecords.Select(b=>b.Handle).SequenceEqual(dimension?originalBlocks.Append(picture.Handle):originalBlocks) ||
             !document.Entities.Select(e=>e.Handle).SequenceEqual(original.Append(entity.Handle)))
             throw new InvalidDataException("Draft insertion changed original model identities");
+        if(!document.Layers.Select(l=>l.Handle).SequenceEqual(createLayer?originalLayers.Append(layer.Handle):originalLayers))
+            throw new InvalidDataException("Draft changed original layer order");
         var selected=created.Select(e=>e.Handle).Append(document.ModelSpace.Handle);
         if(dimension)selected=selected.Append(document.BlockRecords.Handle);
+        if(createLayer)selected=selected.Append(layer.Handle).Append(document.Layers.Handle);
         var donor=SelectedDonor.Build(document,selected.ToArray(),
             Encoding.GetEncoding(source.CodePage),maximumBytes);
         source.VerifySource(input);reservation.VerifySource(input);
         return new(source,reservation,donor,document.Header.Version,links) {
+            AddedLayer=createLayer?layer.Handle:0,LayerControl=createLayer?document.Layers.Handle:0,
             AddedHandles=Array.AsReadOnly(created.Select(e=>e.Handle).ToArray()),Block=picture?.Handle??0,
             BlockControl=dimension?document.BlockRecords.Handle:0};
     }

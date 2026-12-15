@@ -185,6 +185,7 @@ public:
   std::array<float,4> clearColor{16.f/255,23.f/255,32.f/255,1};
   float lightStyle{};
   bool weightsEnabled=true;
+  bool hasWeightedPreview=false;
 
   VkPipeline gridPipeline{}, markupPipeline{};
   struct Overlay { Buffer storage{}; VkDescriptorSet set{}; uint64_t version{}; };
@@ -1367,6 +1368,7 @@ public:
           if(src[size_t(j)*stride+11]<192){weighted=true;break;}
       }
 
+      if(weighted && d.level==1 && !d.mode && !d.triangles)hasWeightedPreview=true;
       meta[i].model[1] = d.mode | (weighted ? 4u : 0u);
       meta[i].model[2]=d.pad[1];
       meta[i].model[3]=d.pad[2];
@@ -1714,7 +1716,7 @@ public:
     VKC(vkQueueSubmit(queue, 1, &wait, VK_NULL_HANDLE));
     pendingImage = UINT32_MAX;
   }
-  int draw(float sx, float sy, float px, float py, int level, float gx, float gy, float step, float radius, uint32_t ink, bool moving) {
+  int draw(float sx, float sy, float px, float py, int level, float gx, float gy, float step, float radius, uint32_t ink, bool moving, int hiddenSlot) {
     require(std::isfinite(sx) && std::isfinite(sy) && std::isfinite(px) &&
                 std::isfinite(py) && sx > 0 && sy > 0 && level >= 0 &&
                 level < 3,
@@ -1746,7 +1748,7 @@ public:
     float values[] = {
         sx, sy, px, py, lightStyle, 4.f / extent.width, 4.f / extent.height, float(columns),
         gx, gy, step, radius, ((ink>>16)&255)/255.f, ((ink>>8)&255)/255.f, (ink&255)/255.f, (ink>>24)/255.f,
-        motionPixels, weightsEnabled ? 1.f : 0.f, 0, 0};
+        motionPixels, weightsEnabled ? 1.f : 0.f, float(hiddenSlot), 0};
     VkDrawIndirectCommand grid{6, columns*rows, 0, 0};
     std::memcpy(cameras[i].mapped, values, sizeof(values));
     std::memcpy(static_cast<char *>(cameras[i].mapped)+80, &grid, sizeof(grid));
@@ -1920,9 +1922,9 @@ Java_com_opencadcloud_bench_VulkanNative_create(
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_draw(JNIEnv *e, jobject, jlong h,
                                             jfloat sx, jfloat sy, jfloat px,
-                                            jfloat py, jint level, jfloat gx, jfloat gy, jfloat step, jfloat radius, jint ink, jboolean moving) {
+                                            jfloat py, jint level, jfloat gx, jfloat gy, jfloat step, jfloat radius, jint ink, jboolean moving, jint hiddenSlot) {
   try {
-    return reinterpret_cast<Renderer *>(h)->draw(sx, sy, px, py, level, gx, gy, step, radius, ink, moving);
+    return reinterpret_cast<Renderer *>(h)->draw(sx, sy, px, py, level, gx, gy, step, radius, ink, moving, hiddenSlot);
   } catch (const std::exception &x) {
     error(e, x);
     return false;
@@ -1995,6 +1997,11 @@ Java_com_opencadcloud_bench_VulkanNative_stream(JNIEnv *e,jobject,jlong h,jobjec
     jfloat sx,jfloat sy,jfloat x,jfloat y,jboolean trim,jboolean residentOnly) {
   try { return reinterpret_cast<Renderer *>(h)->stream(e,src,sx,sy,x,y,trim,residentOnly); }
   catch (const std::exception &ex) { error(e,ex); return -1; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_opencadcloud_bench_VulkanNative_hasWeightedPreview(JNIEnv *, jobject, jlong h) {
+  return h && reinterpret_cast<Renderer *>(h)->hasWeightedPreview;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

@@ -22,7 +22,7 @@ internal static class ManagedAnnotationJob
     {
         if(string.IsNullOrEmpty(input) || string.IsNullOrEmpty(output))
             throw new InvalidDataException("Invalid drafting addition paths");
-        var addition=DraftAddition.PreparePrimitive(input,payload,color,"0",16*1024*1024);
+        var addition=DraftAddition.PreparePrimitive(input,payload,color,AnnotationAddition.OutputLayer,16*1024*1024);
         ContainerWriter.StagePrimitive(input,output,addition);
     }
     internal static void List(string input,string output)
@@ -45,7 +45,7 @@ internal static class ManagedAnnotationJob
     {
         if(string.IsNullOrEmpty(input) || string.IsNullOrEmpty(output))
             throw new InvalidDataException("Invalid annotation addition paths");
-        var addition=AnnotationAddition.Prepare(input,"OpenCadCloud","Standard",createdAt,
+        var addition=AnnotationAddition.Prepare(input,AnnotationAddition.OutputLayer,"Standard",createdAt,
             x,y,width,height,text,color,16*1024*1024);
         ContainerWriter.StageAddition(input,output,addition);
     }

@@ -35,7 +35,10 @@ data class RecordChoices(
     val project: String,
     val fields: Map<String, List<String>>,
     val principals: List<RecordPrincipal>,
-)
+    val attachmentCount: Int? = null,
+) {
+    fun acceptsAttachments(count: Int) = attachmentCount == null || count <= attachmentCount
+}
 
 class GatewayFailure(val status: Int, message: String) : Exception(message)
 
@@ -342,10 +345,29 @@ class GatewayClient(
             }
     }
 
+    private fun folderFiles(project: String, folder: String) =
+        JSONObject(text("/api/files?folder=" + URLEncoder.encode(folder, "UTF-8"), project))
+            .getJSONArray("files")
+
+    internal fun markupVersions(project: String, file: String?, name: String): List<CloudDrawing> {
+        val folder = if (file == null) "root" else {
+            require(file.matches(Regex("[a-f0-9]{32}")))
+            JSONObject(text("/api/file-sync/$file", project)).getString("folder")
+        }
+        val files = folderFiles(project, folder)
+        val entry = (0 until files.length()).map(files::getJSONObject).singleOrNull {
+            if (file != null) it.getString("id") == file else it.getString("name").equals(name, true)
+        } ?: return emptyList()
+        val versions = entry.getJSONArray("versions")
+        return List(versions.length()) { index ->
+            val v = versions.getJSONObject(index)
+            CloudDrawing(entry.getString("id"), v.getString("id"), entry.getString("name"),
+                v.getLong("size"), v.getInt("number"))
+        }.sortedByDescending { it.number }
+    }
+
     fun drawings(project: String, folder: String): List<CloudDrawing> {
-        val a =
-            JSONObject(text("/api/files?folder=" + URLEncoder.encode(folder, "UTF-8"), project))
-                .getJSONArray("files")
+        val a = folderFiles(project, folder)
         return (0 until a.length())
             .map { a.getJSONObject(it) }
             .filter { it.getString("name").endsWith(".dwg", true) }
@@ -370,8 +392,9 @@ class GatewayClient(
     }
 
     fun recordChoices(project: String): RecordChoices {
-        require(project.isNotBlank())
-        val options = JSONObject(text("/api/project-options", project)).getJSONObject("options")
+        require(project.isNotBlank()) { "Kayıt alanı seçilmedi." }
+        val settings = JSONObject(text("/api/project-options", project))
+        val options = settings.getJSONObject("options")
         val fields =
             listOf("company", "type", "location").associateWith { key ->
                 val a = options.optJSONArray(key)
@@ -401,7 +424,8 @@ class GatewayClient(
                 )
             }
         }
-        return RecordChoices(project, fields, principals)
+        return RecordChoices(project, fields, principals,
+            settings.optJSONObject("limits")?.optInt("attachmentCount")?.takeIf { it > 0 })
     }
 
     fun createRecord(kind: String, project: String, fields: Map<String, String>): JSONObject {
@@ -476,7 +500,7 @@ class GatewayClient(
             val fields =
                 mapOf(
                     "_project" to project,
-                    "_version" to item.optString("versionId"),
+                    "_version" to if (item.isNull("versionId")) "" else item.optString("versionId"),
                     "Başlık" to item.optString("title"),
                     "Açıklama" to item.optString("description"),
                 )
@@ -554,7 +578,16 @@ class GatewayClient(
 
     fun syncHead(project: String, file: String): CloudDrawing {
         require(file.matches(Regex("[a-f0-9]{32}")))
-        val item = JSONObject(text("/api/file-sync/$file", project))
+        val c = connection("/api/file-sync/$file", project)
+        val item = try {
+            c.connectTimeout = 3500
+            c.readTimeout = 5000
+            check(c)
+            JSONObject(c.inputStream.use { String(it.readNBytesCompat(65536), Charsets.UTF_8) })
+        } finally {
+            c.disconnect()
+        }
+        require(item.getString("id") == file)
         return CloudDrawing(
             item.getString("id"),
             item.getString("version"),
@@ -725,11 +758,35 @@ class GatewayClient(
         target: File,
         progress: (Int) -> Unit,
     ): File {
+        downloadIfChanged(project, drawing, target, null, progress)
+        return target
+    }
+
+    /** A null result means the server confirmed that the local DWG is current. */
+    internal fun downloadIfChanged(
+        project: String,
+        drawing: CloudDrawing,
+        target: File,
+        localHash: String?,
+        progress: (Int) -> Unit,
+    ): File? {
         require(drawing.version.matches(Regex("[a-zA-Z0-9-]+")))
         val c = connection("/api/versions/${drawing.version}/original", project)
         c.setRequestProperty("Accept-Encoding", "gzip")
+        val tags = localHash?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }?.let {
+            listOf("W/\"$it-gzip\"", "W/\"$it-identity\"")
+        }
+        if (tags != null) {
+            c.setRequestProperty("If-None-Match", tags.joinToString(", "))
+            c.connectTimeout = 5000
+            c.readTimeout = 15000
+        }
         val temp = File(target.path + ".part")
         try {
+            if (tags != null && c.responseCode == 304) {
+                check(c.getHeaderField("ETag") in tags)
+                return null
+            }
             check(c)
             val length = c.contentLengthLong
             require(length <= 128L * 1024 * 1024) { "Bu prototipte dosya sınırı 128 MB." }
@@ -784,6 +841,7 @@ class GatewayClient(
             require(signature.startsWith("AC10") || signature.startsWith("AC1.")) {
                 "Sunucu geçerli bir DWG göndermedi."
             }
+            if (drawing.size > 0) check(total == drawing.size) { "İndirme tamamlanamadı." }
             check(temp.renameTo(target)) { "İndirilen dosya kaydedilemedi." }
             // Optional rendering metadata uses the same authenticated version and project ACL.
             CadTextGlyphs.sidecar(target).delete()
@@ -841,7 +899,7 @@ internal fun recordPayload(fields: Map<String, String>): JSONObject {
 
 internal fun recordPin(fields: Map<String, String>, mapping: JSONObject): JSONObject {
     val frame = fields.getValue("_frame").split(":").map(String::toDouble)
-    require(frame.size == 3 && frame.all { it.isFinite() } && frame[2] > 0)
+    require(frame.size == 3 && frame.all { it.isFinite() } && frame[2] > 0) { "Çizim koordinatları doğrulanamadı." }
     val worldX = frame[0] + fields.getValue("_pinX").toDouble() * frame[2]
     val worldY = frame[1] + fields.getValue("_pinY").toDouble() * frame[2]
     val x =

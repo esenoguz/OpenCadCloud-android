@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SyncFlowCacheTest {
+    @Test fun explicitUploadCanUseCellularWithoutChangingAutomaticPolicy() {
+        assertFalse(SyncNetworkPolicy.permits(wifiOnly = true, connected = true, wifi = false))
+        assertTrue(SyncNetworkPolicy.permits(true, true, false, manual = true))
+        assertFalse(SyncNetworkPolicy.permits(true, false, false, manual = true))
+        assertFalse(SyncNetworkPolicy.permits(true, true, false))
+    }
+
     @Test fun largeIndexDoesNotRepeatParsingOnIdleTicks() {
         for (size in listOf(100, 10_000)) {
             val json = org.json.JSONArray()
