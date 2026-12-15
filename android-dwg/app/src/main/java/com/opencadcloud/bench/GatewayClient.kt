@@ -116,7 +116,7 @@ class GatewayClient(
                 setRequestProperty("X-OpenCadCloud-Workspace", requestWorkspace)
             setRequestProperty("X-OpenCadCloud-Session", "mobile-15d")
             setRequestProperty("Accept-Language", LocaleSelection.currentCode)
-            setRequestProperty("User-Agent", "OpenCadCloud-Android/1.0.0")
+            setRequestProperty("User-Agent", "OpenCadCloud-Android/${BuildConfig.VERSION_NAME}")
             if (project.isNotEmpty()) setRequestProperty("X-OpenCadCloud-Project", project)
             cookies.get(uri, emptyMap()).forEach { (k, v) ->
                 setRequestProperty(k, v.joinToString("; "))

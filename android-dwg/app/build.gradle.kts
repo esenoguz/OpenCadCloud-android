@@ -11,8 +11,8 @@ android {
   manifestPlaceholders["appLabel"] = "OpenCadCloud DWG Viewer"
   minSdk = 26
   targetSdk = 36
-  versionCode = 10000
-  versionName = "1.0.0"
+  versionCode = 10002
+  versionName = "1.0.2"
   buildConfigField("boolean", "RAM_FIRST", providers.gradleProperty("ramFirst").orElse("true").get())
   buildConfigField("boolean", "PARALLEL_PREPARE", providers.gradleProperty("parallelPrepare").orElse("true").get())
 
