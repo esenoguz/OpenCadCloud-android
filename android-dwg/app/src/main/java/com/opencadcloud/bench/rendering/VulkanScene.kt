@@ -1,0 +1,293 @@
+package com.opencadcloud.bench
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.IdentityHashMap
+
+/**
+ * Immutable scene bridge: source bytes, shared meshes, transforms and painter order stay
+ * authoritative.
+ */
+internal class VulkanScene(
+    val scene: RenderScene,
+    // Explicit Vulkan-only development input: one boundary per image for each
+    // resolved detail level. Null keeps the legacy background-image contract.
+    // Non-null selects straight RGBA8 source-over blending for all images;
+    // callers must not supply premultiplied pixel payloads through this path.
+    imageBoundaries: List<List<Int>>? = null,
+    // Alternative: indices in source fillCommands, before fill reordering,
+    // instancing and merging. Currently inserts among fills only, not lines.
+    imageFillBoundaries: List<Int>? = scene.imageFillBoundaries,
+    val residentLevels: IntRange = 0..2,
+    val coverage: FrameCoverage? = null,
+    val streaming: Boolean = false,
+    cancelled: () -> Boolean = { false },
+) {
+    companion object {
+        // A window depends on the final camera. Only prepare camera-independent
+        // data early and always re-evaluate the GPU budget before consuming it.
+        fun streamingMode(scene: RenderScene, budget: Long, window: Boolean = false): Boolean? {
+            val target = budget * 9 / 10
+            val fills = scene.fills?.limit() ?: 0
+            if (scene.vertices.limit().toLong() + fills <= target) return false
+            if (window || scene.levels.size < 3 || scene.levels[2].isEmpty()) return null
+            return if (previewBytes(scene) + fills + 96L * 1024 * 1024 < target) true else null
+        }
+
+        // The native detail pool is at most 32 MiB for 8190-vertex packets.
+        // Count only intersecting source tiles. Packet merges, alignment and the
+        // raster guard can increase the required upload, never decrease it.
+        fun exceedsDetailPool(scene: RenderScene, view: FrameCoverage): Boolean {
+            val limit = 32L * 1024 * 1024
+            if (scene.vertices.limit() <= limit) return false
+            var bytes = 0L
+            for (tile in scene.levels[2]) {
+                if (!tile.intersects(view.left, view.bottom, view.right, view.top)) continue
+                bytes += tile.count.toLong() * scene.stride
+                if (bytes > limit) return true
+            }
+            return false
+        }
+
+        fun previewBytes(scene: RenderScene) =
+            scene.levels.take(2).sumOf { tiles -> tiles.sumOf { it.count.toLong() * scene.stride } }
+
+        // CPU packing only. The owner joins even when indexing fails, before
+        // releasing any mapped section. A refused worker falls back to draw().
+        fun startPacking(scene: RenderScene, budget: Long, active: () -> Boolean): java.util.concurrent.CompletableFuture<VulkanScene?>? {
+            val mode = streamingMode(scene, budget) ?: return null
+            val result = java.util.concurrent.CompletableFuture<VulkanScene?>()
+            try {
+                Thread({
+                    try {
+                        val packet = if (active()) VulkanScene(scene, streaming = mode, cancelled = { !active() }) else null
+                        result.complete(packet?.takeIf { active() })
+                    } catch (_: Exception) {
+                        result.complete(null)
+                    } catch (_: OutOfMemoryError) {
+                        result.complete(null)
+                    } catch (failure: Throwable) {
+                        result.completeExceptionally(failure)
+                    }
+                }, "ScenePackets").start()
+            } catch (_: OutOfMemoryError) {
+                return null
+            }
+            return result
+        }
+    }
+
+    val buffers = ArrayList<ByteBuffer>()
+    private val ids = IdentityHashMap<ByteBuffer, Int>()
+
+    private fun source(b: ByteBuffer): Int =
+        ids[b]
+            ?: buffers.size.also {
+                ids[b] = it
+                buffers.add(b)
+            }
+
+    private var values = FloatArray(8192)
+    private var used = 0
+
+    private fun matrix(a: Float, b: Float, c: Float, d: Float, x: Float, y: Float) {
+        check(used + 8 <= 8 * 1024 * 1024) { "Prototype transform budget exceeded" }
+        if (used + 8 > values.size) values = values.copyOf(values.size * 2)
+        values[used++] = a
+        values[used++] = b
+        values[used++] = c
+        values[used++] = d
+        values[used++] = x
+        values[used++] = y
+        values[used++] = 0f
+        values[used++] = 0f
+    }
+
+    val records: ByteBuffer
+    val models: ByteBuffer
+    val pixels = scene.images.map { it.pixels }.toTypedArray()
+    val images: IntArray
+    val sizes: IntArray
+    val streamId: Int
+
+    init {
+        require(imageBoundaries == null || imageFillBoundaries == null) { "Ambiguous image ordering" }
+        val sourceBoundaries = imageFillBoundaries?.toList()
+        if (sourceBoundaries != null) require(sourceBoundaries.size == scene.images.size)
+        // Explicit command offsets refer to the original placement groups.
+        val prepared = ScenePackets(scene, sourceBoundaries?.toSet() ?: emptySet(), imageBoundaries == null, cancelled)
+        if (cancelled()) throw InterruptedException()
+        val full = FrameCoverage(-1e20f, -1e20f, 1e20f, 1e20f)
+        val scale = kotlin.math.abs(scene.rootMatrix[0]).coerceAtLeast(1e-20f)
+        val resolutions = floatArrayOf(256f, 2048f, 8192f)
+        fun packets(level: Int) = prepared.visible(full, resolutions[level] / scale).asSequence()
+        val levels = if (!streaming && residentLevels == 0..2) {
+            resolutions.indices.map { packets(it).toList() }
+        } else {
+            // The file interleaves detail levels. Slice only active tiles without heap copies.
+            val active = residentLevels.associateWith { level ->
+                val all = packets(level).toList()
+                // Preserve fill/image order. Keep one offscreen packet for native
+                // validation when the viewport is entirely outside the drawing.
+                val visible = if (coverage == null) all else all.filter {
+                    it.data !== scene.vertices || coverage.intersects(it.bounds)
+                }
+                visible.ifEmpty { all.take(1) }.map { p ->
+                    if (p.data !== scene.vertices || (streaming && level == 2)) p else {
+                        val range = p.data.duplicate()
+                        range.position(p.first * p.stride)
+                        range.limit((p.first + p.count) * p.stride)
+                        p.copy(data = range.slice().order(p.data.order()), first = 0)
+                    }
+                }
+            }
+            List(3) { active.getValue(it.coerceIn(residentLevels)) }
+        }
+        val count = levels.sumOf { it.size }
+        val boundaries = sourceBoundaries?.let { indices ->
+            levels.map { packets ->
+                val fillCount = packets.indexOfFirst { !it.triangles }.let { if (it < 0) packets.size else it }
+                indices.map { boundary ->
+                    var low = 0
+                    var high = fillCount
+                    while (low < high) {
+                        val middle = low + (high - low) / 2
+                        if (packets[middle].fillOrderSegment < boundary) low = middle + 1 else high = middle
+                    }
+                    low
+                }
+            }
+        } ?: imageBoundaries?.map { it.toList() }
+        if (boundaries != null) {
+            require(boundaries.size == 3) { "Expected three image-order levels" }
+            for (level in levels.indices) {
+                require(boundaries[level].size == scene.images.size) { "Image-order count mismatch" }
+                require(boundaries[level].all { it in 0..levels[level].size }) {
+                    "Image boundary outside resolved vector commands"
+                }
+            }
+        }
+        require(count in 0..1_000_000 && (count > 0 || scene.images.isNotEmpty())) { "Prototype command budget exceeded" }
+        records = ByteBuffer.allocateDirect(count * 64).order(ByteOrder.nativeOrder())
+        val modelIds = IdentityHashMap<FloatArray, Int>()
+        val transformIds = IdentityHashMap<ByteBuffer, Int>()
+        for ((level, list) in levels.withIndex()) for (p in list) {
+            if (records.position() % 65536 == 0 && cancelled()) throw InterruptedException()
+            val mode: Int
+            val base: Int
+            if (p.transforms != null) {
+                mode = 2
+                val data = p.transforms
+                val start =
+                    transformIds[data]
+                        ?: (used / 8).also { id ->
+                            transformIds[data] = id
+                            for (at in 0 until data.limit() step 24) matrix(
+                                data.getFloat(at),
+                                data.getFloat(at + 4),
+                                data.getFloat(at + 8),
+                                data.getFloat(at + 12),
+                                data.getFloat(at + 16),
+                                data.getFloat(at + 20),
+                            )
+                        }
+                base = start + p.instanceOffset / 24
+            } else {
+                mode = if (p.palette == null) 0 else 1
+                val data = p.palette ?: p.matrix
+                base =
+                    modelIds[data]
+                        ?: (used / 8).also { id ->
+                            modelIds[data] = id
+                            for (at in data.indices step 9) matrix(
+                                data[at],
+                                data[at + 1],
+                                data[at + 3],
+                                data[at + 4],
+                                data[at + 6],
+                                data[at + 7],
+                            )
+                        }
+            }
+            records
+                .putInt(source(p.data))
+                .putInt(p.first)
+                .putInt(p.count)
+                .putInt(p.stride)
+                .putInt(if (p.triangles) 1 else 0)
+                .putInt(base)
+                .putInt(mode)
+                .putInt(if (mode == 2) p.instances else 1)
+                .putFloat(p.bounds.left)
+                .putFloat(p.bounds.bottom)
+                .putFloat(p.bounds.right)
+                .putFloat(p.bounds.top)
+                .putInt(level)
+                .putInt(if (mode == 2) p.instances else (p.palette?.size ?: 9) / 9)
+                .putInt(0)
+                .putInt(0)
+        }
+        records.flip()
+        // The descriptor remains valid even when only image geometry is drawn.
+        if (used == 0) matrix(1f, 0f, 0f, 1f, 0f, 0f)
+        models = ByteBuffer.allocateDirect(used * 4).order(ByteOrder.nativeOrder())
+        models.asFloatBuffer().put(values, 0, used)
+        values = FloatArray(0)
+        images =
+            scene.images
+                .flatMapIndexed { index, image ->
+                    val metadata = listOf(image.width, image.height, source(image.vertices), image.vertices.limit() / 16)
+                    if (boundaries == null) metadata
+                    else metadata + boundaries.map { it[index] }
+                }
+                .toIntArray()
+        streamId = if (streaming) ids[scene.vertices] ?: -1 else -1
+        sizes = buffers.map { it.limit() }.toIntArray()
+    }
+}
+
+internal object VulkanNative {
+    init {
+        System.loadLibrary("cgretained")
+    }
+
+    external fun create(
+        surface: android.view.Surface,
+        buffers: Array<ByteBuffer>,
+        sizes: IntArray,
+        records: ByteBuffer,
+        models: ByteBuffer,
+        pixels: Array<ByteBuffer>,
+        images: IntArray,
+        budget: Long,
+        streamId: Int,
+        cache: ByteArray?,
+    ): Long
+
+    external fun pipelineCache(handle: Long): ByteArray?
+    // -1 requires a smaller window, 0 reschedules, 1 is a hit, 2 completed a copy.
+    external fun stream(handle: Long, vertices: ByteBuffer, sx: Float, sy: Float, x: Float, y: Float, trim: Boolean, residentOnly: Boolean = false): Int
+
+    external fun motionDetail(handle: Long, frameMs: Float): Boolean
+    external fun acquire(handle: Long): Int
+    external fun pickBatch(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray,
+        rows: DoubleArray, x: Double, y: Double, radius: Double, guard: Double,
+        modelOnly: Boolean, state: DoubleArray, size: Int): Int
+    external fun pickChunk(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray,
+        x: Double, y: Double, max2: Double, modelOnly: Boolean, rows: DoubleArray): Int
+    external fun pickTile(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray, rows: DoubleArray): Int
+    // 0 retries, 1 submitted the requested level, 2 may contain simplified blocks.
+    external fun draw(handle: Long, sx: Float, sy: Float, px: Float, py: Float, level: Int,
+        gridX: Float, gridY: Float, step: Float, radius: Float, ink: Int, moving: Boolean, hiddenSlot: Int): Int
+
+    external fun markup(handle: Long, data: ByteArray?, version: Long)
+    external fun hasWeightedPreview(handle: Long): Boolean
+    external fun style(handle: Long, color: Int, light: Boolean, lineweights: Boolean)
+
+    external fun capture(handle: Long, path: String)
+
+    external fun stats(handle: Long): String
+
+    external fun resize(handle: Long): Boolean
+    external fun destroy(handle: Long)
+}

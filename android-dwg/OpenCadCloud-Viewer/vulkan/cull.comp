@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0) uniform Camera { vec4 camera; vec4 style; vec4 grid; vec4 ink; vec4 lod; } view;
+struct Record { vec4 bounds; uvec4 command; uvec4 model; };
+layout(std430,set=0,binding=2) readonly buffer Scene { Record items[]; };
+layout(std430,set=0,binding=3) writeonly buffer Commands { uvec4 commands[]; };
+layout(push_constant) uniform Work { uint base; uint count; } work;
+void main(){
+ uint i=gl_GlobalInvocationID.x;
+ if(i>=work.count) return;
+ i+=work.base;
+ // Non-resident detail tiles need neither bounds transforms nor vertex fetches.
+ if(items[i].command.y==0u){commands[i]=uvec4(0u);return;}
+ Record r=items[i];
+ vec2 lo=r.bounds.xy*view.camera.xy+view.camera.zw;
+ vec2 hi=r.bounds.zw*view.camera.xy+view.camera.zw;
+ uvec4 c=r.command;
+ // Match motion_lod.h. A zero scale always requests original vertices.
+ if(view.lod.x>0. && view.lod.x<=float(r.model.w>>20u)*8.){
+  c.x=r.model.w&0xfffffu;
+  c.z=r.model.z;
+ }
+ // Two pixels of conservative guard protect line endpoints at viewport boundaries.
+ vec2 guard=view.style.yz;
+ if(hi.x < -1.-guard.x || hi.y < -1.-guard.y || lo.x > 1.+guard.x || lo.y > 1.+guard.y) c=uvec4(0u);
+ if(view.lod.y>0. && (r.model.y&4u)!=0u)c.y*=5u;
+ commands[i]=c;
+}

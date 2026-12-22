@@ -1,0 +1,37 @@
+# Tianzheng compatibility research
+
+The legacy AC1018 inline decoder and shared dimension layout were implemented
+for OpenCadCloud. Research references: ACadSharp pull requests
+[1275](https://github.com/DomCR/ACadSharp/pull/1275) and
+[1310](https://github.com/DomCR/ACadSharp/pull/1310), MIT licensed,
+Copyright (c) 2021 Albert Domenech. The upstream modern UTF-16 stream reader is
+not used for this older inline format. No Tianzheng runtime is bundled.
+
+Supported profile: base version 8, dimension version 1, verified linear runs,
+flags 128/130/132, decimal dimension styles, source custom arrow blocks and fonts.
+Unknown profiles retain existing saved-graphics fallback and diagnostic reporting.
+This support does not imply universal Tianzheng compatibility.
+
+## Upstream research license
+
+MIT License
+
+Copyright (c) 2021 Albert Domenech
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

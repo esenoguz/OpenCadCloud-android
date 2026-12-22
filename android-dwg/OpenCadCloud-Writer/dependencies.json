@@ -1,0 +1,29 @@
+{
+  "ACadSharp": {
+    "url": "https://github.com/DomCR/ACadSharp",
+    "commit": "2c5ca2cefffbb18ae46be71ce4ea2a81d7d9e797",
+    "license": "MIT"
+  },
+  "CSUtilities": {
+    "url": "https://github.com/DomCR/CSUtilities",
+    "commit": "b1f53ee2c68143173100d031adcdb275f524aea9",
+    "license": "MIT"
+  },
+  "LibreDWG": {
+    "archive": "libredwg-source.tar.xz",
+    "sha256": "62ebb73b984f865960f20ed26619ea5f8789d5e3fd088fa40a2598384da81275",
+    "license": "GPL-3.0-or-later",
+    "notes": "Bundled modified source; not pristine upstream. An isolated annotation donor only."
+  },
+  "ZXing.ReedSolomon": {
+    "url": "https://github.com/micjahn/ZXing.Net",
+    "commit": "e701eec9ab19807a0f5b671ce632db659f8a3a13",
+    "license": "Apache-2.0",
+    "files": [
+      "GenericGF.cs",
+      "GenericGFPoly.cs",
+      "ReedSolomonEncoder.cs"
+    ],
+    "notes": "Unmodified three-file subset; DWG framing in Ac21ReedSolomonZxing.cs; historical Ac21ReedSolomon.cs excluded from active projects"
+  }
+}

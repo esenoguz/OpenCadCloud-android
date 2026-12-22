@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework><OutputType>Library</OutputType>
+    <AssemblyName>cgmarkupcontainer</AssemblyName><PublishAot>true</PublishAot>
+    <RuntimeFrameworkVersion>10.0.14</RuntimeFrameworkVersion>
+    <NativeLib>Shared</NativeLib><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems><GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <InvariantGlobalization>true</InvariantGlobalization><Nullable>disable</Nullable>
+    <NoWarn>1591;0618;SYSLIB0051;SYSLIB0037;SYSLIB0001</NoWarn>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(QualifyAc21)' == 'true'">
+    <DefineConstants>$(DefineConstants);CG_AC21_QUALIFICATION</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <KnownILCompilerPack Update="Microsoft.DotNet.ILCompiler" ILCompilerPackVersion="10.0.14" />
+    <Compile Include="annotations/AnnotationUpgrade.cs" />
+    <Compile Include="drafting/DraftEditPolicy.cs" />
+    <Compile Include="drafting/DraftListing.cs" />
+    <Compile Include="drafting/DraftUpdate.cs" />
+    <Compile Include="drafting/DraftCandidate.cs" />
+    <Compile Include="drafting/DraftDimensionUpdate.cs" />
+    <Compile Include="drafting/DraftRequest.cs" />
+    <Compile Include="drafting/DraftAddition.cs" />
+    <Compile Include="drafting/DraftGeometry.cs" />
+    <Compile Include="drafting/DraftDimension.cs" />
+    <Compile Include="annotations/AnnotationListing.cs" />
+    <Compile Include="annotations/AnnotationAddition.cs" />
+    <Compile Include="annotations/AnnotationGeometry.cs" />
+    <Compile Include="annotations/AnnotationIdentity.cs" />
+    <Compile Include="annotations/AnnotationEditPolicy.cs" />
+    <Compile Include="annotations/AnnotationUpdate.cs" />
+    <Compile Include="annotations/AnnotationDeletion.cs" />
+    <Compile Include="containers/SourceHandleReservation.cs" />
+    <Compile Include="containers/SourceRecordSnapshot.cs" />
+    <Compile Include="annotations/AnnotationCandidate.cs" />
+    <Compile Include="containers/ContainerWriter.cs" />
+    <Compile Include="containers/AnnotationContainer.cs" />
+    <Compile Include="jobs/ManagedAnnotationJob.cs" />
+    <Compile Include="containers/DonorEnvelope.cs" />
+    <Compile Include="containers/SelectedDonor.cs" />
+    <Compile Include="jobs/Exports.cs" />
+    <Compile Include="jobs/JobFiles.cs" />
+    <Compile Include="containers/ac21/Ac21*.cs" />
+    <Compile Include="containers/ac15/Ac15Container.cs" />
+    <Compile Include="containers/ac15/Ac15DeletionLinks.cs" />
+    <Compile Include="vendor/ACadSharp/**/*.cs" Exclude="vendor/ACadSharp/obj/**;vendor/ACadSharp/bin/**" />
+    <LinkerArg Include="-Wl,-z,max-page-size=16384" />
+  </ItemGroup>
+  <Import Project="vendor/CSUtilities/CSMath/CSMath.projitems" Label="Shared" />
+  <Import Project="vendor/CSUtilities/CSUtilities/CSUtilities.projitems" Label="Shared" />
+  <ItemGroup>
+    <Compile Remove="containers/ac21/Ac21ReedSolomon.cs" />
+    <Compile Include="vendor/ZXing.ReedSolomon/*.cs" />
+  </ItemGroup>
+</Project>

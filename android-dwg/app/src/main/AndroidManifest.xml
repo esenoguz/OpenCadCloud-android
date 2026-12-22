@@ -1,0 +1,80 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<uses-permission android:name="android.permission.INTERNET"/>
+<uses-permission android:name="android.permission.CAMERA"/>
+<uses-feature android:name="android.hardware.camera" android:required="false"/>
+<uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+<uses-feature android:name="android.hardware.vulkan.version" android:version="0x00401000" android:required="true"/>
+<application android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="${appLabel}" android:theme="@style/AppLaunchTheme" android:allowBackup="false" android:supportsRtl="true">
+<activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:resizeableActivity="true" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden">
+<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+<intent-filter android:label="OpenCadCloud – DWG Viewer">
+    <action android:name="android.intent.action.VIEW"/>
+    <category android:name="android.intent.category.DEFAULT"/>
+    <data android:mimeType="image/vnd.dwg"/>
+    <data android:mimeType="application/acad"/>
+    <data android:mimeType="application/x-acad"/>
+    <data android:mimeType="application/x-dwg"/>
+    <data android:mimeType="application/dwg"/>
+    <data android:mimeType="application/autocad"/>
+    <data android:mimeType="application/x-autocad"/>
+    <data android:mimeType="application/vnd.dwg"/>
+    <data android:mimeType="application/vnd.autocad"/>
+    <data android:mimeType="image/x-dwg"/>
+    <data android:mimeType="image/dwg"/>
+    <data android:mimeType="drawing/dwg"/>
+    <data android:mimeType="application/x-autocad-dwg"/>
+</intent-filter>
+<intent-filter android:label="OpenCadCloud – DWG Viewer">
+    <action android:name="android.intent.action.SEND"/>
+    <category android:name="android.intent.category.DEFAULT"/>
+    <data android:mimeType="image/vnd.dwg"/>
+    <data android:mimeType="application/acad"/>
+    <data android:mimeType="application/x-acad"/>
+    <data android:mimeType="application/x-dwg"/>
+    <data android:mimeType="application/dwg"/>
+    <data android:mimeType="application/autocad"/>
+    <data android:mimeType="application/x-autocad"/>
+    <data android:mimeType="application/vnd.dwg"/>
+    <data android:mimeType="application/vnd.autocad"/>
+    <data android:mimeType="image/x-dwg"/>
+    <data android:mimeType="image/dwg"/>
+    <data android:mimeType="drawing/dwg"/>
+    <data android:mimeType="application/x-autocad-dwg"/>
+</intent-filter>
+<!-- Missing or generic MIME: require a DWG path. -->
+<intent-filter android:label="OpenCadCloud – DWG Viewer">
+    <action android:name="android.intent.action.VIEW"/>
+    <category android:name="android.intent.category.DEFAULT"/>
+    <data android:scheme="content"/>
+    <data android:scheme="file"/>
+    <data android:host="*"/>
+    <data android:pathPattern=".*\\.dwg"/>
+    <data android:pathSuffix=".dwg"/>
+    <data android:pathPattern=".*\\.DWG"/>
+    <data android:pathSuffix=".DWG"/>
+    <data android:pathPattern=".*\\.Dwg"/>
+    <data android:pathSuffix=".Dwg"/>
+</intent-filter>
+<intent-filter android:label="OpenCadCloud – DWG Viewer">
+    <action android:name="android.intent.action.VIEW"/>
+    <category android:name="android.intent.category.DEFAULT"/>
+    <data android:scheme="content"/>
+    <data android:scheme="file"/>
+    <data android:host="*"/>
+    <data android:pathPattern=".*\\.dwg"/>
+    <data android:pathSuffix=".dwg"/>
+    <data android:pathPattern=".*\\.DWG"/>
+    <data android:pathSuffix=".DWG"/>
+    <data android:pathPattern=".*\\.Dwg"/>
+    <data android:pathSuffix=".Dwg"/>
+    <data android:mimeType="application/octet-stream"/>
+</intent-filter>
+</activity>
+<provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.files" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/share_paths"/></provider>
+<service android:name=".DecodeService" android:process=":dwg" android:isolatedProcess="true" android:exported="false"/>
+<service android:name=".MarkupService" android:process=":markup" android:isolatedProcess="true" android:exported="false"/>
+<provider android:name=".DrawingDocumentsProvider" android:authorities="${applicationId}.documents" android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS"><intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER"/></intent-filter></provider>
+<service android:name=".DrawingSyncService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false"/>
+</application></manifest>

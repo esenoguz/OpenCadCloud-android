@@ -1,0 +1,24 @@
+{
+  "repository": "https://github.com/micjahn/ZXing.Net",
+  "commit": "e701eec9ab19807a0f5b671ce632db659f8a3a13",
+  "license": "Apache-2.0",
+  "modifications": "None; upstream files copied byte-for-byte",
+  "files": [
+    {
+      "name": "COPYING",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "name": "GenericGF.cs",
+      "sha256": "d09af238ba9cf32b34af7a0cbf43efd2f3b87b3abbada0d3da3b47c4d15e7f78"
+    },
+    {
+      "name": "GenericGFPoly.cs",
+      "sha256": "601bf1fa345800707a488dbd15e72340a5692d3187ae6d6491450b18b00a7dd5"
+    },
+    {
+      "name": "ReedSolomonEncoder.cs",
+      "sha256": "cc250fc372a9875604e9bfb5b00842f9cd9ed996184ebdec6144d8fa8699f8f1"
+    }
+  ]
+}
