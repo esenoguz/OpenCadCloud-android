@@ -10,7 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 app/src/test/cpp/run_portable.py
+      # The Android hatch reference uses libc++ ordering for coincident edges.
+      - run: sudo apt-get update -qq && sudo apt-get install -y libc++-dev libc++abi-dev
+      - run: python3 app/src/test/cpp/run_portable.py --compiler clang++ --libcxx
   unit:
     runs-on: ubuntu-latest
     steps:
@@ -22,5 +24,5 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - run: sdkmanager "platforms;android-36" "ndk;27.2.12479018" "cmake;3.22.1"
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;27.2.12479018" "cmake;3.22.1"'
       - run: gradle :app:testReleaseUnitTest -Pandroid.injected.build.abi=arm64-v8a

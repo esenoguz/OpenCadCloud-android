@@ -12,7 +12,7 @@ The service address is https://opencadcloud.com. Use a controlled test account a
 
 ## Verification
 
-From `android-dwg`, run `gradle :app:testReleaseUnitTest` with JDK 17 and the Android SDK. Run `python app/src/test/cpp/run_portable.py` with a C++17 compiler. Pass a test name after the script to run a single check. Use `--compiler` to select a compiler.
+From `android-dwg`, run `gradle :app:testReleaseUnitTest` with JDK 17 and the Android SDK. Run `python app/src/test/cpp/run_portable.py` with a C++17 compiler. On Linux use `--compiler clang++ --libcxx` with libc++ and libc++abi development headers to match the Android hatch reference. Pass a test name after the script to run a single check. Use `--compiler` to select a compiler.
 
 Run `gradle :app:verifyDebugWriterApks` on the writer build host. For device checks, build the debug application and its test APK with `gradle :app:assembleDebug :app:assembleDebugAndroidTest`. Install both on an isolated test device with Vulkan support. Use `adb shell pm list instrumentation` to identify the installed component and run `adb shell am instrument -w <component>`. Check the output for PASS, including the expected fixture names when testing writers.
 

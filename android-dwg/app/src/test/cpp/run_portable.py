@@ -8,7 +8,7 @@ import tempfile
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[3]
 PORTABLE = (
-    "batch_packet",
+    "batch_packet", "clip_depth", "insert_boundary", "inverted_boundary",
     "direct_sections",
     "ordered_materials",
     "dimension_batches",
@@ -23,11 +23,14 @@ PORTABLE = (
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=os.environ.get("CXX", "c++"))
+    parser.add_argument("--libcxx", action="store_true", help="Use the Android reference C++ standard library with Clang")
     parser.add_argument("names", nargs="*")
     args = parser.parse_args()
     compiler = [args.compiler]
     if Path(args.compiler).stem == "zig":
         compiler.append("c++")
+    if args.libcxx:
+        compiler.append("-stdlib=libc++")
     for name in args.names or PORTABLE:
         if name not in PORTABLE:
             parser.error(f"Unknown portable test {name}")
