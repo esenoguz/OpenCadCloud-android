@@ -67,10 +67,20 @@ inline int build(const uint8_t* data,int count,const float* m,double* output){
  return used;
 }
 
+struct Visibility {
+ const uint8_t* bytes;
+ uint32_t count;
+ bool accepts(const uint8_t* vertex) const {
+  // Palette index is RGB in display order. The following byte contains flags.
+  const uint32_t id=(uint32_t(vertex[8])<<16)|(uint32_t(vertex[9])<<8)|vertex[10];
+  return id<count && bytes[id]!=0;
+ }
+};
+
 // Single bounded leaf. Return intersecting line candidates in input order.
 // Caller owns the priority queue and breaks distance ties as before.
 inline int scan(const uint8_t* data,int count,const float* m,double px,double py,
-                double max2,bool modelOnly,double* out){
+                double max2,bool modelOnly,double* out,Visibility visibility={}){
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
@@ -80,6 +90,7 @@ inline int scan(const uint8_t* data,int count,const float* m,double px,double py
   const auto* a=data+i*12;
   const int flag=a[11]&6;
   if(flag==4 || (modelOnly && flag==2))continue;
+  if(visibility.bytes && (!visibility.accepts(a) || !visibility.accepts(a+12)))continue;
   float p[2],q[2];
   std::memcpy(p,a,8);std::memcpy(q,a+12,8);
   const double x=m[0]*double(p[0])+m[3]*double(p[1])+m[6];
@@ -125,7 +136,8 @@ inline void offer(Hit* heap,int& size,Hit hit){
 }
 
 inline int collect(const uint8_t* data,int count,const float* m,const double* rows,int n,
-                   double x,double y,double radius,double guard,bool modelOnly,Hit* heap,int size){
+                   double x,double y,double radius,double guard,bool modelOnly,Hit* heap,int size,
+                   Visibility visibility={}){
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
@@ -139,7 +151,7 @@ inline int collect(const uint8_t* data,int count,const float* m,const double* ro
   if(first%chunk || first!=row[4])return -1;
   double batch[chunk*3];
   int matches=scan(data+first*12,std::min(count-first,chunk),m,x,y,
-                   size==limit?heap[0].v[0]:radius*radius,modelOnly,batch);
+                   size==limit?heap[0].v[0]:radius*radius,modelOnly,batch,visibility);
   if(matches<0)return -1;
   for(int j=0;j<matches;j++){
    Hit h;

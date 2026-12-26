@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -73,6 +74,8 @@ internal fun PocketUi(
     loaded: Boolean,
     draftBinding: DraftBinding?,
     recentFiles: List<LocalDrawing>,
+    accuracy: DrawingAccuracy,
+    onRefreshLibrary: () -> Unit,
     onClearRecent: () -> Unit,
     savedFiles: List<LocalDrawing>,
     saving: Boolean,
@@ -80,6 +83,11 @@ internal fun PocketUi(
     onMessageConsumed: () -> Unit,
     onFileInfo: ((Result<List<Pair<String, String>>>) -> Unit) -> Unit,
     onSaveLocal: () -> Unit,
+    layers: List<DwgLayer>,
+    visibility: LayerVisibility,
+    onLayers: (LayerVisibility) -> Unit,
+    onLayerPanelOpen: () -> Unit,
+    onLayerPreview: (LayerVisibility) -> Unit,
     onQueueCloud: (CloudDestination?, (Result<Unit>) -> Unit) -> Unit,
     onCloudDestination: ((Result<CloudDestination?>) -> Unit) -> Unit,
     onShareLocal: () -> Unit,
@@ -94,7 +102,8 @@ internal fun PocketUi(
     onReport: () -> Unit,
     onCloudOpen: (android.net.Uri, String) -> Unit,
     onCoordinateList: ((Result<List<CoordinateTable>>) -> Unit) -> Unit,
-    onPenSave: (DraftBinding, List<PenStroke>, (String?) -> Unit) -> Unit,
+    onPenList: (DraftBinding, (Result<List<SavedPen>>) -> Unit) -> Unit,
+    onPenSave: (DraftBinding, PenEdits, List<SavedPen>, (String?) -> Unit) -> Unit,
     onCoordinateSave: (CoordinateTable, (String?) -> Unit) -> Unit,
     onDraftSave: (DraftCommand, (String?) -> Unit) -> Unit,
     onDraftList: ((Result<List<DraftEntry>>) -> Unit) -> Unit,
@@ -198,18 +207,16 @@ internal fun PocketUi(
             confirmButton = { TextButton(onClick = { uploadError = null }) { Text(ui("Tamam")) } },
         )
     }
+    DrawingRecoveryPrompt(onRecovered = onRefreshLibrary, account = gateway.client?.accountId)
     LaunchedEffect(gateway) { gateway.restore() }
     var pinLink by remember(draftBinding,gateway.client) { mutableStateOf(emptyMap<String,String>()) }
-    LaunchedEffect(loaded, draftBinding, gateway.client) {
+    LaunchedEffect(loaded, draftBinding, gateway.client, gateway.projects) {
         val sync = DrawingSync(context.applicationContext)
-        var revision = -1L
-        while (true) {
-            val index = sync.linkRevision()
-            if (loaded && draftBinding != null && revision != index) {
+        DrawingSync.linkChanges.collectLatest {
+            if (loaded && draftBinding != null) {
                 pinLink = withContext(Dispatchers.IO) {
                     sync.recordBinding(android.net.Uri.parse(draftBinding.uri),draftBinding.revision)
                 }
-                revision = index
             }
             val destination =
                 if (loaded && draftBinding != null)
@@ -227,7 +234,6 @@ internal fun PocketUi(
             if (gateway.drawingProject?.id != project?.id) {
                 gateway.bindDrawingProject(project)
             }
-            delay(1500)
         }
     }
 
@@ -250,14 +256,38 @@ internal fun PocketUi(
 
     var message by remember { mutableStateOf("") }
     var tool by rememberSaveable { mutableStateOf("") }
-    var drawingColor by rememberSaveable { mutableIntStateOf(1) }
+    val hiddenLayers = remember(layers, visibility) {
+        layers.filterNot(visibility::visible).map { it.name.lowercase() }.toSet()
+    }
+    if (tool == "layers" && page == "viewer" && loaded && !busy) {
+        LaunchedEffect(viewerRequest) { onLayerPanelOpen() }
+        LayerDialog(layers, visibility, { tool = "" }, onLayerPreview) {
+            tool = ""
+            onLayers(it)
+        }
+    }
+    val pen = remember(context) { PenPreferences(context) }
     var editTable by remember(viewerRequest) { mutableStateOf<CoordinateTable?>(null) }
     var tableCache by remember(draftBinding) { mutableStateOf<List<CoordinateTable>?>(null) }
     fun tables(done: (List<CoordinateTable>) -> Unit) {
+        if ("opencadcloud-coordinate" in hiddenLayers) {
+            done(emptyList())
+            return
+        }
         tableCache?.let { done(it); return }
         onCoordinateList { result ->
             result.onSuccess { tableCache = it; done(it) }
                 .onFailure { message = it.message.orEmpty() }
+        }
+    }
+    fun visibleMarkups(done: (Result<List<MarkupEntry>>) -> Unit) {
+        onMarkupList { result ->
+            done(result.map { entries ->
+                entries.filter { entry ->
+                    val layer = if (entry.mtext) "opencadcloud-text" else "opencadcloud-markup"
+                    layer !in hiddenLayers
+                }
+            })
         }
     }
     LaunchedEffect(tool) { if (tool != "coordinates") editTable = null }
@@ -346,6 +376,10 @@ internal fun PocketUi(
     var editingRecordId by rememberSaveable { mutableStateOf<String?>(null) }
     var recordSaving by remember { mutableStateOf(false) }
     var recordError by remember { mutableStateOf("") }
+    // A Wi-Fi-only sync preference does not make a mobile data connection offline.
+    val network by remember(context) { SyncNetworkPolicy.observe(context, manual = true) }
+        .collectAsState(initial = false to SyncNetworkPolicy.allows(context, manual = true))
+    val connected = network.second
     val trackingSpace = gateway.drawingProject?.id ?: "personal"
     var serverRecords by
         remember(gateway.client, gateway.drawingProject?.id) {
@@ -364,8 +398,12 @@ internal fun PocketUi(
                     (it.project.isBlank() && it.fields["_drawing"] == draftBinding?.uri))
         }
     val records = RecordWorkflow.merge(localRecords, serverRecords, serverRecordsLoaded)
-    LaunchedEffect(page, gateway.client, gateway.drawingProject?.id, syncedRecordSnapshot) {
+    LaunchedEffect(page, gateway.client, gateway.drawingProject?.id, syncedRecordSnapshot, connected) {
         if (page == "issues" || page == "tasks") {
+            if (!connected) {
+                recordError = ""
+                return@LaunchedEffect
+            }
             val client = gateway.client
             if (client != null) {
                 try {
@@ -374,6 +412,8 @@ internal fun PocketUi(
                     val rows = withContext(Dispatchers.IO) { client.listRecords(kind, trackingSpace) }
                     serverRecords = serverRecords.filter { it.kind != kind } + rows
                     serverRecordsLoaded = true
+                } catch (_: java.net.UnknownHostException) {
+                    recordError = ui("Sunucu bulunamadı. Adresi ve bağlantını kontrol et.")
                 } catch (e: Exception) {
                     recordError = e.message.orEmpty()
                 }
@@ -409,7 +449,7 @@ internal fun PocketUi(
         identity = currentIdentity,
         page = page,
         draftKind = draftKind,
-        draftFor = ::draftFor,
+        recordDraft = recordDraft,
         attachmentCount = attachmentCount,
         attachmentLimit = attachmentChoices?.attachmentCount ?: 10,
         onMessage = { message = it },
@@ -503,7 +543,7 @@ internal fun PocketUi(
         val binding = draftBinding
         if (!loaded || binding == null ||
             (binding.uri != target.uri && binding.revision != target.hash)) {
-            message = photoLabel("İlgili çizim açılamadı.","Unable to open drawing.")
+            message = ui("İlgili çizim açılamadı.")
         } else {
             val t = view.transform
             val pose = pinPose(target,binding.frame,t)
@@ -582,10 +622,7 @@ internal fun PocketUi(
             onDismissRequest = { askToUpload = false },
             title = { Text(ui("Buluta kaydet")) },
             text = {
-                Text(photoLabel(
-                    "Kaydı oluşturmadan önce dosyayı buluta kaydedin. Çevrimdışıysanız bağlantı geldiğinde yüklenecek.",
-                    "Save the drawing to the cloud first. If offline, it will upload when you reconnect.",
-                ))
+                Text(ui("Kaydı oluşturmadan önce dosyayı buluta kaydedin. Çevrimdışıysanız bağlantı geldiğinde yüklenecek."))
             },
             confirmButton = {
                 TextButton(enabled = !pinUploadBusy, onClick = {
@@ -674,11 +711,16 @@ internal fun PocketUi(
                         DrawingLibraryPanel()
                 }
             }
-            if (loaded && !busy && draftBinding != null && page == "viewer") {
+            // The same DWG stays on screen during a quiet rebuild. Keep the pin data and
+            // thumbnails mounted, but disable hit testing until the new frame is ready.
+            if (loaded && (!busy || quietReload) && draftBinding != null && page == "viewer") {
                 viewer?.let { view ->
+                    val canTapPins = !busy && !saving && pinPreview == null
+                    val layerMenu = tool == "fileActions" || tool == "layers"
                     gateway.client?.let { client ->
                         DrawingMarkers(view, draftBinding, pinLink, client, allRecords,
-                            visitRecord?.takeIf { marker != null }, tool.isEmpty() && !saving && pinPreview == null
+                            visitRecord?.takeIf { marker != null }, tool.isEmpty() && canTapPins,
+                            showIssues = visibility.issues, showTasks = visibility.tasks
                         ) { pin ->
                             tabsExpanded = false
                             val t = view.transform
@@ -690,7 +732,20 @@ internal fun PocketUi(
                             pinPreview = pin.record
                         }
                     }
-                    if (tool.isEmpty()) marker?.let { RecordMarker(view,it,::returnToRecord) }
+                    val showMarker = if (visitRecord?.kind == "Görev") visibility.tasks else visibility.issues
+                    if (tool.isEmpty() && showMarker) marker?.let { RecordMarker(view,it,::returnToRecord) }
+                    val photoAccount = gateway.client?.let { it.base + "/" + it.accountId }.orEmpty()
+                    key(photoAccount, draftBinding.uri) {
+                        DrawingPhotos(
+                            view, draftBinding, photoAccount, gateway.client, gateway.projects,
+                            pinLink["_project"], placing = tool == "photos",
+                            visible = (tool.isEmpty() || tool == "photos" || layerMenu) && !saving && pinPreview == null,
+                            pinsInteractive = canTapPins && !layerMenu,
+                            close = { tool = "drawMenu" },
+                            finish = { tool = "" },
+                            showPins = visibility.photos,
+                        )
+                    }
                 }
             }
             val draftTool = when (tool) {
@@ -720,12 +775,16 @@ internal fun PocketUi(
                     )
                 }
             if (route == "viewer" && loaded && tool.isEmpty())
-                viewer?.let { MarkupTextEdit(it, draftBinding, saving || busy, onMarkupList, onMarkupChange) }
+                viewer?.let { MarkupTextEdit(it, draftBinding, saving || busy, ::visibleMarkups, onMarkupChange) }
             if (page == "viewer" && tool == "pen")
                 viewer?.let { view ->
-                    val source = remember(view, viewerRequest) { draftBinding }
+                    // Saving publishes the hash before the new frame and pen handles are ready.
+                    // Keep the old overlay until the refreshed drawing is presented.
+                    val presented = remember(view, viewerRequest) { mutableStateOf(draftBinding) }
+                    val source = if (saving || busy) presented.value else draftBinding
+                    SideEffect { presented.value = source }
                     if (source != null) PenOverlay(view, source, saving || busy,
-                        { tool = "drawMenu" }, onPenSave, drawingColor, { drawingColor = it })
+                        { tool = "drawMenu" }, onPenList, onPenSave, pen)
                 }
             if (page == "viewer" && tool in listOf("cloudMarkup", "mtext"))
                 viewer?.let { view ->
@@ -738,15 +797,15 @@ internal fun PocketUi(
                             onMarkupClose()
                         },
                         onMarkupSave,
-                        onMarkupList,
+                        ::visibleMarkups,
                         onMarkupChange,
                         onUploadCloud,
                         onMarkupBatchSave,
                         { pendingShareSave = it },
                         client = gateway.client,
                         mtext = tool == "mtext",
-                        initialColor = drawingColor,
-                        onColorSelected = { drawingColor = it },
+                        initialColor = pen.color,
+                        onColorSelected = pen::selectColor,
                         filename = filename,
                     )
                 }
@@ -770,22 +829,10 @@ internal fun PocketUi(
                         drawPath(p, Accent, style = Stroke(2.dp.toPx()))
                     }
                 }
-                Text(
-                    if (tool == "pin") ui("Konum için çizime dokun")
-                    else if (tool == "measure") ui("İki nokta seç · Ölçüm tasarım demosu")
-                    else ui("Köşeleri seç ve onayla · Tasarım demosu"),
-                    color = Accent,
-                    fontSize = 12.sp,
-                    modifier =
-                        Modifier.align(Alignment.BottomCenter)
-                            .padding(bottom = 86.dp)
-                            .background(Base.copy(alpha = .9f), Pill)
-                            .padding(12.dp),
-                )
             }
             if (page == "viewer" && tool.isEmpty() && loaded && !busy && !saving) viewer?.let { view ->
-                DisposableEffect(view, draftBinding) {
-                    view.onTableDoubleTap = { x, y ->
+                DisposableEffect(view, draftBinding, hiddenLayers) {
+                    view.onTableDoubleTap = if ("opencadcloud-coordinate" in hiddenLayers) null else { x, y ->
                         val t = view.transform
                         val at = t.model(x, y)
                         tables { list ->
@@ -853,6 +900,12 @@ internal fun PocketUi(
                         )
                 ) {
                     if (cloudTab) LibraryHeader(LibraryTab.CLOUD, ::selectLibraryTab)
+                    val showOffline = !connected && panelPage in listOf(
+                        "hub", "cloud", "connect", "sync-flow", "issues", "tasks", "notes", "detail", "new"
+                    )
+                    val cloudActions = panelPage == "cloud" && gateway.user.isNotEmpty()
+                    val priority = panelPage == "new" && draftKind != "Not"
+                    val report = panelPage == "hub" && loaded && accuracy.hasWarnings
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             when (panelPage) {
@@ -879,44 +932,17 @@ internal fun PocketUi(
                             letterSpacing = (-.7).sp,
                             modifier = Modifier.weight(1f),
                         )
-                        if (page == "new" && draftKind != "Not") PriorityField(recordDraft)
-                        if (page == "cloud" && gateway.user.isNotEmpty())
-                            Row {
-                                TextButton(
-                                    onClick = { projectPicker = true },
-                                    enabled = !gateway.busy,
-                                ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Glyph("building", Accent)
-                                        Text(ui("Proje"), fontSize = 11.sp)
-                                    }
-                                }
-                                TextButton(
-                                    onClick = { gateway.offlineAction() },
-                                    enabled = !gateway.busy,
-                                ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Glyph(
-                                            if (gateway.offlineSelection) "check" else "download",
-                                            Accent,
-                                        )
-                                        Text(
-                                            if (gateway.offlineSelection) ui("Tamam")
-                                            else ui("Çevrimdışı yap"),
-                                            fontSize = 11.sp,
-                                        )
-                                    }
-                                }
-                                TextButton(
-                                    onClick = { gateway.refresh() },
-                                    enabled = !gateway.busy,
-                                ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Glyph("refresh", Accent)
-                                        Text(ui("Yenile"), fontSize = 11.sp)
-                                    }
-                                }
-                            }
+                        if (showOffline) OfflineBadge()
+                        else if (report) TextButton(onClick = onReport) { Text(ui("Çizim doğruluğu")) }
+                        else if (priority) PriorityField(recordDraft)
+                        else if (cloudActions) CloudHeaderActions(gateway, onProjects = { projectPicker = true })
+                    }
+                    if (showOffline && (cloudActions || priority || report)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            if (report) TextButton(onClick = onReport) { Text(ui("Çizim doğruluğu")) }
+                            else if (priority) PriorityField(recordDraft)
+                            else CloudHeaderActions(gateway, onProjects = { projectPicker = true })
+                        }
                     }
                     if (page == "connect" && gateway.user.isEmpty())
                         Text(
@@ -937,7 +963,7 @@ internal fun PocketUi(
                                     Spacer(Modifier.width(12.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(
-                                            gateway.user.ifEmpty { ui("Çalışma alanın") },
+                                            gateway.user.ifBlank { ui("Çalışma alanın") },
                                             fontWeight = FontWeight.Medium,
                                         )
                                         Text(
@@ -999,99 +1025,14 @@ internal fun PocketUi(
                         "sync-flow" -> {
                             SyncFlowPage(gateway.client)
                         }
-                        "settings" -> {
-                            LanguagePreference()
-                            val prefs = remember(context) { coordinatePrefs(context) }
-                            var showZ by remember { mutableStateOf(prefs.getBoolean("showZ", false)) }
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text(photoLabel("Koordinat listesinde Z’yi göster", "Show Z in coordinate list"), Modifier.weight(1f))
-                                Switch(checked = showZ, onCheckedChange = {
-                                    showZ = it
-                                    prefs.edit().putBoolean("showZ", it).apply()
-                                })
-                            }
-                            val tr = AppLanguage.code == "tr"
-                            var showDefaults by remember { mutableStateOf(false) }
-                            val title = if (tr) "Varsayılan DWG görüntüleyici" else "Default DWG viewer"
-                            Entry(title, if (tr) "Birlikte aç ayarları" else "How to use Open with", "file") {
-                                showDefaults = true
-                            }
-                            if (showDefaults) AlertDialog(
-                                onDismissRequest = { showDefaults = false },
-                                title = { Text(title) },
-                                text = {
-                                    val app = context.applicationInfo.loadLabel(context.packageManager)
-                                    Text(if (tr)
-                                        "Dosyalar uygulamasında bir DWG açın. Birlikte aç ekranında $app seçeneğine, ardından varsa Her zaman düğmesine dokunun.\n\nBaşka bir uygulama otomatik açılıyorsa Android Ayarları → Uygulamalar bölümünde o uygulamanın varsayılanlarını temizleyin. Bazı uygulamalar her seferinde seçim ister."
-                                    else
-                                        "Open a DWG in Files. Choose $app and tap Always if offered.\n\nIf another app opens automatically, clear its defaults in Android Settings → Apps. Some apps ask you to choose every time.")
-                                },
-                                confirmButton = {
-                                    TextButton(onClick = { showDefaults = false }) { Text(ui("Tamam")) }
-                                },
-                            )
-                            val markupOptions = remember {
-                                context.getSharedPreferences(
-                                    "markup-options",
-                                    android.content.Context.MODE_PRIVATE,
-                                )
-                            }
-                            var instantMarkup by remember {
-                                mutableStateOf(markupOptions.getBoolean("automatic-save", false))
-                            }
-                            Entry(ui("Arka plan"), ui("Çizim arka plan rengi"), "palette") {
-                                backgroundDialog = true
-                            }
-                            Entry(
-                                ui("Son açılanları temizle"),
-                                if (recentFiles.isEmpty()) ui("Son açılanlar listesi boş")
-                                else ui("{{p0}} dosya · DWG dosyaları silinmez", recentFiles.size),
-                                "trash",
-                            ) {
-                                onClearRecent()
-                            }
-                            Row(
-                                Modifier.padding(vertical = 20.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        ui("Sadece Wi-Fi bağlanınca senkronize et"),
-                                        fontSize = 15.sp,
-                                    )
-                                    Text(
-                                        ui(
-                                            "Wi-Fi’da otomatik eşitlenir. Bu seçenek mobil veri kullanımını engeller."
-                                        ),
-                                        fontSize = 12.sp,
-                                        color = Muted,
-                                    )
-                                }
-                                Switch(
-                                    checked = wifiOnly,
-                                    onCheckedChange = {
-                                        wifiOnly = it
-                                        SyncNetworkPolicy.setWifiOnly(context, it)
-                                    },
-                                )
-                            }
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(ui("Markupları anlık kaydet"), Modifier.weight(1f))
-                                Switch(
-                                    checked = instantMarkup,
-                                    onCheckedChange = {
-                                        instantMarkup = it
-                                        markupOptions
-                                            .edit()
-                                            .putBoolean("automatic-save", it)
-                                            .apply()
-                                    },
-                                )
-                            }
-                        }
+                        "settings" -> DrawingSettings(
+                            recentCount = recentFiles.size,
+                            idle = !busy && !saving && !loaded,
+                            wifiOnly = wifiOnly,
+                            onWifiOnly = { wifiOnly = it },
+                            onBackground = { backgroundDialog = true },
+                            onClearRecent = onClearRecent,
+                        )
                         "connect" -> {
                             GatewayLogin(gateway, showBrand = !cloudTab) {
                                 if (route != "trackingLogin" && route == basePage) {
@@ -1145,7 +1086,7 @@ internal fun PocketUi(
                                     if (name == null) record
                                     else record.copy(fields = fields + ("_drawingName" to name))
                                 }
-                                RecordDetails(details, gateway.client, outbox, draftBinding, ::visitPin)
+                                RecordDetails(details, gateway.client, outbox, draftBinding, ::visitPin, connected)
                                 if (
                                     record.remote.isEmpty() &&
                                         record.phase !in listOf("sending", "uncertain")
@@ -1261,8 +1202,8 @@ internal fun PocketUi(
                                             Spacer(Modifier.width(12.dp))
                                             Column(Modifier.weight(1f)) {
                                                 Text(
-                                                    ui("Foto / dosya ekle") +
-                                                        (attachmentChoices?.attachmentCount?.let { " · $attachmentCount / $it" } ?: ""),
+                                                    ui("Foto / dosya ekle") + " · $attachmentCount" +
+                                                        (attachmentChoices?.attachmentCount?.let { " / $it" } ?: ""),
                                                     fontWeight = FontWeight.Medium,
                                                 )
                                                 Text(
@@ -1331,7 +1272,6 @@ internal fun PocketUi(
                     }
                 }
             if (page == "viewer" && tool == "drawMenu" && loaded) {
-                DrawingPalette(drawingColor, !busy && !saving) { drawingColor = it }
                 DrawingToolPanel(
                     Modifier.align(Alignment.BottomCenter),
                     enabled = draftBinding != null && !busy && !saving,
@@ -1348,8 +1288,8 @@ internal fun PocketUi(
                             onOpen()
                         }
                     },
-                    onEdit = {
-                        tool = "edit"
+                    onLayers = {
+                        tool = "layers"
                         points = emptyList()
                     },
                     onSave = { requestShare(onSaveLocal, false) },
@@ -1363,7 +1303,7 @@ internal fun PocketUi(
                     (tool == "measure" ||
                         tool == "coordinates" || tool == "area" ||
                         tool == "cloudMarkup" || tool == "mtext" || tool == "pen" || tool == "drawMenu" ||
-                        tool == "edit" || draftTool != null))
+                        tool == "edit" || tool == "photos" || draftTool != null))
             ) DockPanels(page, retainMenu, { route == "hub" }) { dockPage ->
                 Glass(
                     Modifier.align(Alignment.BottomCenter)
@@ -1375,7 +1315,7 @@ internal fun PocketUi(
                         when {
                             tool == "pin" -> 3
                             dockPage == "viewer" -> if (loaded || switchingTab) 6 else if (showFolderAction) 4 else 3
-                            dockPage == "new" -> 3
+                            dockPage in listOf("new", "issues", "tasks", "notes") -> 3
                             dockPage == "files" -> if (insideFolder) 2 else if (showFolderAction) 4 else 3
                             dockPage == "cloud" -> 3
                             else -> 2
@@ -1410,10 +1350,6 @@ internal fun PocketUi(
                                             openPinnedRecord()
                                         }
                                     } else if (points.size >= 2) {
-                                        message =
-                                            ui(
-                                                "Seçim tamamlandı. Gerçek DWG ölçü birimleri henüz bağlanmadı."
-                                            )
                                         tool = ""
                                         points = emptyList()
                                     }
@@ -1437,6 +1373,10 @@ internal fun PocketUi(
                                         scope.launch {
                                             try {
                                                 outbox.save(kind, fields, owner, editingRecordId)
+                                                if (kind != "Not") {
+                                                    // A failed wake-up must not turn a durable save into a second draft.
+                                                    runCatching { DrawingSync.schedule(context.applicationContext) }
+                                                }
                                                 recordDraft.clear()
                                                 editingRecordId = null
                                                 tool = ""
@@ -1490,7 +1430,7 @@ internal fun PocketUi(
                                 if (loaded || switchingTab)
                                     DockButton(
                                         "edit",
-                                        photoLabel("Çiz", "Draw"),
+                                        ui("Çizim"),
                                         tool == "drawMenu",
                                         modifier = Modifier.weight(1f),
                                         enabled = loaded && !busy && !saving,
@@ -1525,26 +1465,24 @@ internal fun PocketUi(
                                 }
                             }
                             dockPage in listOf("issues", "tasks", "notes") -> {
-                                DockButton("back", ui("Geri")) { back() }
+                                DockButton("back", ui("Geri"), modifier = Modifier.weight(1f)) { back() }
                                 val kind =
                                     if (dockPage == "tasks") "Görev"
                                     else if (dockPage == "issues") "Issue" else "Not"
-                                TextButton(
-                                    onClick = {
-                                        draftKind = kind
-                                        editingRecordId = null
-                                        points = emptyList()
-                                        if (kind == "Not") navigate("new")
-                                        else if (!loaded) back()
-                                        else openTracking(kind)
-                                    }
+                                DockButton(
+                                    if (kind == "Görev") "tasks" else "pin",
+                                    ui("{{p0}} oluştur", ui(kind)),
+                                    selected = true,
+                                    modifier = Modifier.weight(1f),
                                 ) {
-                                    DockLabel(
-                                        if (kind == "Görev") "tasks" else "pin",
-                                        ui("{{p0}} oluştur", ui(kind)),
-                                    )
+                                    draftKind = kind
+                                    editingRecordId = null
+                                    points = emptyList()
+                                    if (kind == "Not") navigate("new")
+                                    else if (!loaded) back()
+                                    else openTracking(kind)
                                 }
-                                DockButton("menu", ui("Menü")) { navigate("hub") }
+                                DockButton("menu", ui("Menü"), modifier = Modifier.weight(1f)) { navigate("hub") }
                             }
                             dockPage == "files" -> {
                                 DockButton("back", ui("Geri"), modifier = Modifier.weight(1f)) {
@@ -1614,11 +1552,12 @@ internal fun PocketUi(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(ui(record.kind) + record.number.takeIf { it.isNotBlank() }?.let { " #$it" }.orEmpty(),
                                 Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                            if (!connected) OfflineBadge()
                             IconButton(onClick = { pinPreview = null }) { Glyph("close") }
                         }
                         HorizontalDivider()
                         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 12.dp)) {
-                            RecordDetails(record, gateway.client, outbox, draftBinding, null)
+                            RecordDetails(record, gateway.client, outbox, draftBinding, null, connected)
                         }
                     }
                 }
@@ -1631,6 +1570,47 @@ internal fun PocketUi(
                     if (busy) filename else gateway.openingName,
                     if (busy) uiMessage(status) else ui("Dosya indiriliyor…"),
                 )
+        }
+    }
+}
+
+@Composable
+private fun CloudHeaderActions(gateway: GatewayState, onProjects: () -> Unit) {
+    val Accent = MaterialTheme.colorScheme.primary
+    Row {
+        TextButton(
+            onClick = onProjects,
+            enabled = !gateway.busy,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Glyph("building", Accent)
+                Text(ui("Proje"), fontSize = 11.sp)
+            }
+        }
+        TextButton(
+            onClick = { gateway.offlineAction() },
+            enabled = !gateway.busy,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Glyph(
+                    if (gateway.offlineSelection) "check" else "download",
+                    Accent,
+                )
+                Text(
+                    if (gateway.offlineSelection) ui("Tamam")
+                    else ui("Çevrimdışı yap"),
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        TextButton(
+            onClick = { gateway.refresh() },
+            enabled = !gateway.busy,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Glyph("refresh", Accent)
+                Text(ui("Yenile"), fontSize = 11.sp)
+            }
         }
     }
 }

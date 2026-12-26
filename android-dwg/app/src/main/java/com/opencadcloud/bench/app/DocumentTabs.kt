@@ -27,17 +27,17 @@ import com.opencadcloud.bench.session.DocumentTabs
 internal fun DocumentChoice(current: String, next: String?, choose: (Boolean?) -> Unit) {
     AlertDialog(
         onDismissRequest = { choose(null) },
-        title = { Text(photoLabel("Çizimi aç", "Open drawing")) },
+        title = { Text(ui("Çizimi aç")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 next?.let { Text(it, maxLines=2, overflow=TextOverflow.Ellipsis, fontWeight=FontWeight.SemiBold) }
-                Text(photoLabel("Açık çizim", "Current drawing") + " · " + current,
+                Text(ui("Açık çizim") + " · " + current,
                     maxLines=2, overflow=TextOverflow.Ellipsis, style=MaterialTheme.typography.bodyMedium)
                 Button(onClick={ choose(true) }, modifier=Modifier.fillMaxWidth()) {
-                    Text(photoLabel("Sekmede aç", "Open in tab"))
+                    Text(ui("Sekmede aç"))
                 }
                 OutlinedButton(onClick={ choose(false) }, modifier=Modifier.fillMaxWidth()) {
-                    Text(photoLabel("Açık DWG’yi kapat", "Close current DWG"))
+                    Text(ui("Açık DWG’yi kapat"))
                 }
             }
         },
@@ -80,7 +80,7 @@ internal fun BoxScope.DocumentStrip(
     @Composable fun entry(tab: DocumentTab, compact: Boolean) {
         val active = tab.key == tabs.active
         val tint = documentInk(tab.tone, light)
-        val expandLabel = photoLabel("Açık çizimleri göster", "Show open drawings")
+        val expandLabel = ui("Açık çizimleri göster")
         Row(Modifier.fillMaxWidth().height(if (compact) 38.dp else rowHeight)
             .background(if (active) tint.copy(alpha=.12f) else Color.Transparent,
                 RoundedCornerShape(13.dp)), verticalAlignment=Alignment.CenterVertically) {

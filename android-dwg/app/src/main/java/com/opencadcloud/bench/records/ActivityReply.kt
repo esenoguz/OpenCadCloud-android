@@ -65,7 +65,7 @@ internal fun ActivityReply(
     fun add(name: String, uri: String) {
         val current = replyFiles(draft)
         if (current.size >= limit) {
-            onError(photoLabel("Ek sınırı: $limit", "Attachment limit: $limit"))
+            onError(ui("Ek sınırı: {{p0}}", limit))
             return
         }
         if (current.none { it.uri == uri })
@@ -91,7 +91,7 @@ internal fun ActivityReply(
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             for (uri in uris) {
                 if (replyFiles(draft).size >= limit) {
-                    onError(photoLabel("Ek sınırı: $limit", "Attachment limit: $limit"))
+                    onError(ui("Ek sınırı: {{p0}}", limit))
                     break
                 }
                 runCatching {
@@ -147,7 +147,7 @@ internal fun ActivityReply(
                     ) {
                         Glyph("attach")
                         Spacer(Modifier.width(8.dp))
-                        Text(photoLabel("Dosya veya fotoğraf seç", "Choose files or photos"))
+                        Text(ui("Dosya veya fotoğraf seç"))
                     }
                 }
             },
@@ -280,7 +280,7 @@ internal fun ActivityReply(
             Glyph("attach")
             Spacer(Modifier.width(6.dp))
             Text(
-                photoLabel("Dosya/fotoğraf ekle", "Add file/photo") +
+                ui("Dosya/fotoğraf ekle") +
                     if (files.isEmpty()) "" else " · ${files.size}/$limit"
             )
         }

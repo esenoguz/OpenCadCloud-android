@@ -1,6 +1,7 @@
 package com.opencadcloud.bench
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import org.json.JSONObject
@@ -11,11 +12,45 @@ internal class DraftJournal(context: Context, val binding: DraftBinding, slot: S
     private val app = context.applicationContext
     private var sizeWarningShown = false
     private val slotName = slot
-    private val preferences = context.applicationContext.getSharedPreferences("drawing-drafts", Context.MODE_PRIVATE)
-    private val key = MessageDigest.getInstance("SHA-256").digest((binding.uri + "\n" + slot).toByteArray())
-        .joinToString("") { "%02x".format(it) }
-    private var previous: String? = preferences.getString(key, null)
-    fun restore(): JSONObject? = DraftSession.restore(binding, previous, preferences.getString(key + ".commit", null))
+    // Updating one drawing must not rewrite every other drawing's journal. Read the old
+    // global file only when a slot or archived revision has not yet been migrated.
+    private fun digest(text: String) = MessageDigest.getInstance("SHA-256")
+        .digest(text.toByteArray()).digestHex()
+    private fun store(uri: String) =
+        app.getSharedPreferences("drawing-drafts-" + digest(uri), Context.MODE_PRIVATE)
+    private val preferences = store(binding.uri)
+    private val legacy by lazy { app.getSharedPreferences("drawing-drafts", Context.MODE_PRIVATE) }
+    private val key = digest(binding.uri + "\n" + slot)
+    private fun read(name: String) = preferences.getString(name, null) ?: legacy.getString(name, null)
+    private var previous: String? = read(key)
+
+    fun restore(): JSONObject? = DraftSession.recover(binding, previous, read("$key.commit")) {
+        read("$key.recovery.${binding.revision}")
+    }
+
+    // A pre-marker stroke is eligible only when the verified transaction for
+    // this URI and file revision contains the exact original world geometry.
+    fun committedPen(): List<PenStroke> = runCatching {
+        val commit = JSONObject(read("$key.commit") ?: return emptyList())
+        val original = JSONObject(previous ?: return emptyList())
+        if (slotName != "pen" || commit.getString("to") != binding.revision ||
+            commit.getString("from") != original.getString("revision") ||
+            original.getString("uri") != binding.uri) return emptyList()
+        val frame = original.getString("frame").drawingFrame() ?: return emptyList()
+        restorePen(commit.optJSONObject("clearCurrent")).map { stroke ->
+            stroke.copy(points = stroke.points.map {
+                MeasurePoint(frame[0] + it.x * frame[2], frame[1] + it.y * frame[2])
+            }, widths = stroke.widths?.map { it * frame[2] })
+        }
+    }.getOrDefault(emptyList())
+
+    private fun retainPrevious(editor: SharedPreferences.Editor): Boolean {
+        val raw = previous ?: return false
+        if (DraftSession.restore(binding, raw, read("$key.commit")) != null) return false
+        val revision = runCatching { JSONObject(raw).getString("revision") }.getOrDefault("unknown")
+        editor.putString("$key.recovery.$revision", raw)
+        return true
+    }
     // Called on the writer worker before publishing the verified DWG, covering a crash before UI acknowledgement.
     fun prepareCommit(nextRevision: String, submitted: List<MarkupDraft>) {
         val transaction = JSONObject().put("from", binding.revision).put("to", nextRevision)
@@ -24,8 +59,11 @@ internal class DraftJournal(context: Context, val binding: DraftBinding, slot: S
             "Taslak kurtarma kaydı yazılamadı; DWG değiştirilmedi."
         }
     }
-    fun prepareCurrentCommit(nextRevision: String, fields: List<String>) {
+    fun prepareCurrentCommit(nextRevision: String, mutation: DraftMutation, handle: Long) {
+        require(mutation.slot == slotName)
         val state = restore() ?: JSONObject()
+        val fields = mutation.consumedFields(handle, state.optJSONObject("command")?.optLong("handle"))
+        if (fields.isEmpty()) return prepareCommit(nextRevision, emptyList())
         val snapshot = JSONObject()
         fields.forEach { if (state.has(it)) snapshot.put(it, state.get(it)) }
         val transaction = JSONObject().put("from", binding.revision).put("to", nextRevision)
@@ -38,17 +76,19 @@ internal class DraftJournal(context: Context, val binding: DraftBinding, slot: S
         val editor = preferences.edit()
         // Fold the previous verified publication before replacing its acknowledgement.
         // Inactive tools may remain unopened across several saves of the same drawing.
-        restore()?.let { editor.putString(key, DraftSession.wrap(binding, it)) }
+        restore()?.let {
+            retainPrevious(editor)
+            editor.putString(key, DraftSession.wrap(binding, it))
+        }
         return editor.putString(key + ".commit", transaction.toString()).commit()
     }
     fun copyTo(uri: String) {
-        val target = MessageDigest.getInstance("SHA-256").digest((uri + "\n" + slotName).toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        val editor = preferences.edit()
-        preferences.getString(key, null)?.let { raw ->
+        val target = digest(uri + "\n" + slotName)
+        val editor = store(uri).edit()
+        read(key)?.let { raw ->
             editor.putString(target, JSONObject(raw).put("uri", uri).toString())
         }
-        preferences.getString(key + ".commit", null)?.let { editor.putString(target + ".commit", it) }
+        read("$key.commit")?.let { editor.putString("$target.commit", it) }
         check(editor.commit()) { "Taslak yeni kayıt konumuna aktarılamadı." }
     }
     fun write(state: JSONObject) {
@@ -61,11 +101,9 @@ internal class DraftJournal(context: Context, val binding: DraftBinding, slot: S
         }
         if (next == previous) return
         val editor = preferences.edit()
-        if (previous != null && restore() == null) {
-            // Retain incompatible drafts instead of silently replacing the only recovery copy.
-            val version = runCatching { JSONObject(previous!!).getString("revision") }.getOrDefault("unknown")
-            editor.putString("$key.recovery.$version", previous)
-            android.widget.Toast.makeText(app, ui("Dosya değiştiği için eski taslak uygulanmadı; kurtarma kopyası korundu."), android.widget.Toast.LENGTH_LONG).show()
+        if (retainPrevious(editor)) {
+            val message = ui("Eski taslak korundu. Aynı dosya sürümünü açtığınızda geri gelir.")
+            android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show()
         }
         previous = next
         editor.putString(key, next).apply()

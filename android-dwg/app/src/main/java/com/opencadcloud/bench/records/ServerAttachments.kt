@@ -18,6 +18,19 @@ internal fun isPhotoAttachment(item: JSONObject) =
         item.optString("name").substringAfterLast('.').lowercase() in
             setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
 
+// Only a matching upload receipt identifies a duplicate. Different files can share a name.
+internal fun linkedDocuments(items: JSONArray?, uploaded: Map<String, String>): Map<String, String> {
+    if (items == null || uploaded.isEmpty()) return emptyMap()
+    val ids = (0 until items.length()).mapNotNull { index ->
+        val item = items.optJSONObject(index) ?: return@mapNotNull null
+        item.optString("id").takeIf { it.isNotBlank() && !isPhotoAttachment(item) }
+    }.toSet()
+    return uploaded.mapNotNull { (uri, receipt) ->
+        val id = runCatching { JSONObject(receipt).getString("id") }.getOrNull()
+        if (id != null && id in ids) uri to id else null
+    }.toMap()
+}
+
 /** Fetch only visible photos. Never reuse cache paths across records or accounts. */
 @Composable
 internal fun ServerAttachments(
@@ -26,6 +39,7 @@ internal fun ServerAttachments(
     client: GatewayClient?,
     open: (JSONObject) -> Unit,
     local: Boolean = false,
+    hiddenDocuments: Collection<String> = emptySet(),
 ) {
     val context = LocalContext.current
     val attachments =
@@ -148,7 +162,7 @@ internal fun ServerAttachments(
                 }
             }
     }
-    attachments.filterNot(::isPhotoAttachment).forEach { item ->
-        TextButton({ open(item) }) { Text(item.optString("name")) }
+    attachments.filterNot { isPhotoAttachment(it) || it.optString("id") in hiddenDocuments }.forEach { item ->
+        AttachmentCard(item.optString("name"), Modifier.padding(top = 10.dp), open = { open(item) })
     }
 }

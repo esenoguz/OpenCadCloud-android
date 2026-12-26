@@ -25,9 +25,13 @@ class BlockMeshes(
         backing?.let(cool)
     }
 
-    val groups = placements.filter { it.flags and 1 != 0 }.groupBy { it.mesh }
+    val groups =
+        placements.filter { it.flags and 1 != 0 || it.flags == SCREEN_MARKER }.groupBy { it.mesh }
 
     companion object {
+        // Marker pairs are visible, but never model edges for intersection picking.
+        internal const val SCREEN_MARKER = 4
+
         fun read(file: File, source: SceneInput? = null): BlockMeshes {
             if (source == null && !file.isFile) return BlockMeshes(emptyList(), emptyList())
             return (source ?: SceneInput()).reader(file).use { f ->
@@ -91,7 +95,7 @@ class BlockMeshes(
                         val id = int()
                         require(id in meshes.indices)
                         val flags = if (version2) int() else 1
-                        require(flags in 0..3)
+                        require(flags in 0..SCREEN_MARKER)
                         val a = float()
                         val b = float()
                         val c = float()

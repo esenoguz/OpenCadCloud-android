@@ -39,6 +39,11 @@ internal fun SnapSymbol(mode: SnapMode) {
                 )
             SnapMode.MIDPOINT -> polygon(.5f to .18f, .84f to .8f, .16f to .8f)
             SnapMode.CENTER -> drawCircle(color, size.width * .31f, style = Stroke(stroke))
+            SnapMode.QUADRANT -> polygon(.5f to .1f, .9f to .5f, .5f to .9f, .1f to .5f)
+            SnapMode.TANGENT -> {
+                line(.12f, .2f, .88f, .2f)
+                drawCircle(color, size.width * .3f, style = Stroke(stroke))
+            }
             SnapMode.GEOMETRIC_CENTER -> {
                 polygon(.5f to .12f, .86f to .38f, .72f to .81f, .28f to .81f, .14f to .38f)
                 drawCircle(color, stroke, center)

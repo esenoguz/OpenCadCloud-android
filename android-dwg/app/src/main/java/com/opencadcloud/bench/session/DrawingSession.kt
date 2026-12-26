@@ -61,6 +61,12 @@ internal data class DocumentTabs(
     val shown get() = items.size > 1
     val current get() = items.firstOrNull { it.key == active }
 
+    fun filterSources(allowed: (String) -> Boolean): DocumentTabs {
+        val visible = items.filter { allowed(it.source) && allowed(it.key) }
+        val selected = active?.takeIf { key -> visible.any { it.key == key } }
+        return DocumentTabs(visible, selected ?: visible.firstOrNull()?.key)
+    }
+
     fun opened(tab: DocumentTab, replace: String? = null): DocumentTabs {
         val index = items.indexOfFirst { it.key == tab.key || it.source == tab.source }
         val slot = if (index >= 0) index else items.indexOfFirst { it.key == replace }

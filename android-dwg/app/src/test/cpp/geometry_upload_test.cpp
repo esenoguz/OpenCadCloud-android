@@ -2,6 +2,17 @@
 #include <cassert>
 #include <vector>
 int main() {
+  {
+    const size_t chunk = (1u << 20) + 9;
+    std::vector<char> input(chunk, 117), output(chunk * 129 + 2, 0);
+    GeometryUpload large;
+    for (int i=0; i<129; ++i) large.add(output.data()+1+i*chunk, input.data(), chunk);
+    large.start();
+    large.finish();
+    assert(!output.front() && !output.back());
+    for (int i=0; i<129; ++i)
+      assert(!memcmp(output.data()+1+i*chunk,input.data(),chunk));
+  }
   std::vector<char> src((19<<20)+17), dest(src.size()+2, 42);
   for (size_t i=0;i<src.size();++i) src[i] = char((i*31)^(i>>19));
   GeometryUpload upload;

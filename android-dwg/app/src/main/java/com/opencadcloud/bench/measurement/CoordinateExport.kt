@@ -49,13 +49,13 @@ internal class CoordinateExport(private val rows: List<List<String>>) {
 internal fun CoordinateExportMenu(rows: List<List<String>>, handle: Long?, enabled: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val title = photoLabel("Dışa aktar", "Export")
+    val title = ui("Dışa aktar")
     var expanded by remember { mutableStateOf(false) }
     var pending by rememberSaveable { mutableStateOf<String?>(null) }
     var writing by remember { mutableStateOf(false) }
     fun notify(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
-    val failed = photoLabel("Dosya kaydedilemedi.", "Could not save file.")
-    val saved = photoLabel("Koordinatlar kaydedildi.", "Coordinates saved.")
+    val failed = ui("Dosya kaydedilemedi.")
+    val saved = ui("Koordinatlar kaydedildi.")
     val destination = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val content = pending
         pending = null
@@ -81,7 +81,7 @@ internal fun CoordinateExportMenu(rows: List<List<String>>, handle: Long?, enabl
     }
     fun export(ext: String, data: String) {
         pending = data
-        val name = photoLabel("Koordinatlar", "Coordinates") +
+        val name = ui("Koordinatlar") +
             (handle?.let { "_"+it.toString(16).uppercase() } ?: "")
         try {
             destination.launch("$name.$ext")
@@ -115,21 +115,21 @@ internal fun CoordinateExportMenu(rows: List<List<String>>, handle: Long?, enabl
                         try {
                             action(CoordinateExport(rows))
                         } catch (_: Exception) {
-                            notify(photoLabel("Dışa aktarılamadı.", "Export failed."))
+                            notify(ui("Dışa aktarılamadı."))
                         }
                     },
                 )
             }
-            option(photoLabel("Netcad olarak kaydet (.ncn)", "Save as Netcad (.ncn)"),
-                if (rows.any { it.size == 3 || it.last() == "—" }) photoLabel("No Y X Z · Eksik veya gizli kotlar 0 yazılır", "No Y X Z · Hidden or missing heights become 0") else photoLabel("Boşluklu · No Y X Z", "Space separated · No Y X Z")) {
+            option(ui("Netcad olarak kaydet (.ncn)"),
+                if (rows.any { it.size == 3 || it.last() == "—" }) ui("No Y X Z · Eksik veya gizli kotlar 0 yazılır") else ui("Boşluklu · No Y X Z")) {
                 export("ncn", it.ncn())
             }
-            option(photoLabel("Metin olarak kaydet (.txt)", "Save as text (.txt)"),
-                photoLabel("Sekmeli · No, X, Y", "Tab separated · No, X, Y") + if (rows.firstOrNull()?.size==4) ", Z" else "") {
+            option(ui("Metin olarak kaydet (.txt)"),
+                ui("Sekmeli · No, X, Y") + if (rows.firstOrNull()?.size==4) ", Z" else "") {
                 export("txt", it.text() + "\r\n")
             }
-            option(photoLabel("Metin olarak paylaş", "Share as text"),
-                photoLabel("Uygulama seç", "Choose an app")) {
+            option(ui("Metin olarak paylaş"),
+                ui("Uygulama seç")) {
                 val share = Intent(Intent.ACTION_SEND).setType("text/plain")
                     .putExtra(Intent.EXTRA_TEXT, it.message())
                 context.startActivity(Intent.createChooser(share, title))

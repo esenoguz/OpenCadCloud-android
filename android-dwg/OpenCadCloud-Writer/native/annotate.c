@@ -9,15 +9,54 @@
 #include <unistd.h>
 #include "dwg.h"
 #include "dwg_api.h"
-#include "bits.h"
 #include "box_note.h"
+#include "batch.h"
 #include "ac15_append.h"
+#include "output_layer.h"
 extern int cg_block_json(Dwg_Data *,const char *);
 extern int cg_layer_json(Dwg_Data *,const char *);
 extern int cg_model_json(Dwg_Data *,const char *);
 extern int cg_annotation_headers_only;
 extern uint64_t cg_annotation_target;
 extern int cg_ac21_donor_sections(Dwg_Data *,const char *);
+
+// Standalone text is written before its frame, in the opposite order to cloud notes.
+// Recheck the pair on the actual input file before allowing either operation.
+static Dwg_Object *text_frame(Dwg_Data *dwg, Dwg_Object *text) {
+  if(!text || text->fixedtype!=DWG_TYPE_MTEXT || !text->handle.value ||
+     text->handle.value==UINT64_MAX)return NULL;
+  Dwg_Object *frame=dwg_resolve_handle_silent(dwg,text->handle.value+1);
+  if(!frame || frame->fixedtype!=DWG_TYPE_LWPOLYLINE)return NULL;
+  Dwg_Object_Entity *a=text->tio.entity,*b=frame->tio.entity;
+  if(!a || !b || a->entmode!=2 || b->entmode!=2 || !a->layer || !b->layer ||
+     a->layer->absolute_ref!=b->layer->absolute_ref || a->color.index!=b->color.index)return NULL;
+  Dwg_Entity_LWPOLYLINE *p=b->tio.LWPOLYLINE;
+  Dwg_Entity_MTEXT *m=a->tio.MTEXT;
+  if(!p || !m || !p->points || p->num_points!=4 || !(p->flag&512) ||
+     p->num_bulges || p->num_widths || p->const_width || p->elevation ||
+     m->attachment!=5 || m->ins_pt.z!=0)return NULL;
+  BITCODE_2RD *v=p->points;
+  double width=fabs(v[2].x-v[0].x),height=fabs(v[2].y-v[0].y);
+  if(!(width>0 && height>0 && isfinite(width) && isfinite(height)) ||
+     v[1].x!=v[2].x || v[1].y!=v[0].y || v[3].x!=v[0].x || v[3].y!=v[2].y ||
+     m->ins_pt.x!=(v[0].x+v[2].x)*.5 || m->ins_pt.y!=(v[0].y+v[2].y)*.5 ||
+     m->rect_width!=width*.8 || (dwg->header.version>=R_2007 && m->rect_height!=height*.8))return NULL;
+  Dwg_Object *layer=dwg_resolve_handle_silent(dwg,a->layer->absolute_ref);
+  if(!layer || layer->fixedtype!=DWG_TYPE_LAYER)return NULL;
+  Dwg_Object_LAYER *l=layer->tio.object->tio.LAYER;
+  if(l->locked || l->off || l->frozen)return NULL;
+  char *name=NULL;int allocated=0;
+  int match=dwg_dynapi_entity_utf8text(l,"LAYER","name",&name,&allocated,NULL) &&
+            name && (!strcasecmp(name,OCC_TEXT) || !strcasecmp(name,"OpenCadCloud"));
+  if(allocated)free(name);
+  if(!match)return NULL;
+  char *value=NULL;allocated=0;
+  const char *prefix="{\\fArial|b0|i0;\\W1;\\Q0;";
+  match=dwg_dynapi_entity_utf8text(m,"MTEXT","text",&value,&allocated,NULL) &&
+        value && !strncmp(value,prefix,strlen(prefix));
+  if(allocated)free(value);
+  return match?frame:NULL;
+}
 
 static Dwg_Object *markup_pair(Dwg_Data *dwg,Dwg_Object *o) {
   if(!o || o->fixedtype!=DWG_TYPE_LWPOLYLINE)return NULL;
@@ -92,9 +131,11 @@ int cg_annotation_list(const char *input, const char *output) {
   fputs("[",f);unsigned count=0;
   for(unsigned i=0;i<dwg.num_objects;i++) {
     Dwg_Object *o=&dwg.object[i];
-    Dwg_Object *t=markup_pair(&dwg,o);
-    uint64_t group[4];if(!t || !group_info(&dwg,o,group))continue;
-    Dwg_Entity_LWPOLYLINE *p=o->tio.entity->tio.LWPOLYLINE;
+    Dwg_Object *frame=text_frame(&dwg,o);
+    Dwg_Object *t=frame?o:markup_pair(&dwg,o);
+    uint64_t group[4]={0};
+    if(!t || (!frame && !group_info(&dwg,o,group)))continue;
+    Dwg_Entity_LWPOLYLINE *p=(frame?frame:o)->tio.entity->tio.LWPOLYLINE;
     char *text=NULL;int allocated=0;
     if(!dwg_dynapi_entity_utf8text(t->tio.entity->tio.MTEXT,"MTEXT","text",&text,&allocated,NULL) || !text)continue;
     const char *prefix="{\\fArial|b0|i0;\\W1;\\Q0;";
@@ -110,10 +151,12 @@ int cg_annotation_list(const char *input, const char *output) {
       if(name_allocated)free(name);
     }
     if(count++)fputc(',',f);
-    fprintf(f,"{\"createdAt\":%lld,",created_at);
+    fprintf(f,"{\"createdAt\":%lld,\"mtext\":%s,",created_at,frame?"true":"false");
+    double x=p->points[0].x,y=p->points[0].y;
+    double end_x=p->points[frame?2:8].x,end_y=p->points[frame?2:16].y;
     fprintf(f,"\"handle\":\"%llX\",\"rect\":[%.17g,%.17g,%.17g,%.17g],\"color\":%d,\"note\":\"",
-      (unsigned long long)o->handle.value,p->points[0].x,p->points[0].y,
-      p->points[8].x-p->points[0].x,p->points[16].y-p->points[0].y,o->tio.entity->color.index);
+      (unsigned long long)o->handle.value,fmin(x,end_x),fmin(y,end_y),
+      fabs(end_x-x),fabs(end_y-y),o->tio.entity->color.index);
     for(const unsigned char *s=(const unsigned char*)text;*s;s++) {
       if(*s=='"'||*s=='\\')fputc('\\',f);
       if(*s<32)fprintf(f,"\\u%04x",*s);else fputc(*s,f);
@@ -129,7 +172,7 @@ static double number(const char *s) {
   return v;
 }
 /* Return an editable shared layer without changing the drawing's current layer. */
-int cg_output_layer(Dwg_Data *d,uint64_t *handle,uint64_t *control,int *created) {
+int cg_output_layer(Dwg_Data *d,const char *output,uint64_t *handle,uint64_t *control,int *created) {
   unsigned count=d->num_objects;
   Dwg_Object_LAYER *base=NULL;
   for(unsigned i=0;i<count;i++) {
@@ -140,7 +183,7 @@ int cg_output_layer(Dwg_Data *d,uint64_t *handle,uint64_t *control,int *created)
     char *name=NULL;int allocated=0;
     if(dwg_dynapi_entity_utf8text(layer,"LAYER","name",&name,&allocated,NULL) && name) {
       if(!strcmp(name,"0"))base=layer;
-      if(!strcasecmp(name,"OpenCadCloud")) {
+      if(!strcasecmp(name,output)) {
         if(allocated)free(name);
         if(layer->off || layer->frozen || layer->locked)return 1;
         *handle=o->handle.value;
@@ -150,12 +193,130 @@ int cg_output_layer(Dwg_Data *d,uint64_t *handle,uint64_t *control,int *created)
     if(allocated)free(name);
   }
   if(!*control || !base)return 1;
-  Dwg_Object_LAYER *layer=dwg_add_LAYER(d,"OpenCadCloud");if(!layer)return 1;
+  Dwg_Object_LAYER *layer=dwg_add_LAYER(d,output);if(!layer)return 1;
   layer->color.index=1;layer->color.method=0xc3;layer->color.rgb=0xc3000001;layer->linewt=dxf_revcvt_lweight(100);
   if(base->plotstyle)layer->plotstyle=dwg_add_handleref(d,5,base->plotstyle->absolute_ref,NULL);
   if(base->ltype)layer->ltype=dwg_add_handleref(d,5,base->ltype->absolute_ref,NULL);
   *handle=d->object[layer->parent->objid].handle.value;*created=1;
   return !*handle;
+}
+
+// The serial and batch paths construct exactly the same owned cloud, MTEXT and INSERT.
+static int apply_annotation(Dwg_Data *drawing, const CgBatchItem *item, uint64_t markup_layer,
+                            int operation, uint64_t target, int old_grouped, uint64_t group[4],
+                            Dwg_Entity_LWPOLYLINE **cloud_out, Dwg_Entity_MTEXT **text_out) {
+  Dwg_Object *model=dwg_model_space_object(drawing);
+  if(!model || model->fixedtype!=DWG_TYPE_BLOCK_HEADER)return 4;
+  Dwg_Object_BLOCK_HEADER *block=model->tio.object->tio.BLOCK_HEADER;
+  Dwg_Entity_LWPOLYLINE *cloud=*cloud_out;
+  Dwg_Entity_MTEXT *text=*text_out;
+  double x=item->x, y=item->y, w=item->width, h=item->height;
+  int color=item->color;
+  const int group_created=!old_grouped;
+  Dwg_Object_BLOCK_HEADER *annotation=block;
+  char group_name[64]={0};
+  if(!old_grouped) {
+    uint64_t highest=0;for(unsigned i=0;i<drawing->num_objects;i++)if(drawing->object[i].handle.value>highest)highest=drawing->object[i].handle.value;
+    snprintf(group_name,sizeof(group_name),"CGMARKUP_%llX",(unsigned long long)(highest+1));
+    if(operation==0) {
+      time_t now=time(NULL);
+      if(now>0)snprintf(group_name,sizeof(group_name),"CGMARKUP_%llX_T%lld",(unsigned long long)(highest+1),(long long)now);
+    }
+    annotation=dwg_add_BLOCK_HEADER(drawing,group_name);if(!annotation)return 19;
+    group[0]=drawing->object[annotation->parent->objid].handle.value;
+    Dwg_Entity_BLOCK *begin=dwg_add_BLOCK(annotation,group_name);if(!begin)return 19;
+    group[1]=drawing->object[begin->parent->objid].handle.value;
+    if(operation==1) {
+      model=dwg_model_space_object(drawing);if(!model)return 4;block=model->tio.object->tio.BLOCK_HEADER;
+      remove_model_refs(block,target,target+1);
+      annotation->num_owned=2;annotation->entities=calloc(2,sizeof(BITCODE_H));if(!annotation->entities)return 19;
+      annotation->entities[0]=dwg_add_handleref(drawing,3,target,NULL);
+      annotation->entities[1]=dwg_add_handleref(drawing,3,target+1,NULL);
+      cloud->parent->entmode=0;text->parent->entmode=0;
+      cloud->parent->ownerhandle=dwg_add_handleref(drawing,4,group[0],NULL);
+      text->parent->ownerhandle=dwg_add_handleref(drawing,4,group[0],NULL);
+    }
+  }
+  dwg_point_2d pts[32];
+  for (int i=0;i<8;i++) {
+    double t=i/8.0;
+    pts[i]=(dwg_point_2d){x+t*w,y};
+    pts[8+i]=(dwg_point_2d){x+w,y+t*h};
+    pts[16+i]=(dwg_point_2d){x+(1-t)*w,y+h};
+    pts[24+i]=(dwg_point_2d){x,y+(1-t)*h};
+  }
+  if(!operation)cloud=dwg_add_LWPOLYLINE(annotation,32,pts);
+  if (!cloud) return 5;
+  cloud->flag |= 512 | 16;
+  cloud->num_bulges=32;
+  if(!operation)cloud->bulges=calloc(32,sizeof(double));
+  if (!cloud->bulges) return 5;
+  for(int i=0;i<32;i++) {cloud->bulges[i]=0.414213562373095;cloud->points[i].x=pts[i].x;cloud->points[i].y=pts[i].y;}
+  cloud->parent->color.index=color;cloud->parent->color.rgb=0;cloud->parent->color.flag=0;
+  cloud->parent->linewt=dxf_revcvt_lweight(100);
+  cloud->parent->layer=dwg_add_handleref(drawing,5,markup_layer,NULL);
+  char note[8192]; unsigned maxcol,lines;
+  if(!cg_box_note(item->payload,note,&maxcol,&lines))return 10;
+  char stored_note[8192];
+  if(!cg_encode_box_text(note,stored_note,sizeof stored_note,drawing->header.version<R_2007))return 10;
+  dwg_point_3d insertion={x+w*0.5,y+h*0.5,0};
+  if(!operation)text=dwg_add_MTEXT(annotation,&insertion,w*0.8,stored_note);
+  else {
+    BITCODE_T replacement=dwg_add_u8_input(drawing,stored_note);if(!replacement)return 17;
+    free(text->text);text->text=replacement;
+    text->ins_pt.x=insertion.x;text->ins_pt.y=insertion.y;text->ins_pt.z=0;
+    text->rect_width=w*0.8;
+  }
+  if(!text)return 6;
+  cg_box_layout(text,w,h,maxcol,lines);
+  text->parent->color.index=color;text->parent->color.rgb=0;text->parent->color.flag=0;
+  text->parent->linewt=dxf_revcvt_lweight(100);
+  text->parent->layer=dwg_add_handleref(drawing,5,markup_layer,NULL);
+  if(group_created) {
+    Dwg_Entity_ENDBLK *end=dwg_add_ENDBLK(annotation);if(!end)return 19;
+    group[2]=drawing->object[end->parent->objid].handle.value;
+    model=dwg_model_space_object(drawing);if(!model)return 4;block=model->tio.object->tio.BLOCK_HEADER;
+    dwg_point_3d zero={0,0,0};
+    Dwg_Entity_INSERT *insert=dwg_add_INSERT(block,&zero,group_name,1,1,1,0);if(!insert)return 19;
+    group[3]=drawing->object[insert->parent->objid].handle.value;
+    insert->parent->layer=dwg_add_handleref(drawing,5,markup_layer,NULL);
+    insert->parent->linewt=dxf_revcvt_lweight(100);
+  }
+  *cloud_out=cloud;
+  *text_out=text;
+  return 0;
+}
+
+int cg_append_cloud(Dwg_Data *drawing, const CgBatchItem *item, uint64_t layer) {
+  uint64_t group[4]={0};
+  Dwg_Entity_LWPOLYLINE *cloud=NULL;
+  Dwg_Entity_MTEXT *text=NULL;
+  return apply_annotation(drawing,item,layer,0,0,0,group,&cloud,&text);
+}
+
+static int update_text_box(Dwg_Data *drawing, Dwg_Entity_MTEXT *text,
+                           Dwg_Entity_LWPOLYLINE *frame, const CgBatchItem *item) {
+  char note[8192],stored[8192];
+  unsigned columns,rows;
+  if(!cg_box_note(item->payload,note,&columns,&rows) ||
+     !cg_encode_box_text(note,stored,sizeof stored,drawing->header.version<R_2007))return 10;
+  BITCODE_T replacement=dwg_add_u8_input(drawing,stored);
+  if(!replacement)return 17;
+  free(text->text);
+  text->text=replacement;
+  double left=item->x,bottom=item->y,right=left+item->width,top=bottom+item->height;
+  text->ins_pt.x=(left+right)*.5;
+  text->ins_pt.y=(bottom+top)*.5;
+  text->rect_width=(right-left)*.8;
+  cg_box_layout(text,right-left,top-bottom,columns,rows);
+  frame->points[0].x=frame->points[3].x=left;
+  frame->points[1].x=frame->points[2].x=right;
+  frame->points[0].y=frame->points[1].y=bottom;
+  frame->points[2].y=frame->points[3].y=top;
+  text->parent->color.index=frame->parent->color.index=item->color;
+  text->parent->color.rgb=frame->parent->color.rgb=0;
+  text->parent->color.flag=frame->parent->color.flag=0;
+  return 0;
 }
 
 int cg_annotation_donor(int argc, char **argv) {
@@ -188,12 +349,17 @@ int cg_annotation_donor(int argc, char **argv) {
   }
   uint64_t ac15_tail=ac15 && block->last_entity?block->last_entity->absolute_ref:0;
   uint64_t group[4]={0},block_control=0;int group_created=0,old_grouped=0;
+  int standalone=0;
   Dwg_Entity_LWPOLYLINE *cloud=NULL;Dwg_Entity_MTEXT *text=NULL;
   if(operation) {
-    Dwg_Object *o=dwg_resolve_handle_silent(&dwg,target),*t=markup_pair(&dwg,o);
-    if(!t || !group_info(&dwg,o,group))return 14;
+    Dwg_Object *o=dwg_resolve_handle_silent(&dwg,target);
+    Dwg_Object *frame=text_frame(&dwg,o);
+    standalone=frame!=NULL;
+    Dwg_Object *t=standalone?o:markup_pair(&dwg,o);
+    if(standalone)o=frame;
+    if(!t || (!standalone && !group_info(&dwg,o,group)))return 14;
     old_grouped=group[0]!=0;
-    if(ac15 && !old_grouped)return 14;
+    if(ac15 && !old_grouped && !standalone)return 14;
     if(o->tio.entity->num_reactors || t->tio.entity->num_reactors ||
        (o->tio.entity->xdicobjhandle && o->tio.entity->xdicobjhandle->absolute_ref) ||
        (t->tio.entity->xdicobjhandle && t->tio.entity->xdicobjhandle->absolute_ref) ||
@@ -201,7 +367,7 @@ int cg_annotation_donor(int argc, char **argv) {
     unsigned owned=0;
     for(unsigned i=0;i<block->num_owned;i++)if(block->entities[i] &&
        (block->entities[i]->absolute_ref==target || block->entities[i]->absolute_ref==target+1))owned++;
-    if(!old_grouped && owned!=2)return 16;
+    if(!ac15 && !old_grouped && owned!=2)return 16;
     cloud=o->tio.entity->tio.LWPOLYLINE;text=t->tio.entity->tio.MTEXT;
   }
   uint64_t markup_layer=0,layer_control=0;int layer_created=0;
@@ -217,33 +383,22 @@ int cg_annotation_donor(int argc, char **argv) {
     Dwg_Object *o=&dwg.object[i];
     if(o->fixedtype==DWG_TYPE_BLOCK_CONTROL)block_control=o->handle.value;
   }
+  if(standalone && operation==1) {
+    const CgBatchItem update={color,x,y,w,h,argv[7]};
+    err=update_text_box(&dwg,text,cloud,&update);
+    if(err)return err;
+    goto persist;
+  }
   if(operation!=2) {
-    if(cg_output_layer(&dwg,&markup_layer,&layer_control,&layer_created))return 13;
+    if(cg_output_layer(&dwg,OCC_MARKUP,&markup_layer,&layer_control,&layer_created))return 13;
     model=dwg_model_space_object(&dwg);if(!model)return 13;
     block=model->tio.object->tio.BLOCK_HEADER;
   }
   if(operation==2) {
     if(ac15) {
-      Dwg_Object *insert=dwg_resolve_handle_silent(&dwg,group[3]);
-      if(!insert || insert->supertype!=DWG_SUPERTYPE_ENTITY || insert->tio.entity->nolinks)return 20;
-      uint64_t prev=insert->tio.entity->prev_entity?insert->tio.entity->prev_entity->absolute_ref:0;
-      uint64_t next=insert->tio.entity->next_entity?insert->tio.entity->next_entity->absolute_ref:0;
-      if(prev==group[3] || next==group[3] || (prev && prev==next))return 20;
-      char path[4096];snprintf(path,sizeof path,"%s.ac15.json",argv[2]);
-      FILE *links=fopen(path,"w");if(!links)return 10;
-      fprintf(links,"{\"removed\":%llu,\"previous\":%llu,\"next\":%llu,\"patches\":[",(unsigned long long)group[3],(unsigned long long)prev,(unsigned long long)next);
-      uint64_t neighbors[2]={prev,next};int emitted=0;
-      for(int i=0;i<2;i++)if(neighbors[i]) {
-        Dwg_Object *neighbor=dwg_resolve_handle_silent(&dwg,neighbors[i]);
-        if(!neighbor || neighbor->supertype!=DWG_SUPERTYPE_ENTITY || neighbor->tio.entity->nolinks){fclose(links);return 20;}
-        size_t a=i?neighbor->cg_prev_start:neighbor->cg_next_start,b=i?neighbor->cg_prev_end:neighbor->cg_next_end;
-        Dwg_Object_Ref *old=i?neighbor->tio.entity->prev_entity:neighbor->tio.entity->next_entity;
-        if(!a || b<=a || !old || old->absolute_ref!=group[3]){fclose(links);return 20;}
-        fprintf(links,"%s{\"handle\":%llu,\"start\":%zu,\"end\":%zu,\"old\":%llu,\"value\":%llu}",emitted++?",":"",(unsigned long long)neighbors[i],a,b,(unsigned long long)group[3],(unsigned long long)(i?prev:next));
-      }
-      fputs("]}",links);fclose(links);
-      if(block->first_entity && block->first_entity->absolute_ref==group[3])block->first_entity=dwg_add_handleref(&dwg,4,next,NULL);
-      if(block->last_entity && block->last_entity->absolute_ref==group[3])block->last_entity=dwg_add_handleref(&dwg,4,prev,NULL);
+      int status=standalone?cg_ac15_remove_pair(&dwg,block,target,argv[2]):
+                            cg_ac15_remove(&dwg,block,group[3],argv[2]);
+      if(status)return status;
     }
     remove_model_refs(block,old_grouped?group[3]:target,old_grouped?group[3]:target+1);
     if(old_grouped) {
@@ -254,87 +409,10 @@ int cg_annotation_donor(int argc, char **argv) {
     }
     goto persist;
   }
-  Dwg_Object_BLOCK_HEADER *annotation=block;
-  char group_name[64]={0};
-  if(!old_grouped) {
-    uint64_t highest=0;for(unsigned i=0;i<dwg.num_objects;i++)if(dwg.object[i].handle.value>highest)highest=dwg.object[i].handle.value;
-    snprintf(group_name,sizeof(group_name),"CGMARKUP_%llX",(unsigned long long)(highest+1));
-    if(operation==0) {
-      time_t now=time(NULL);
-      if(now>0)snprintf(group_name,sizeof(group_name),"CGMARKUP_%llX_T%lld",(unsigned long long)(highest+1),(long long)now);
-    }
-    annotation=dwg_add_BLOCK_HEADER(&dwg,group_name);if(!annotation)return 19;
-    group[0]=dwg.object[annotation->parent->objid].handle.value;
-    Dwg_Entity_BLOCK *begin=dwg_add_BLOCK(annotation,group_name);if(!begin)return 19;
-    group[1]=dwg.object[begin->parent->objid].handle.value;
-    group_created=1;
-    if(operation==1) {
-      model=dwg_model_space_object(&dwg);block=model->tio.object->tio.BLOCK_HEADER;
-      remove_model_refs(block,target,target+1);
-      annotation->num_owned=2;annotation->entities=calloc(2,sizeof(BITCODE_H));if(!annotation->entities)return 19;
-      annotation->entities[0]=dwg_add_handleref(&dwg,3,target,NULL);
-      annotation->entities[1]=dwg_add_handleref(&dwg,3,target+1,NULL);
-      cloud->parent->entmode=0;text->parent->entmode=0;
-      cloud->parent->ownerhandle=dwg_add_handleref(&dwg,4,group[0],NULL);
-      text->parent->ownerhandle=dwg_add_handleref(&dwg,4,group[0],NULL);
-    }
-  }
-  dwg_point_2d pts[32];
-  for (int i=0;i<8;i++) {
-    double t=i/8.0;
-    pts[i]=(dwg_point_2d){x+t*w,y};
-    pts[8+i]=(dwg_point_2d){x+w,y+t*h};
-    pts[16+i]=(dwg_point_2d){x+(1-t)*w,y+h};
-    pts[24+i]=(dwg_point_2d){x,y+(1-t)*h};
-  }
-  if(!operation)cloud=dwg_add_LWPOLYLINE(annotation,32,pts);
-  if (!cloud) return 5;
-  cloud->flag |= 512 | 16;
-  cloud->num_bulges=32;
-  if(!operation)cloud->bulges=calloc(32,sizeof(double));
-  if (!cloud->bulges) return 5;
-  for(int i=0;i<32;i++) {cloud->bulges[i]=0.414213562373095;cloud->points[i].x=pts[i].x;cloud->points[i].y=pts[i].y;}
-  cloud->parent->color.index=color;cloud->parent->color.rgb=0;cloud->parent->color.flag=0;
-  cloud->parent->linewt=dxf_revcvt_lweight(100);
-  cloud->parent->layer=dwg_add_handleref(&dwg,5,markup_layer,NULL);
-  char note[8192]; unsigned maxcol,lines;
-  if(!cg_box_note(argv[7],note,&maxcol,&lines))return 10;
-  /* Legacy drawings have a code page, not UTF-16 strings. Keep the note
-   * portable even when that code page cannot represent the user's language. */
-  char legacy_note[32768];const char *stored_note=note;
-  if(dwg.header.version<R_2007) {
-    BITCODE_TU units=bit_utf8_to_TU(note,0);if(!units)return 10;
-    size_t at=0;
-    for(size_t i=0;units[i];i++) {
-      if(at+8>=sizeof legacy_note){free(units);return 10;}
-      if(units[i]<128)legacy_note[at++]=(char)units[i];
-      else at+=(size_t)sprintf(legacy_note+at,"\\U+%04X",(unsigned)units[i]);
-    }
-    legacy_note[at]=0;free(units);stored_note=legacy_note;
-  }
-  dwg_point_3d insertion={x+w*0.5,y+h*0.5,0};
-  if(!operation)text=dwg_add_MTEXT(annotation,&insertion,w*0.8,stored_note);
-  else {
-    BITCODE_T replacement=dwg_add_u8_input(&dwg,stored_note);if(!replacement)return 17;
-    free(text->text);text->text=replacement;
-    text->ins_pt.x=insertion.x;text->ins_pt.y=insertion.y;text->ins_pt.z=0;
-    text->rect_width=w*0.8;
-  }
-  if(!text)return 6;
-  cg_box_layout(text,w,h,maxcol,lines);
-  text->parent->color.index=color;text->parent->color.rgb=0;text->parent->color.flag=0;
-  text->parent->linewt=dxf_revcvt_lweight(100);
-  text->parent->layer=dwg_add_handleref(&dwg,5,markup_layer,NULL);
-  if(group_created) {
-    Dwg_Entity_ENDBLK *end=dwg_add_ENDBLK(annotation);if(!end)return 19;
-    group[2]=dwg.object[end->parent->objid].handle.value;
-    model=dwg_model_space_object(&dwg);block=model->tio.object->tio.BLOCK_HEADER;
-    dwg_point_3d zero={0,0,0};
-    Dwg_Entity_INSERT *insert=dwg_add_INSERT(block,&zero,group_name,1,1,1,0);if(!insert)return 19;
-    group[3]=dwg.object[insert->parent->objid].handle.value;
-    insert->parent->layer=dwg_add_handleref(&dwg,5,markup_layer,NULL);
-    insert->parent->linewt=dxf_revcvt_lweight(100);
-  }
+  const CgBatchItem item={color,x,y,w,h,argv[7]};
+  group_created=!old_grouped;
+  err=apply_annotation(&dwg,&item,markup_layer,operation,target,old_grouped,group,&cloud,&text);
+  if(err)return err;
 persist:
   if(ac15 && group_created) {
     /* API postprocessing guesses adjacency across different block owners.

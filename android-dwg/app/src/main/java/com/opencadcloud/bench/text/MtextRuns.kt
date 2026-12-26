@@ -2,11 +2,16 @@ package com.opencadcloud.bench
 
 /** Scoped MTEXT presentation. Color is ACI, or -(trueColor + 1); 0 inherits. */
 object MtextRuns {
-    fun decodeControls(raw: String): String =
-        Regex("\\^([ -~])")
+    private val caretCode = Regex("\\^([ -~])")
+    private val control = Regex("[\u0000-\u0008\u000b-\u001f]")
+
+    fun decodeControls(raw: String): String {
+        if (raw.none { it == '^' || it < ' ' }) return raw
+        return caretCode
             .replace(raw) { ((it.groupValues[1][0].code - 64 + 126) % 126).toChar().toString() }
             .replace("\r\n", "\n")
-            .replace(Regex("[\u0000-\u0008\u000b-\u001f]"), " ")
+            .replace(control, " ")
+    }
 
     fun nextTab(position: Float, height: Float): Float {
         require(position.isFinite() && height.isFinite() && height > 0)

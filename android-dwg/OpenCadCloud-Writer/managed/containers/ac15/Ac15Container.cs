@@ -4,9 +4,11 @@ using System.Linq;
 using System.Collections.Generic;
 using System.Text.Json;
 using ACadSharp;
+using ACadSharp.Entities;
 using ACadSharp.IO;
 using ACadSharp.IO.DWG;
 using ACadSharp.IO.DWG.DwgStreamReaders;
+using ACadSharp.IO.Templates;
 
 // AC1015 uses absolute object addresses. Keep the entire source in place and
 // append records; only the header/handle section locators and their CRC change.
@@ -28,40 +30,95 @@ internal static class Ac15Container
     static Dictionary<ulong,long> Map(byte[] bytes)=>new DwgHandleReader(ACadVersion.AC1015,
         DwgStreamReaderBase.GetStreamHandler(ACadVersion.AC1015,new MemoryStream(bytes))).Read();
     static ulong Ref(JsonElement e)=>e.EnumerateArray().Last().GetUInt64();
-    internal static void CheckModel(JsonElement before,JsonElement after,ulong added,int operation,string donor)
+    internal static void CheckModel(JsonElement before,JsonElement after,ulong added,int operation,string donor,
+        ulong? lastAdded=null,ulong textPair=0)
     {
         ulong first=Ref(before.GetProperty("first_entity"));
         ulong last=Ref(before.GetProperty("last_entity"));
-        if(operation==1) {
+        // Both annotation and drawing replacements retain the original model-space handle.
+        if(operation is 1 or 4) {
             if(Ref(after.GetProperty("first_entity"))!=first || Ref(after.GetProperty("last_entity"))!=last)
                 throw new InvalidDataException("AC15 edit changed model endpoints");
             return;
         }
         if(operation==2) {
             using var json=JsonDocument.Parse(JobFiles.Text(donor+".ac15.json"));var p=json.RootElement;
-            if(p.GetProperty("removed").GetUInt64()!=added ||
-               Ref(after.GetProperty("first_entity"))!=(first==added?p.GetProperty("next").GetUInt64():first) ||
-               Ref(after.GetProperty("last_entity"))!=(last==added?p.GetProperty("previous").GetUInt64():last))
+            var (start,end,previous,next)=Deletion(p,added,textPair);
+            if(first==0 || last==0 || (first==start)!=(previous==0) || (last==end)!=(next==0) ||
+               (start!=end && (first==end || last==start)) ||
+               Ref(after.GetProperty("first_entity"))!=(first==start?next:first) ||
+               Ref(after.GetProperty("last_entity"))!=(last==end?previous:last))
                 throw new InvalidDataException("AC15 delete changed unrelated model endpoints");
             return;
         }
-        if(Ref(after.GetProperty("last_entity"))!=added || Ref(after.GetProperty("first_entity"))!=(first!=0?first:added))
+        if(Ref(after.GetProperty("last_entity"))!=(lastAdded ?? added) || Ref(after.GetProperty("first_entity"))!=(first!=0?first:added))
             throw new InvalidDataException("AC15 model chain endpoints changed unexpectedly");
     }
-    internal static ulong[] LinkChain(Dictionary<string,byte[]> original,Dictionary<string,byte[]> expected,string donor,ulong added,int operation)
+    static (ulong Start,ulong End,ulong Previous,ulong Next) Deletion(JsonElement proof,ulong single,ulong textPair)
     {
-        if(operation==1)return Array.Empty<ulong>();
+        ulong start=textPair==0?single:textPair;
+        ulong end=textPair==0?single:checked(textPair+1);
+        ulong previous=proof.GetProperty("previous").GetUInt64();
+        ulong next=proof.GetProperty("next").GetUInt64();
+        ulong removed=proof.GetProperty("removed").GetUInt64();
+        ulong removedLast=proof.TryGetProperty("removedLast",out var last)?last.GetUInt64():removed;
+        if(start==0 || removed!=start || removedLast!=end || previous==start || previous==end ||
+           next==start || next==end || (previous!=0 && previous==next))
+            throw new InvalidDataException("AC15 deletion identity or neighbors mismatch");
+        return (start,end,previous,next);
+    }
+
+    // Read only the two model entities from their actual DWG records. A matching
+    // first/last model handle alone cannot prove that an interior pair stayed linked.
+    static (ulong Previous,ulong Next) TextLinks(Dictionary<string,byte[]> sections,ulong target)
+    {
+        const ACadVersion version=ACadVersion.AC1015;
+        ulong frame=checked(target+1);
+        var handles=new[]{target,frame};
+        var pair=SelectedDonor.Select(version,sections[Objects],Map(sections[Handles]),handles,256*1024*1024);
+        var context=new CadDocument(version);
+        var builder=new DwgDocumentBuilder(version,context,new DwgReaderConfiguration {
+            Failsafe=false,CaptureEntityEncoding=true
+        });
+        using var input=new MemoryStream(pair.Objects,false);
+        var reader=new DwgObjectReader(version,builder,DwgStreamReaderBase.GetStreamHandler(version,input),
+            new Queue<ulong>(handles),Map(pair.Handles),context.Classes);
+        reader.Read();
+        CadEntityTemplate Entity(ulong handle) {
+            if(!builder.TryGetObjectTemplate(handle,out CadTemplate raw) || raw is not CadEntityTemplate entity ||
+               entity.CadObject.Handle!=handle || entity.DwgPreviousStart==null || entity.DwgNextStart==null ||
+               entity.PrevEntity==null || entity.NextEntity==null)
+                throw new InvalidDataException("Missing explicit AC15 text links");
+            return entity;
+        }
+        var text=Entity(target);
+        var border=Entity(frame);
+        if(text.CadObject is not MText || border.CadObject is not LwPolyline ||
+           text.NextEntity!=frame || border.PrevEntity!=target)
+            throw new InvalidDataException("AC15 text and frame are not adjacent");
+        return (text.PrevEntity.Value,border.NextEntity.Value);
+    }
+
+    internal static ulong[] LinkChain(Dictionary<string,byte[]> original,Dictionary<string,byte[]> expected,
+        string donor,ulong added,int operation,ulong textPair=0)
+    {
+        if(textPair!=0 && operation==1 && TextLinks(original,textPair)!=TextLinks(expected,textPair))
+            throw new InvalidDataException("AC15 edit changed text pair neighbors");
+        if(operation is 1 or 4)return Array.Empty<ulong>();
         using var json=JsonDocument.Parse(JobFiles.Text(donor+".ac15.json"));var p=json.RootElement;
         if(operation==2) {
-            if(p.GetProperty("removed").GetUInt64()!=added)throw new InvalidDataException("AC15 deletion identity mismatch");
+            var (start,end,previous,next)=Deletion(p,added,textPair);
+            if(textPair!=0 && TextLinks(original,textPair)!=(previous,next))
+                throw new InvalidDataException("AC15 text pair source links mismatch");
             var patches=p.GetProperty("patches").EnumerateArray().ToArray();
-            var neighbors=new[]{p.GetProperty("previous").GetUInt64(),p.GetProperty("next").GetUInt64()}.Where(h=>h!=0).ToArray();
+            var neighbors=new[]{previous,next}.Where(h=>h!=0).ToArray();
             if(!patches.Select(v=>v.GetProperty("handle").GetUInt64()).SequenceEqual(neighbors))throw new InvalidDataException("AC15 neighbor manifest mismatch");
             foreach(var patch in patches) {
                 ulong h=patch.GetProperty("handle").GetUInt64();
-                ulong value=h==p.GetProperty("previous").GetUInt64()?p.GetProperty("next").GetUInt64():p.GetProperty("previous").GetUInt64();
-                if(patch.GetProperty("old").GetUInt64()!=added || patch.GetProperty("value").GetUInt64()!=value)throw new InvalidDataException("AC15 splice mismatch");
-                PatchLink(original,expected,h,patch.GetProperty("start").GetInt32(),patch.GetProperty("end").GetInt32(),added,value);
+                ulong old=h==previous?start:end;
+                ulong value=h==previous?next:previous;
+                if(patch.GetProperty("old").GetUInt64()!=old || patch.GetProperty("value").GetUInt64()!=value)throw new InvalidDataException("AC15 splice mismatch");
+                PatchLink(original,expected,h,patch.GetProperty("start").GetInt32(),patch.GetProperty("end").GetInt32(),old,value);
             }
             return neighbors;
         }

@@ -5507,6 +5507,14 @@ dwg_decode_add_object (Dwg_Data *restrict dwg, Bit_Chain *dat,
 
   int keep_annotation = cg_annotation_headers_only==2 &&
       (obj->type==DWG_TYPE_LWPOLYLINE || obj->type==DWG_TYPE_MTEXT || obj->type==DWG_TYPE_INSERT);
+  /* Some AC1021 files encode the cloud as a variable LWPOLYLINE class.
+     Resolve its file-specific number before skipping unrelated entities. */
+  if (cg_annotation_headers_only == 2 && obj->type >= 500 && dwg->dwg_class
+      && (unsigned)(obj->type - 500) < dwg->num_classes)
+    {
+      const char *name = dwg->dwg_class[obj->type - 500].dxfname;
+      keep_annotation = name && strEQc (name, "LWPOLYLINE");
+    }
   if(keep_annotation && cg_annotation_target) {
       Bit_Chain probe=*dat;Dwg_Handle handle={0};
       if(probe.version>=R_2000 && probe.version<=R_2007)bit_read_RL(&probe);

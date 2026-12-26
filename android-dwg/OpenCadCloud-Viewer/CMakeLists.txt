@@ -12,6 +12,16 @@ set_source_files_properties(${SOURCES} PROPERTIES COMPILE_OPTIONS "-include;${CM
 add_library(opencadcloud SHARED
  ${SOURCES}
  engine.cpp
+ scene/curves.cpp
+ scene/curve_snaps.cpp
+ scene/lines.cpp
+ scene/hatches.cpp
+ scene/blocks.cpp
+ scene/dimensions.cpp
+ scene/surfaces.cpp
+ text/labels.cpp
+ images/cad_ole_scene.cpp
+ scene/block_instances.cpp
  android_engine.cpp
  ../platform/android/io/decoder_io.cpp
  scene/gpu_pack.cpp

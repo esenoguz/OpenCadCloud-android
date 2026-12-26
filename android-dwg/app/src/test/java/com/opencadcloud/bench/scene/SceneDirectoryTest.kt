@@ -260,6 +260,24 @@ class SceneDirectoryTest {
         }
     }
 
+    @Test fun crossingBehindMoreThanNinetySixParallelLinesRemainsPickable() {
+        val data = ByteBuffer.allocate(24 * 121).order(java.nio.ByteOrder.nativeOrder())
+        repeat(120) { line ->
+            for (x in listOf(-1f, 1f))
+                data.putFloat(x).putFloat(line * .0001f).putInt(-1)
+        }
+        for (y in listOf(-1f, 1f)) data.putFloat(.025f).putFloat(y).putInt(-1)
+        data.flip()
+        val tile = RenderTile(0, 242, -1f, -1f, 1f, 1f)
+        val index = SnapIndex(ByteBuffer.allocate(0))
+        index.geometry = RenderScene(data, listOf(listOf(tile)))
+        val hit = checkNotNull(index.pick(MeasurePoint(0.0, 0.0), .05, null,
+            SnapOptions(setOf(SnapMode.APPARENT_INTERSECTION)), null))
+        assertEquals(11, hit.kind)
+        assertEquals(.025, hit.point.x, 1e-7)
+        assertEquals(0.0, hit.point.y, 1e-7)
+    }
+
     @Test fun shrinkingSelectionKeepsClosestSegmentsAcrossTilesAndPlacements() {
         val vertices = ByteBuffer.allocate(24 * 256 * 32).order(java.nio.ByteOrder.nativeOrder())
         val tiles = List(256) { tile ->
@@ -300,12 +318,14 @@ class SceneDirectoryTest {
         val mapped = index.readTree()!!
         val cached = SnapIndex.read(file, mapped)
         assertTrue(cached.gridHit)
+        assertTrue(cached.mappedOrder)
         assertTrue(cached.attach(scene, mapped))
         val broken = ByteBuffer.wrap(File(root, "$key.bvh").readBytes())
         val order = 24 + 4 * (128 * 128 + 1)
         broken.putInt(order, broken.getInt(order + 4))
         val fallback = SnapIndex.read(file, broken)
         assertFalse(fallback.gridHit)
+        assertFalse(fallback.mappedOrder)
         repeat(200) {
             val p = MeasurePoint(it + .1, it % 100 + .1)
             val hit = original.nearest(p, .25)

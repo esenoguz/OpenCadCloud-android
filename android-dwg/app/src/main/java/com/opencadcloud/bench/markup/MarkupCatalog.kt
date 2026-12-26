@@ -46,6 +46,7 @@ internal fun readMarkupCatalog(json: String, ox: Double, oy: Double, modelScale:
                 bounds,
                 it.optInt("color", 1),
                 it.optLong("createdAt", 0),
+                it.optBoolean("mtext", false),
             )
         }
     }

@@ -23,20 +23,8 @@ internal fun recentRows(files: List<LocalDrawing>, destination: (File) -> String
 }
 
 /** Durable originals: external VIEW URI grants can expire when the sending app closes. */
-class RecentDrawings(root: File) {
+class RecentDrawings(private val root: File) {
     private val store = LocalDrawings(root)
-
-    @Synchronized
-    fun remember(name: String, source: File, verifiedHash: String? = null): LocalDrawing {
-        val item =
-            (if (verifiedHash != null) store.saveVerified(name, source, verifiedHash)
-                else store.save(name) { source.inputStream() })
-                .drawing
-        File(item.file.path + ".hidden").delete()
-        check(item.file.setLastModified(System.currentTimeMillis()))
-        CadTextGlyphs.copySidecar(source, item.file)
-        return item
-    }
 
     /** One durable recent entry per source URI, even when its contents change. */
     @Synchronized
@@ -45,14 +33,26 @@ class RecentDrawings(root: File) {
         source: File,
         hash: String,
         aliases: List<File>,
+        openedFile: File? = null,
     ): LocalDrawing {
-        val known =
-            store
-                .list()
-                .filter { item -> aliases.any { it.canonicalFile == item.file.canonicalFile } }
-                .sortedByDescending { it.file.lastModified() }
+        // The source already supplies every possible alias. Looking these up directly
+        // avoids walking every unrelated drawing directory during the first frame.
+        val base = root.canonicalFile
+        val known = aliases.asSequence()
+            .map { it.canonicalFile }
+            .filter { file ->
+                val folder = file.parentFile
+                folder?.parentFile == base && folder.name.matches(Regex("[a-f0-9]{64}")) &&
+                    file.extension.equals("dwg", true) && file.isFile
+            }
+            // Keep the original library path spelling used in persisted URI keys.
+            .map { File(File(root, requireNotNull(it.parentFile).name), it.name) }
+            .distinct()
+            .sortedByDescending { it.lastModified() }
+            .toList()
         // Equal bytes from different origins must not share a writable destination.
-        val target = known.firstOrNull()?.file ?: run {
+        val opened = openedFile?.canonicalFile
+        val target = known.firstOrNull { it.canonicalFile == opened } ?: known.firstOrNull() ?: run {
             val entry = store.saveVerified(name, source, hash, reuse = false).drawing
             CadTextGlyphs.copySidecar(source, entry.file)
             check(entry.file.setLastModified(System.currentTimeMillis()))
@@ -61,6 +61,7 @@ class RecentDrawings(root: File) {
         // Keep the original observation for both conflict checks in replaceFile.
         val previousHash = CadTextGlyphs.sha256(target)
         if (previousHash != hash) {
+            check(target.canonicalFile != opened) { "Çizim değişti." }
             MarkupCommit.replaceFile(target, source, previousHash, hash)
             File(target.path + ".edited").writeText("markup")
         }
@@ -68,13 +69,13 @@ class RecentDrawings(root: File) {
         File(target.path + ".hidden").delete()
         check(target.setLastModified(System.currentTimeMillis()))
         // Hide historical snapshots; do not destroy files referenced by old shortcuts.
-        known.drop(1).forEach { File(it.file.path + ".hidden").writeText("") }
+        known.filterNot { it == target }.forEach { File(it.path + ".hidden").writeText("") }
         return LocalDrawing(target, target.name, target.length())
     }
 
     @Synchronized
-    fun clearHistory() {
-        store.list().forEach { File(it.file.path + ".hidden").writeText("") }
+    fun clearHistory(allowed: (File) -> Boolean) {
+        store.list().filter { allowed(it.file) }.forEach { File(it.file.path + ".hidden").writeText("") }
     }
 
     @Synchronized

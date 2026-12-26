@@ -32,15 +32,15 @@ private fun ViewerToolPanel(modifier: Modifier, content: @Composable ColumnScope
 
 @Composable
 internal fun DrawingToolPanel(modifier: Modifier, enabled: Boolean, onMode: (String) -> Unit) {
-    ViewerToolPanel(modifier) {
-        Row(Modifier.fillMaxWidth().height(LocalAppLayout.current.actionHeight),
-            verticalAlignment = Alignment.CenterVertically) {
-            DockButton("close", ui("Kapat"), modifier = Modifier.weight(1f)) { onMode("") }
-            DockButton("cloud", ui("Markup"), modifier = Modifier.weight(1f)) { onMode("cloudMarkup") }
-            DockButton("edit", photoLabel("Çiz", "Draw"), modifier = Modifier.weight(1f),
-                enabled = enabled) { onMode("pen") }
-            DockButton("mtext", photoLabel("MText Kutusu", "MText box"), modifier = Modifier.weight(1f),
-                enabled = enabled) { onMode("mtext") }
+    val layout = LocalAppLayout.current
+    Glass(modifier.widthIn(max = layout.dockWidth)
+        .padding(horizontal = layout.edge, vertical = layout.dockBottom).fillMaxWidth()) {
+        AdaptiveDockRow(5) {
+            DockButton("close", ui("Kapat")) { onMode("") }
+            DockButton("edit", ui("Çiz"), enabled = enabled) { onMode("pen") }
+            DockButton("cloud", ui("Markup")) { onMode("cloudMarkup") }
+            DockButton("photo", ui("Fotoğraf ekle"), enabled = enabled) { onMode("photos") }
+            DockButton("mtext", ui("MText Kutusu"), enabled = enabled) { onMode("mtext") }
         }
     }
 }
@@ -133,7 +133,7 @@ internal fun ReferenceMeasurePanel(
             ) {
                 Text("X,Y", color = ToolText, fontSize = 15.sp)
                 Spacer(Modifier.height(3.dp))
-                Text(photoLabel("Koordinat", "Coordinates"), color = ToolText, fontSize = 12.sp, maxLines = 1)
+                Text(ui("Koordinat"), color = ToolText, fontSize = 12.sp, maxLines = 1)
             }
 
         }
@@ -152,7 +152,7 @@ internal fun ReferenceMeasurePanel(
                 ) { DockLabel(icon, label, tint) }
             }
             action("close", ui("Kapat"), ui("Ölçümü kapat"), click = onClose)
-            action("settings", ui("Snap"), click = onSnap)
+            action("settings", ui("Ayarlar"), click = onSnap)
             val tint = if (lineweights) ToolBlue else ToolText
             Column(
                 Modifier.weight(1.35f).fillMaxHeight().toggleable(
@@ -171,7 +171,7 @@ internal fun ReferenceMeasurePanel(
                     }
                 }
                 Spacer(Modifier.height(4.dp))
-                Text(if (AppLanguage.code == "tr") "Kalınlık" else "Lineweight",
+                Text(ui("Kalınlık"),
                     color = tint, fontSize = LocalAppLayout.current.label,
                     lineHeight = LocalAppLayout.current.labelLine, maxLines = 1)
             }

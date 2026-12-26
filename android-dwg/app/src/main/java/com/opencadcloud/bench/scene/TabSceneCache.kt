@@ -15,9 +15,8 @@ internal data class TabScene(
     val target: String,
     val revision: String,
     val packet: VulkanScene?,
-) {
-    var frame: TabFrame? = null
-}
+    val sceneKey: String = "",
+)
 
 internal data class TabFrame(
     val bitmap: android.graphics.Bitmap, val pose: DrawingTransform,
@@ -39,11 +38,9 @@ internal data class TabFileStamp(val bytes: Long, val modified: FileTime, val ke
 
 /** All file checks run on the serial DWG worker. Cache loss always falls back to verified open. */
 internal class TabSceneCache {
-    private data class Entry(val value: TabScene, val files: Map<File,TabFileStamp?>, val bytes: Long)
+    private data class Entry(val value: TabScene, val files: Map<File,TabFileStamp?>, val bytes: Long,
+                             val sources: List<File>)
     private val entries = LinkedHashMap<File,Entry>(8,.75f,true)
-
-    @Synchronized fun entry(scene: RenderScene): TabScene? =
-        entries.values.firstOrNull { it.value.scene === scene }?.value
 
     @Synchronized fun clear() = entries.clear()
     @Synchronized fun retain(open: Set<File>) { entries.keys.retainAll(open) }
@@ -74,7 +71,7 @@ internal class TabSceneCache {
                 return
             }
             synchronized(this) {
-                entries[value.original] = Entry(value,watched,bytes)
+                entries[value.original] = Entry(value,watched,bytes,sources)
                 trim(limit)
             }
         }
@@ -86,7 +83,8 @@ internal class TabSceneCache {
             entries[original]
         } ?: return null
         if (entry.value.target == target && runCatching {
-            entry.files.all { (file, stamp) -> TabFileStamp.read(file) == stamp }
+            entry.files.all { (file, stamp) -> TabFileStamp.read(file) == stamp } &&
+                entry.sources.all { CadTextGlyphs.sha256(it) == entry.value.revision }
         }.getOrDefault(false)) return entry.value
         synchronized(this) { entries.remove(original) }
         return null

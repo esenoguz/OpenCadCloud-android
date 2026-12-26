@@ -5,6 +5,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class RenderingContractTest {
+    @Test fun savedTextHasItsOwnTypeAndEditableBounds() {
+        val rows = readMarkupCatalog(
+            """[{"handle":"31","rect":[3,6,20,8],"note":"{\\fArial|b0|i0;\\W1;\\Q0;\\pxqc;Ölçü\\P2}","mtext":true},
+                {"handle":"34","rect":[1,2,3,4],"note":"Cloud"}]""",
+            1.0, 2.0, 2.0,
+        )
+        val text = rows.single(MarkupEntry::mtext)
+        assertEquals("Ölçü\n2", text.note)
+        assertEquals(MeasurePoint(1.0, 2.0) to MeasurePoint(11.0, 6.0), text.bounds)
+        assertEquals("Cloud", rows.single { !it.mtext }.note)
+    }
+
     @Test fun allTypefaceStyles() {
         assertEquals(0, typefaceStyle(false, false))
         assertEquals(1, typefaceStyle(true, false))

@@ -177,6 +177,47 @@ object NativeText {
     private val glyphCache = LinkedHashMap<GlyphKey, OutlineGlyph>(128, .75f, true)
     private var glyphCacheBytes = 0
 
+    private fun forEachEdge(path: Path, emit: (Float, Float, Float, Float) -> Unit) {
+        val iterator = androidx.graphics.path.PathIterator(path)
+        val q = FloatArray(8)
+        var startX = 0f
+        var startY = 0f
+        var lastX = 0f
+        var lastY = 0f
+        fun edge(u: Float, v: Float) {
+            if (u != lastX || v != lastY) {
+                emit(lastX, lastY, u, v)
+            }
+            lastX = u
+            lastY = v
+        }
+        while (iterator.hasNext()) when (iterator.next(q)) {
+            androidx.graphics.path.PathSegment.Type.Move -> {
+                startX = q[0]
+                startY = q[1]
+                lastX = startX
+                lastY = startY
+            }
+            androidx.graphics.path.PathSegment.Type.Line -> edge(q[2], q[3])
+            androidx.graphics.path.PathSegment.Type.Quadratic -> {
+                edge(
+                    GlyphCurves.quadratic(q[0], q[2], q[4], .5f),
+                    GlyphCurves.quadratic(q[1], q[3], q[5], .5f),
+                )
+                edge(q[4], q[5])
+            }
+            androidx.graphics.path.PathSegment.Type.Cubic -> {
+                edge(
+                    GlyphCurves.cubic(q[0], q[2], q[4], q[6], .5f),
+                    GlyphCurves.cubic(q[1], q[3], q[5], q[7], .5f),
+                )
+                edge(q[6], q[7])
+            }
+            androidx.graphics.path.PathSegment.Type.Close -> edge(startX, startY)
+            else -> Unit
+        }
+    }
+
     private fun glyph(char: String): OutlineGlyph {
         val key =
             GlyphKey(char, paint.typeface, paint.textSize, paint.textScaleX, paint.letterSpacing)
@@ -207,47 +248,12 @@ object NativeText {
                 }
             }
         }
-        val iterator = androidx.graphics.path.PathIterator(path)
-        val q = FloatArray(8)
         val edges = ArrayList<Float>()
-        var startX = 0f
-        var startY = 0f
-        var lastX = 0f
-        var lastY = 0f
-        fun edge(u: Float, v: Float) {
-            if (u != lastX || v != lastY) {
-                edges.add(lastX / 72f)
-                edges.add(-lastY / 72f)
-                edges.add(u / 72f)
-                edges.add(-v / 72f)
-            }
-            lastX = u
-            lastY = v
-        }
-        while (iterator.hasNext()) when (iterator.next(q)) {
-            androidx.graphics.path.PathSegment.Type.Move -> {
-                startX = q[0]
-                startY = q[1]
-                lastX = startX
-                lastY = startY
-            }
-            androidx.graphics.path.PathSegment.Type.Line -> edge(q[2], q[3])
-            androidx.graphics.path.PathSegment.Type.Quadratic -> {
-                edge(
-                    GlyphCurves.quadratic(q[0], q[2], q[4], .5f),
-                    GlyphCurves.quadratic(q[1], q[3], q[5], .5f),
-                )
-                edge(q[4], q[5])
-            }
-            androidx.graphics.path.PathSegment.Type.Cubic -> {
-                edge(
-                    GlyphCurves.cubic(q[0], q[2], q[4], q[6], .5f),
-                    GlyphCurves.cubic(q[1], q[3], q[5], q[7], .5f),
-                )
-                edge(q[6], q[7])
-            }
-            androidx.graphics.path.PathSegment.Type.Close -> edge(startX, startY)
-            else -> Unit
+        forEachEdge(path) { x, y, u, v ->
+            edges.add(x / 72f)
+            edges.add(-y / 72f)
+            edges.add(u / 72f)
+            edges.add(-v / 72f)
         }
         val result = OutlineGlyph(originalAdvance, edges.toFloatArray())
         if (!intentionalBlank) {
@@ -280,9 +286,48 @@ object NativeText {
         return result
     }
 
+    private fun boxOutline(raw: String, wrap: Double): FloatArray? {
+        if (!DwgEncoding.isNativeBox(raw)) return null
+        val text = markupPlainText(raw)
+        // Keep complete lines together so Android shapes joined letters and bidi runs.
+        if (text.length > 2048 || '\t' in text) return null
+        val lines = MarkupLines(text)
+        val layout = markupParagraph(lines.display) { monochromeEmojiTypeface }
+        val scale = lines.paragraphScale(layout.width, layout.height, wrap).toFloat()
+        // cadTextPlacement centers this rectangle on the MTEXT insertion point.
+        // Use the entire paragraph, including blank rows, rather than the ink bounds.
+        val edges = ArrayList<Float>()
+        edges.add(0f)
+        edges.add(-layout.height * scale)
+        edges.add(layout.width * scale)
+        edges.add(0f)
+        val path = Path()
+        for (line in 0 until layout.lineCount) {
+            val start = layout.getLineStart(line)
+            val end = layout.getLineEnd(line)
+            val row = lines.display.substring(start, end).removeSuffix("\n")
+            if (row.isBlank()) continue
+            path.rewind()
+            layout.boxLinePath(line, row, path)
+            if (path.isEmpty) return null
+            forEachEdge(path) { x, y, u, v ->
+                edges.add(x * scale)
+                edges.add(-y * scale)
+                edges.add(u * scale)
+                edges.add(-v * scale)
+                edges.add(0f)
+                edges.add(1f)
+            }
+        }
+        return edges.toFloatArray()
+    }
+
+    private val textTokens = Regex("\\n|\\t|[^\\S\\n\\t]+|[^\\s]+")
+
     @JvmStatic
     fun outline(raw: String, wrap: Double, font: String, baseHeight: Double): FloatArray {
         require(raw.length <= 8192) { "CAD text is too large" }
+        boxOutline(raw, wrap)?.let { return it }
         val key = "$font:$wrap:$baseHeight:$raw"
         cache[key]?.let {
             return it
@@ -298,9 +343,11 @@ object NativeText {
             (wrap * cap).toFloat().takeIf { it > 0 && it.isFinite() } ?: Float.POSITIVE_INFINITY
         val styleName = font.uppercase(java.util.Locale.ROOT)
         val exactGlyphs = strokes[styleName].orEmpty()
-        // Version-local exact SHX/BIGFONT data always wins over bundled substitutes.
-        fun stroke(char: String) = exactGlyphs[char] ?: substituteGlyph(styleName, char)
-        val vertices = ArrayList<Float>()
+        // Box MTEXT explicitly requests a sans face, overriding the drawing's SHX style.
+        val useBoxFace = DwgEncoding.usesBoxTypeface(raw)
+        fun stroke(char: String) =
+            if (useBoxFace) null else exactGlyphs[char] ?: substituteGlyph(styleName, char)
+        val vertices = OutlineBuffer()
         var x = 0f
         var y = 0f
         var lineHeight = cap * (5f / 3f)
@@ -323,8 +370,8 @@ object NativeText {
             paint.textSize = 100f * style.height
             paint.textScaleX = style.width
             paint.letterSpacing = (style.tracking - 1f) * .5f
-            for (token in
-                Regex("\\n|\\t|[^\\S\\n\\t]+|[^\\s]+").findAll(run.text).map { it.value }) {
+            for (match in textTokens.findAll(run.text)) {
+                val token = match.value
                 if (token == "\n") {
                     newline()
                     continue
@@ -339,7 +386,6 @@ object NativeText {
                     continue
                 }
                 // Work by Unicode code point: supplementary CJK must not split surrogate pairs.
-                val chars = token.codePoints().toArray().map { String(Character.toChars(it)) }
                 fun typeface(char: String): Typeface {
                     val code = char.codePointAt(0)
                     val cjk =
@@ -360,23 +406,30 @@ object NativeText {
                         typefaceStyle(style.bold, style.italic),
                     )
                 }
-                fun advance(char: String): Float {
-                    paint.typeface = typeface(char)
-                    return stroke(char)?.let { it.advance * cap * style.height * style.width }
-                        ?: glyph(char).advance
+                // Measure whole words only for bounded paragraphs. Keep the original
+                // double sum for wrap decisions and float accumulation for placement.
+                if (x > 0 && limit.isFinite()) {
+                    var width = 0.0
+                    forEachSymbol(token) { char ->
+                        val shape = stroke(char)
+                        width += if (shape != null) shape.advance * cap * style.height * style.width
+                        else {
+                            paint.typeface = typeface(char)
+                            glyph(char).advance
+                        }
+                    }
+                    if (x + width > limit) newline()
                 }
-                if (x > 0 && x + chars.sumOf { advance(it).toDouble() } > limit) newline()
-                for (char in chars) {
-                    val step = advance(char)
-                    if (x > 0 && x + step > limit) newline()
+                forEachSymbol(token) { char ->
                     val glyph = stroke(char)
+                    val fallback = if (glyph == null) {
+                        paint.typeface = typeface(char)
+                        glyph(char)
+                    } else null
+                    val step = fallback?.advance ?: checkNotNull(glyph).advance * cap * style.height * style.width
+                    if (x > 0 && x + step > limit) newline()
                     fun segment(a: Float, b: Float, u: Float, v: Float, filled: Boolean) {
-                        vertices.add(a)
-                        vertices.add(b)
-                        vertices.add(u)
-                        vertices.add(v)
-                        vertices.add(style.color.toFloat())
-                        vertices.add(if (filled) 1f else 0f)
+                        vertices.edge(a, b, u, v, style.color, filled)
                         minX = minOf(minX, a, u)
                         maxX = maxOf(maxX, a, u)
                         minY = minOf(minY, b, v)
@@ -397,8 +450,7 @@ object NativeText {
                     } else {
                         fallbackGlyphsUsed++
                         fallbackStyles[font] = (fallbackStyles[font] ?: 0) + 1
-                        paint.typeface = typeface(char)
-                        val outline = glyph(char).edges
+                        val outline = checkNotNull(fallback).edges
                         for (i in outline.indices step 4) segment(
                             x / cap + outline[i],
                             -y / cap + outline[i + 1],
@@ -412,12 +464,7 @@ object NativeText {
                 }
             }
         }
-        val result = FloatArray(vertices.size + 4)
-        result[0] = minX
-        result[1] = minY
-        result[2] = maxX
-        result[3] = maxY
-        for (i in vertices.indices) result[i + 4] = vertices[i]
+        val result = vertices.finish(minX, minY, maxX, maxY)
         val bytes = result.size * 4
         if (bytes <= 2 * 1024 * 1024) {
             while (cacheBytes + bytes > 2 * 1024 * 1024 && cache.isNotEmpty()) {
@@ -449,6 +496,7 @@ object NativeText {
         checkpoint()
         val styleName = font.uppercase(java.util.Locale.ROOT)
         val exact = strokes[styleName].orEmpty()
+        val useBoxFace = DwgEncoding.usesBoxTypeface(raw)
         var edgeCount = 0
         val runs = com.opencadcloud.independent.NativeMtextBridge.parse(raw, baseHeight.toFloat(), cancellation).map { run ->
             paint.textSize = 100f * run.height
@@ -461,7 +509,7 @@ object NativeText {
                     com.opencadcloud.independent.NativeMtextGeometry.Glyph(false, floatArrayOf(), code, 0f)
                 } else {
                     val char = String(Character.toChars(code))
-                    val stroke = exact[char] ?: substituteGlyph(styleName, char)
+                    val stroke = if (useBoxFace) null else exact[char] ?: substituteGlyph(styleName, char)
                     val prepared = if (stroke != null) {
                         com.opencadcloud.independent.NativeMtextGeometry.Glyph(
                             true, stroke.segments, code, stroke.advance * 72f * run.height * run.width,

@@ -1,14 +1,22 @@
 #include <algorithm>
+#include <memory>
 #include "motion_lod.h"
 #include "section_crc.h"
 #include "motion_detail.h"
 #include "geometry_upload.h"
+#include "upload_ranges.h"
+#include "draw_visibility.h"
+#include "fill_visibility.h"
+#include "stroke_visibility.h"
+#include "stroke_compaction.h"
 #include "preview_grid.h"
+#include "../geometry/polyline_width.h"
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <android/trace.h>
 #include <array>
 #include <chrono>
+#include <future>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -21,6 +29,7 @@
 #include <vulkan/vulkan.h>
 #include "scene_draw_order.hpp"
 #include "rgba_upload.hpp"
+#include "lineweight.glsl"
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_opencadcloud_bench_SectionCrc_supported(JNIEnv*, jobject) {
@@ -29,6 +38,31 @@ Java_com_opencadcloud_bench_SectionCrc_supported(JNIEnv*, jobject) {
 #else
   return JNI_FALSE;
 #endif
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_opencadcloud_bench_SnapGridValidation_checkMapped(JNIEnv *env, jobject, jobject ids, jint count) {
+  // An IntBuffer reports capacity in IDs. SnapIndex caps the source at 48 MB
+  // with at least 12 bytes per node. Never trust IDs to index the bitset.
+  if (!ids || count < 0 || count > 4000000 || env->GetDirectBufferCapacity(ids) < count)
+    return JNI_FALSE;
+  const auto *data = static_cast<const uint8_t *>(env->GetDirectBufferAddress(ids));
+  if (!data && count) return JNI_FALSE;
+  try {
+    std::vector<uint64_t> seen((count + 63) / 64);
+    for (int i = 0; i < count; ++i) {
+      uint32_t word;
+      std::memcpy(&word, data + i * 4, sizeof(word));
+      const uint32_t id = __builtin_bswap32(word);  // big-endian disk, little-endian Android
+      if (id >= static_cast<uint32_t>(count)) return JNI_FALSE;
+      const uint64_t bit = uint64_t{1} << (id % 64);
+      if (seen[id / 64] & bit) return JNI_FALSE;
+      seen[id / 64] |= bit;
+    }
+    return JNI_TRUE;
+  } catch (const std::bad_alloc &) {
+    return JNI_FALSE;
+  }
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -142,23 +176,37 @@ public:
   bool winding{};
   VkRenderPass renderPass{};
   VkCommandPool pool{};
+  struct Transfer {
+    VkCommandBuffer command{};
+    VkFence fence{};
+  };
+  // Two 16 MiB command payloads share the previous 32 MiB transfer limit.
+  std::array<Transfer, 2> transfers{};
+  size_t nextTransfer = 0;
   VkDescriptorSetLayout descriptorLayout{};
   VkPipelineLayout pipelineLayout{};
   VkDescriptorPool descriptors{};
   VkPipeline compute{}, imagePipeline{};
   bool packedPreview=false;
-  std::array<VkPipeline, 7> pipelines{};
+  std::array<VkPipeline, 10> pipelines{};
   VkSampler sampler{};
   std::vector<Buffer> ownedBuffers;
   Buffer geometry{}, matrices{}, metadata{};
   std::vector<Buffer> cameras, indirect;
+  // Each swapchain image has its own snapshot behind the 96-byte camera/grid header.
+  std::vector<jint> layerPalette;
+  uint64_t paletteRevision = 1;
+  std::vector<uint64_t> uploadedPalette;
   std::vector<VkDescriptorSet> sets;
   std::vector<std::vector<VkDescriptorSet>> imageSets;
   std::vector<std::array<VkCommandBuffer, 3>> commands;
   std::vector<Texture> textures;
   std::vector<VkDeviceSize> offsets;
+  int mainLines = -1;
+  std::vector<upload_ranges::Range> pendingLines;
   std::vector<uint32_t> lengths;
   std::vector<Draw> draws;
+  std::vector<draw_visibility::Bounds> drawGroups;
   std::array<std::vector<opencadcloud::vulkan::SceneDrawStep>,3> drawOrder;
   std::array<uint32_t, 3> first{}, count{};
   std::array<VkSemaphore, 2> acquired{};
@@ -171,6 +219,133 @@ public:
   bool captureSupported{}, hasFrame{};
   bool multiDraw{}, bresenham{};
   bool runLogged[3]{};
+  // Immutable per-draw routing shared by pipeline selection and CPU compaction.
+  struct DrawPath {
+    bool singleLine = false;
+    bool sampleTest = false;
+    uint8_t copies = 1;
+    // Fills and strokes never share a primitive. Each indexes its own box pool.
+    uint32_t boundsBase = fill_visibility::noIndex;
+  };
+  std::vector<DrawPath> paths;
+  std::vector<draw_visibility::Bounds> strokeBounds;
+  std::vector<stroke_compaction::Model> previewModels;
+  static constexpr uint32_t modelsPerImage = 32768;
+  uint32_t modelSlices = 0;
+  float previousScaleX = 0, previousScaleY = 0;
+
+  // Append a private 1 MiB slice per image only for dense verified previews.
+  // Never read transforms back from potentially uncached mapped GPU memory.
+  void uploadModels(const float *source, VkDeviceSize bytes) {
+    const auto &limits = properties.limits;
+    const auto extra = images.size() * modelsPerImage * sizeof(stroke_compaction::Model);
+    if (compactDraws() && images.size() <= 4 && bytes <= (8u << 20) &&
+        bytes + extra <= limits.maxStorageBufferRange &&
+        budget >= allocationBytes + bytes * 2 + extra + (128ull << 20) &&
+        bresenham && limits.standardSampleLocations &&
+        stroke_visibility::verifiedRasterizer(properties.vendorID, properties.deviceID,
+                                              properties.driverVersion, limits.subPixelPrecisionBits)) {
+      uint64_t placements = 0;
+      for (uint32_t k = first[1]; k < first[1] + count[1]; ++k) {
+        const auto &d = draws[k];
+        if (paths[k].singleLine && d.mode == 2 && d.stride == 12 && d.instances >= 6)
+          placements += d.instances;
+      }
+      if (placements >= 8192) {
+        try {
+          previewModels.resize(bytes / sizeof(stroke_compaction::Model));
+          std::memcpy(previewModels.data(), source, bytes);
+          modelSlices = uint32_t(images.size());
+        } catch (const std::bad_alloc &) {
+          // Keep ordinary endpoint trimming under CPU memory pressure.
+        }
+      }
+    }
+    matrices = buffer(bytes + (modelSlices ? extra : 0), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::memcpy(matrices.mapped, source, bytes);
+  }
+  bool directPalette = true;
+
+  // Only unweighted repeated lines with direct model addressing. The
+  // reduced line endpoints are a subset of the same original vertex range.
+  void indexPreviewStrokes(const std::vector<const uint8_t *> &sources, const float *models) {
+    const auto &limits = properties.limits;
+    if (!models || !bresenham || !limits.standardSampleLocations ||
+        !stroke_visibility::verifiedRasterizer(properties.vendorID, properties.deviceID,
+                                              properties.driverVersion, limits.subPixelPrecisionBits))
+      return;
+    constexpr uint32_t limit = 65536; // At most 1 MiB of placement boxes.
+    const uint32_t end = first[1] + count[1];
+    const auto eligible = [&](uint32_t k) {
+      const auto &d = draws[k];
+      return paths[k].singleLine && d.mode == 2 && d.stride == 12 && d.count &&
+             d.count <= 32766 && sources[d.buffer] != nullptr;
+    };
+    uint32_t total = 0;
+    for (uint32_t k = first[1]; k < end; ++k) {
+      if (eligible(k)) total += std::min(draws[k].instances, limit - total);
+    }
+    if (total < 1024) return;
+    try {
+      strokeBounds.reserve(total);
+    } catch (const std::bad_alloc &) {
+      return;
+    }
+    for (uint32_t k = first[1]; k < end; ++k) {
+      const auto &d = draws[k];
+      if (!eligible(k) || d.instances > total - strokeBounds.size()) continue;
+      const auto *vertices = sources[d.buffer] + size_t(d.first) * 12;
+      const auto box = fill_visibility::localBounds(vertices, d.count);
+      if (!(box[0] >= -2 && box[1] >= -2 && box[2] <= 2 && box[3] <= 2)) continue;
+      const auto start = strokeBounds.size();
+      for (uint32_t i = 0; i < d.instances; ++i) {
+        const auto *m = models + 8 * (d.model + i);
+        if (m[6] != 0 || !std::all_of(m, m + 6, [](float v) { return std::abs(v) <= 2.f; }))
+          break;
+        const auto world = fill_visibility::transformed(box, m);
+        if (!(world[0] >= -2 && world[1] >= -2 && world[2] <= 2 && world[3] <= 2)) break;
+        strokeBounds.push_back(world);
+      }
+      if (strokeBounds.size() - start == d.instances)
+        paths[k].boundsBase = uint32_t(start);
+      else
+        strokeBounds.resize(start);
+    }
+  }
+
+  fill_visibility::Index fillIndex;
+
+  // Level 1 is the interactive preview. Full detail, stencil, palette,
+  // line and non-compact paths retain the original draw records.
+  void indexPreviewFills(const std::vector<const uint8_t *> &sources, const float *models) {
+    if (!models) return;
+    const auto eligible = [&](uint32_t k) {
+      const auto &d = draws[k];
+      return paths[k].sampleTest && d.stride == 12 &&
+             ((d.mode == 0 && d.instances == 1 && d.count >= 2 * fill_visibility::blockVertices) ||
+              (d.mode == 2 && d.count >= 24));
+    };
+    const uint32_t end = first[1] + count[1];
+    uint64_t blocks = 0;
+    for (uint32_t k = first[1]; k < end && blocks < fill_visibility::maxBlocks; ++k) {
+      if (!eligible(k)) continue;
+      const auto &d = draws[k];
+      blocks += uint64_t(fill_visibility::blocksFor(d.count)) * d.instances;
+    }
+    if (!fillIndex.reserve(uint32_t(std::min<uint64_t>(blocks, fill_visibility::maxBlocks)))) return;
+    for (uint32_t k = first[1]; k < end; ++k) {
+      if (!eligible(k)) continue;
+      const auto &d = draws[k];
+      const auto *src = sources[d.buffer];
+      if (!src) continue;
+      paths[k].boundsBase = fillIndex.add(src + size_t(d.first) * d.stride, d.count,
+                                        models + 8 * d.model, d.instances);
+    }
+  }
+
+  bool directTransform(uint32_t stride) const {
+    return compactDraws() && (stride != 16 || directPalette);
+  }
   PFN_vkCmdDrawIndirectCountKHR drawCount{};
   struct Run {uint32_t base, size;};
   std::array<std::vector<Run>,3> drawRuns;
@@ -226,6 +401,9 @@ public:
       if (pipelineCache) vkDestroyPipelineCache(device, pipelineCache, nullptr);
       if (pool)
         vkDestroyCommandPool(device, pool, nullptr);
+      for (const auto &transfer : transfers)
+        if (transfer.fence)
+          vkDestroyFence(device, transfer.fence, nullptr);
       for (auto f : fences)
         if (f)
           vkDestroyFence(device, f, nullptr);
@@ -413,10 +591,21 @@ public:
     VKC(vkCreateImageView(device, &info, nullptr, &result));
     return result;
   }
-  void init(JNIEnv *env, jobject surf, uint64_t maxBytes) {
-    budget = maxBytes;
+  void attachWindow(JNIEnv *env, jobject surf) {
     window = ANativeWindow_fromSurface(env, surf);
     require(window, "Invalid Android surface");
+    VkAndroidSurfaceCreateInfoKHR sc{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+    sc.window = window;
+    VKC(vkCreateAndroidSurfaceKHR(instance, &sc, nullptr, &surface));
+  }
+
+  bool supportsWindow() const {
+    VkBool32 present = VK_FALSE;
+    VKC(vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &present));
+    return present == VK_TRUE;
+  }
+
+  void initDevice(JNIEnv *env, jobject surf) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "OpenCadCloud retained lab";
     app.apiVersion = VK_API_VERSION_1_1;
@@ -426,10 +615,7 @@ public:
     ic.enabledExtensionCount = 2;
     ic.ppEnabledExtensionNames = extensions;
     VKC(vkCreateInstance(&ic, nullptr, &instance));
-    VkAndroidSurfaceCreateInfoKHR sc{
-        VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
-    sc.window = window;
-    VKC(vkCreateAndroidSurfaceKHR(instance, &sc, nullptr, &surface));
+    if (surf) attachWindow(env, surf);
     uint32_t n = 0;
     VKC(vkEnumeratePhysicalDevices(instance, &n, nullptr));
     std::vector<VkPhysicalDevice> devices(n);
@@ -443,9 +629,9 @@ public:
       std::vector<VkQueueFamilyProperties> props(qn);
       vkGetPhysicalDeviceQueueFamilyProperties(candidate, &qn, props.data());
       for (uint32_t q = 0; q < qn; q++) {
-        VkBool32 present = 0;
-        VKC(vkGetPhysicalDeviceSurfaceSupportKHR(candidate, q, surface,
-                                                 &present));
+        VkBool32 present = VK_TRUE;
+        if (surface)
+          VKC(vkGetPhysicalDeviceSurfaceSupportKHR(candidate, q, surface, &present));
         if (present && (props[q].queueFlags &
                         (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
                            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
@@ -522,6 +708,10 @@ public:
     VKC(vkCreateDevice(physical, &dc, nullptr, &device));
     if(canCompact)drawCount=reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(device,"vkCmdDrawIndirectCountKHR"));
     vkGetDeviceQueue(device, family, 0, &queue);
+  }
+
+  void initFrames(uint64_t maxBytes) {
+    budget = maxBytes;
     createSwapchain();
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pi.queueFamilyIndex = family;
@@ -607,6 +797,7 @@ public:
     VKC(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps));
     uint32_t fn = 0;
     VKC(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &fn, nullptr));
+    require(fn > 0, "Surface has no Vulkan formats");
     std::vector<VkSurfaceFormatKHR> formats(fn);
     VKC(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &fn,
                                              formats.data()));
@@ -631,8 +822,10 @@ public:
     VKC(vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &modeCount, nullptr));
     std::vector<VkPresentModeKHR> modes(modeCount);
     VKC(vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &modeCount, modes.data()));
-    // With input-driven frames prefer the newest camera position on supported surfaces.
-    const bool mailbox = (!caps.maxImageCount || caps.maxImageCount >= 4) &&
+    // Keep the latest position for light scenes. On dense previews FIFO
+    // reduced multi-refresh gaps without changing the submitted geometry.
+    const bool orderedPresentation = drawCount && fill_visibility::densePreview(draws);
+    const bool mailbox = !orderedPresentation && (!caps.maxImageCount || caps.maxImageCount >= 4) &&
         std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end();
     uint32_t imageCount = std::max(mailbox ? 4u : 3u, caps.minImageCount);
     if (caps.maxImageCount)
@@ -680,12 +873,14 @@ public:
     for (auto im : images)
       views.push_back(imageView(im, format));
   }
-  bool resize() {
+  bool releaseSwapchain() {
     drainAcquired();
     planValid=false;
     if (readback.buffer) return false; // Captures own an extent-sized staging buffer.
     hasFrame = false;
     VKC(vkDeviceWaitIdle(device));
+    for (auto &transfer : transfers)
+      retireTransfer(transfer, true);
     for (auto &row : commands)
       for (auto c : row) vkFreeCommandBuffers(device, pool, 1, &c);
     commands.clear();
@@ -698,6 +893,10 @@ public:
     finished.clear();
     vkDestroySwapchainKHR(device, swapchain, nullptr);
     swapchain = VK_NULL_HANDLE;
+    images.clear();
+    return true;
+  }
+  bool rebuildSwapchain() {
     const auto previousFormat = format;
     createSwapchain();
     // A driver may change image count or format. Let the existing full rebuild handle it.
@@ -716,6 +915,43 @@ public:
     __android_log_print(ANDROID_LOG_INFO, "RetainedVulkan", "resized retained GPU geometry %ux%u", extent.width, extent.height);
     return true;
   }
+  bool resize(JNIEnv *env = nullptr, jobject current = nullptr) {
+    if (!releaseSwapchain()) return false;
+    if (current) {
+      // SurfaceHolder reuses the Java Surface when the underlying native
+      // window changes. Release its old connection before querying the new one.
+      vkDestroySurfaceKHR(instance, surface, nullptr);
+      surface = VK_NULL_HANDLE;
+      ANativeWindow_release(window);
+      window = nullptr;
+      attachWindow(env, current);
+      if (!supportsWindow()) return false;
+    }
+    return rebuildSwapchain();
+  }
+
+  // A detached tab owns GPU buffers but no presentation resources, Android
+  // window or Java buffers. Only complete, immutable uploads are eligible.
+  bool detachTab() {
+    if (streamId >= 0 || !capturePath.empty() || !releaseSwapchain()) return false;
+    vkDestroySurfaceKHR(instance, surface, nullptr);
+    surface = VK_NULL_HANDLE;
+    ANativeWindow_release(window);
+    window = nullptr;
+    return true;
+  }
+  bool attachTab(JNIEnv *env, jobject surf, uint64_t limit) {
+    if (surface || window || swapchain || limit < allocationBytes) return false;
+    budget = limit;
+    window = ANativeWindow_fromSurface(env, surf);
+    if (!window) return false;
+    VkAndroidSurfaceCreateInfoKHR sc{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+    sc.window = window;
+    VKC(vkCreateAndroidSurfaceKHR(instance, &sc, nullptr, &surface));
+    VkBool32 present = VK_FALSE;
+    VKC(vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &present));
+    return present && rebuildSwapchain();
+  }
   VkShaderModule shader(const uint32_t *code, size_t bytes) {
     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     info.codeSize = bytes;
@@ -725,8 +961,8 @@ public:
     return m;
   }
   void pipelinesCreate() {
-    std::array<VkDescriptorSetLayoutBinding, 5> bindings{};
-    for (uint32_t i = 0; i < 5; i++) {
+    std::array<VkDescriptorSetLayoutBinding, 6> bindings{};
+    for (uint32_t i = 0; i < bindings.size(); i++) {
       bindings[i].binding = i;
       bindings[i].descriptorCount = 1;
       bindings[i].stageFlags = VK_SHADER_STAGE_ALL;
@@ -737,7 +973,7 @@ public:
     }
     VkDescriptorSetLayoutCreateInfo li{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    li.bindingCount = 5;
+    li.bindingCount = bindings.size();
     li.pBindings = bindings.data();
     VKC(vkCreateDescriptorSetLayout(device, &li, nullptr, &descriptorLayout));
     VkPushConstantRange push{VK_SHADER_STAGE_ALL, 0, 8};
@@ -773,7 +1009,12 @@ public:
     VkShaderModule preview = packedPreview ? shader(previewSpv,sizeof(previewSpv)) : VK_NULL_HANDLE;
     auto mvs=shader(markupVertex,sizeof(markupVertex));
     auto mfs=shader(markupFragment,sizeof(markupFragment));
-    for (int kind = 0; kind <= 9; kind++) {
+    // The last three pipelines reuse line layouts (plain, palette, packed)
+    // with stroke expansion specialized out.
+    constexpr int lineLayouts[] = {0, 1, 8};
+    for (int variant = 0; variant < 13; ++variant) {
+      const bool thin = variant >= 10;
+      const int kind = thin ? lineLayouts[variant - 10] : variant;
       if (kind==8 && !packedPreview) continue;
       const bool markup=kind==9;
       const bool packed = kind == 8;
@@ -785,7 +1026,7 @@ public:
                                            VK_VERTEX_INPUT_RATE_VERTEX};
       std::array<VkVertexInputAttributeDescription, 3> attributes{
           {{0, 0, packed ? VK_FORMAT_R16G16_SINT : VK_FORMAT_R32G32_SFLOAT, 0},
-           {1, 0, image ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM,
+           {1, 0, image ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R32_UINT,
             packed ? 4u : 8u},
            {2, 0, VK_FORMAT_R32_SFLOAT, stride == 16 ? 12u : 0u}}};
       VkPipelineVertexInputStateCreateInfo vi{
@@ -844,6 +1085,14 @@ public:
             VK_SHADER_STAGE_VERTEX_BIT, markup ? mvs : grid ? gvs : image ? ivs : packed ? preview : vs, "main", nullptr},
            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
             VK_SHADER_STAGE_FRAGMENT_BIT, markup ? mfs : grid ? gfs : image ? ifs : fs, "main", nullptr}}};
+      // Compact draws can use firstInstance as a transform index when every
+      // instance represents exactly one placement. The fallback uses a draw ID.
+      const bool direct = directTransform(stride);
+      const VkBool32 options[] = {VK_TRUE, direct, direct && stride == 16};
+      const VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+      const VkSpecializationInfo singleCopy{multiDraw ? 3u : 1u, entries, sizeof(options), options};
+      if (thin || kind == 2 || kind == 3)
+        stages[0].pSpecializationInfo = &singleCopy;
       VkGraphicsPipelineCreateInfo gp{
           VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
       gp.stageCount = 2;
@@ -869,9 +1118,10 @@ public:
       gp.pDepthStencilState = &ds;
       gp.layout = pipelineLayout;
       gp.renderPass = renderPass;
+      const int slot = thin ? variant - 3 : packed ? 6 : kind >= 5 ? kind - 1 : kind;
       result =
           vkCreateGraphicsPipelines(device, pipelineCache, 1, &gp, nullptr,
-                                    markup ? &markupPipeline : grid ? &gridPipeline : image ? &imagePipeline : &pipelines[packed ? 6 : kind >= 5 ? kind - 1 : kind]);
+                                    markup ? &markupPipeline : grid ? &gridPipeline : image ? &imagePipeline : &pipelines[slot]);
       VKC(result);
     }
     if(preview) vkDestroyShaderModule(device,preview,nullptr);
@@ -888,14 +1138,163 @@ public:
     VKC(vkAllocateCommandBuffers(device, &ai, &c));
     return c;
   }
-  void oneTime(VkCommandBuffer c) {
+  // A command owns its vkCmdUpdateBuffer bytes until its submission finishes.
+  // Reclaim only completed commands during drawing. Wait only before reusing
+  // an occupied slot or releasing a staging buffer needed by a one-off copy.
+  void retireTransfer(Transfer &transfer, bool wait) {
+    if (!transfer.command) return;
+    const auto status = vkGetFenceStatus(device, transfer.fence);
+    if (status == VK_NOT_READY) {
+      if (!wait) return;
+      VKC(vkWaitForFences(device, 1, &transfer.fence, VK_TRUE, UINT64_MAX));
+    } else {
+      VKC(status);
+    }
+    vkFreeCommandBuffers(device, pool, 1, &transfer.command);
+    transfer.command = VK_NULL_HANDLE;
+  }
+
+  void submitTransfer(VkCommandBuffer c, Transfer &transfer) {
+    require(!transfer.command, "Transfer slot still in use");
+    if (transfer.fence) {
+      VKC(vkResetFences(device, 1, &transfer.fence));
+    } else {
+      VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      VKC(vkCreateFence(device, &info, nullptr, &transfer.fence));
+    }
     VKC(vkEndCommandBuffer(c));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &c;
-    VKC(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-    VKC(vkQueueWaitIdle(queue));
-    vkFreeCommandBuffers(device, pool, 1, &c);
+    VKC(vkQueueSubmit(queue, 1, &si, transfer.fence));
+    transfer.command = c;
+    nextTransfer = (nextTransfer + 1) % transfers.size();
+  }
+
+  void oneTime(VkCommandBuffer c) {
+    auto &transfer = transfers[nextTransfer];
+    retireTransfer(transfer, true);
+    submitTransfer(c, transfer);
+    retireTransfer(transfer, true);
+  }
+  // A discrete GPU can otherwise read every triangle from system memory on
+  // every pan. Promote only immutable geometry within the existing budget.
+  bool allocateDeviceGeometry(VkDeviceSize size) {
+    if (size + (96ull << 20) > budget - allocationBytes || size % 4) return false;
+    auto &target = ownedBuffers.emplace_back();
+    target.size = size;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = target.size;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device, &info, nullptr, &target.buffer) != VK_SUCCESS) {
+      ownedBuffers.pop_back();
+      return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device, target.buffer, &req);
+    try {
+      target.memory = allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    } catch (const std::runtime_error &) {
+      vkDestroyBuffer(device, target.buffer, nullptr);
+      ownedBuffers.pop_back();
+      return false;
+    }
+    target.allocation = req.size;
+    VKC(vkBindBufferMemory(device, target.buffer, target.memory, 0));
+    geometry = target;
+    return true;
+  }
+
+  // Bound the amount of pending transfer data retained by the command pool.
+  template<class Emit> void transferRanges(Emit emit) {
+    VkCommandBuffer c{};
+    VkDeviceSize pending = 0;
+    // Commands copy source bytes while recording. All graphics submissions
+    // follow on the same queue, so the barrier also covers the first draw.
+    constexpr VkDeviceSize maxUpdateBytes = 65536;
+    constexpr VkDeviceSize batchBytes = 16ull << 20;
+    static_assert(batchBytes * std::tuple_size_v<decltype(transfers)> <= (32ull << 20));
+    auto flush = [&] {
+      if (!c) return;
+      VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+      vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                           0, 1, &barrier, 0, nullptr, 0, nullptr);
+      submitTransfer(c, transfers[nextTransfer]);
+      c = VK_NULL_HANDLE;
+      pending = 0;
+    };
+    auto append = [&](VkDeviceSize offset, const void *data, VkDeviceSize size) {
+      require(offset <= geometry.size && size <= geometry.size - offset && !(offset % 4) && !(size % 4),
+              "Invalid geometry upload range");
+      auto src = static_cast<const uint8_t *>(data);
+      while (size) {
+        if (!c) {
+          // Do this before recording any bytes for the next batch, including
+          // across the overview/detail boundary.
+          retireTransfer(transfers[nextTransfer], true);
+          c = command();
+          VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+          begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+          VKC(vkBeginCommandBuffer(c, &begin));
+        }
+        const auto bytes = std::min({size, maxUpdateBytes, batchBytes - pending});
+        vkCmdUpdateBuffer(c, geometry.buffer, offset, bytes, src);
+        offset += bytes;
+        pending += bytes;
+        src += bytes;
+        size -= bytes;
+        if (pending == batchBytes) flush();
+      }
+    };
+    emit(append);
+    flush();
+  }
+
+  // Every draw for the first level remains resident, including off-screen
+  // packets. Only skip bytes that no command in that level can reference.
+  void uploadDeviceGeometry(const std::vector<const uint8_t*> &sources,
+                            VkDeviceSize lodStart, const std::vector<motion::Vertex> &lod) {
+    if (mainLines >= 0 && size_t(mainLines) < lengths.size() && lengths[mainLines] >= (32u << 20)) {
+      std::vector<upload_ranges::Range> overview;
+      for (const auto &d : draws) {
+        if (d.level == 0 && d.buffer == uint32_t(mainLines))
+          overview.push_back({d.first * d.stride, (d.first + d.count) * d.stride});
+      }
+      pendingLines = upload_ranges::gaps(lengths[mainLines], std::move(overview));
+    }
+    VkDeviceSize deferred = 0;
+    transferRanges([&](auto append) {
+      for (size_t i = 0; i < sources.size(); ++i) {
+        if (!lengths[i]) continue;
+        uint32_t start = 0;
+        if (int(i) == mainLines) {
+          for (const auto &gap : pendingLines) {
+            if (gap.start > start) append(offsets[i] + start, sources[i] + start, gap.start - start);
+            deferred += gap.end - gap.start;
+            start = gap.end;
+          }
+        }
+        if (lengths[i] > start) append(offsets[i] + start, sources[i] + start, lengths[i] - start);
+      }
+      if (!lod.empty()) append(lodStart, lod.data(), lod.size() * sizeof(motion::Vertex));
+    });
+    __android_log_print(ANDROID_LOG_INFO, "OccUpload", "deviceLocalBytes=%llu deferred=%llu",
+                        (unsigned long long)geometry.size, (unsigned long long)deferred);
+  }
+
+  void completeLines(JNIEnv *env, jobject buffer) {
+    if (pendingLines.empty()) return;
+    const auto *data = static_cast<const uint8_t *>(env->GetDirectBufferAddress(buffer));
+    require(data && env->GetDirectBufferCapacity(buffer) >= lengths[mainLines],
+            "Invalid detail line buffer");
+    transferRanges([&](auto append) {
+      for (const auto &gap : pendingLines)
+        append(offsets[mainLines] + gap.start, data + gap.start, gap.end - gap.start);
+    });
+    pendingLines.clear();
   }
   void texture(JNIEnv *env, jobject pixels, uint32_t w, uint32_t h,
                uint32_t bufferId, uint32_t vertexCount) {
@@ -1153,7 +1552,12 @@ public:
       auto p=staged[cursor++];
       const auto &d=draws[p.index];
       const auto n=size_t(d.count)*d.stride;
-      std::memcpy(static_cast<char *>(geometry.mapped)+p.offset,base+size_t(d.first)*d.stride,n);
+      const auto *source = base + size_t(d.first) * d.stride;
+      std::memcpy(static_cast<char *>(geometry.mapped)+p.offset,source,n);
+      if (multiDraw) {
+        const auto copies = lineCopies(reinterpret_cast<const uint8_t *>(source), d.stride, d.count, layerPalette);
+        meta[p.index].model[1] = d.mode | (copies << 2);
+      }
       meta[p.index].command.firstVertex=uint32_t(p.offset/d.stride);
       meta[p.index].command.instanceCount=d.instances;
       pages.push_back(p);
@@ -1254,6 +1658,8 @@ public:
            (uint64_t(d.first)+d.count)*12>lengths[d.buffer] ||
            (uint64_t(d.model)+d.instances)*32>uint64_t(matrixBytes) ||
            d.count>limit) continue;
+        // Screen markers encode stroke offsets, not model-space line transforms.
+        if (transforms[8 * d.model + 6] != 0.f) continue;
         double scale2=0;
         for(uint32_t k=0;k<d.instances;++k){
           const auto *m=transforms+8*(d.model+k);
@@ -1297,9 +1703,12 @@ public:
     if(!reduced.empty())total=lodStart+reduced.size()*sizeof(motion::Vertex);
     reduceMotion = motion::initialReduction(saved);
     const auto simplified = Clock::now();
-    geometry = buffer(total, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    const bool promote = streamId < 0 && !packedPreview && total >= (64ull << 20) &&
+        properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+        allocateDeviceGeometry(total);
+    if (!promote) geometry = buffer(total, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     const auto allocated = Clock::now();
-    if(!reduced.empty()){
+    if(!promote && !reduced.empty()){
       std::memcpy(static_cast<char*>(geometry.mapped)+lodStart,reduced.data(),reduced.size()*12);
       __android_log_print(ANDROID_LOG_INFO,"OccTiming","motionBytes=%zu savedVertices=%llu",reduced.size()*12,(unsigned long long)saved);
       std::vector<motion::Vertex>().swap(reduced);
@@ -1312,9 +1721,11 @@ public:
       if (i != streamId && lengths[i]) {
         const auto *src = env->GetDirectBufferAddress(b);
         require(src != nullptr, "Missing geometry data");
-        auto *dest=static_cast<char *>(geometry.mapped) + offsets[i];
         sources[i]=static_cast<const uint8_t*>(src);
-        upload.add(dest, src, lengths[i], packed[i] != 0);
+        if (!promote) {
+          auto *dest = static_cast<char *>(geometry.mapped) + offsets[i];
+          upload.add(dest, src, lengths[i], packed[i] != 0);
+        }
       }
       env->DeleteLocalRef(b);
     }
@@ -1323,14 +1734,12 @@ public:
     require(matrixBytes > 0 && matrixBytes % 32 == 0, "Invalid matrix buffer");
     require(matrixBytes <= properties.limits.maxStorageBufferRange,
             "Matrix range exceeds GPU limit");
-    matrices = buffer(matrixBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    std::memcpy(matrices.mapped, env->GetDirectBufferAddress(models),
-                matrixBytes);
     metadata =
         buffer(draws.size() * sizeof(Meta), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     require(metadata.size <= properties.limits.maxStorageBufferRange,
             "Metadata range exceeds GPU limit");
     auto *meta = static_cast<Meta *>(metadata.mapped);
+    paths.resize(draws.size());
     uint32_t lastLevel = 0;
     for (size_t i = 0; i < draws.size(); i++) {
       const auto &d = draws[i];
@@ -1358,20 +1767,61 @@ public:
         meta[i].command.firstVertex=0;
         meta[i].command.instanceCount=0;
       }
+      if (d.stride == 16 && d.mode != 1) directPalette = false;
+      require(d.mode != 1 || d.stride == 16, "Invalid palette vertex layout");
       meta[i].model[0] = d.model;
-      bool weighted=streamed(d);
-      if(!weighted && !d.triangles && d.count){
-        // Scan original CPU vertices, never read back mapped GPU memory.
+      // Low two bits select the model mode. Higher bits hold the number of
+      // instances per model, including the original line. Single-draw devices
+      // bake this into push constants before streamed vertices are resident.
+      uint32_t copies = 1;
+      if (streamed(d)) {
+        if (!multiDraw) copies = 33;
+      } else if (!d.triangles && d.count) {
         const size_t stride=packed[d.buffer]?12:d.stride;
         const auto *src=sources[d.buffer]+size_t(d.first)*stride;
-        for(uint32_t j=0;j<d.count;j+=2)
-          if(src[size_t(j)*stride+11]<192){weighted=true;break;}
+        copies = lineCopies(src, stride, d.count, layerPalette);
       }
 
-      if(weighted && d.level==1 && !d.mode && !d.triangles)hasWeightedPreview=true;
-      meta[i].model[1] = d.mode | (weighted ? 4u : 0u);
+      require(d.instances <= UINT32_MAX / 33u, "Line instance count overflow");
+      if(copies>1 && d.level==1 && !d.mode && !d.triangles)hasWeightedPreview=true;
+      // Streamed line weights can change when the page arrives. Each
+      // placement group has a common screen-marker flag.
+      paths[i].singleLine = !d.triangles && !streamed(d) && copies == 1 &&
+                            transforms[8 * d.model + 6] == 0.f;
+      if (d.triangles == 1 && properties.limits.standardSampleLocations) {
+        // Limit the sample-center guard to normal scene and glyph transforms.
+        const auto *begin = transforms + 8 * d.model;
+        const auto *end = begin + 8 * d.pad[0];
+        paths[i].sampleTest = std::all_of(begin, end, [](float x) { return std::abs(x) <= 2.f; });
+      }
+      paths[i].copies = uint8_t(copies);
+      meta[i].model[1] = d.mode | (copies << 2);
       meta[i].model[2]=d.pad[1];
       meta[i].model[3]=d.pad[2];
+    }
+    uploadModels(transforms, matrixBytes);
+    // The task reads immutable vertex and model data and writes only
+    // boundsBase and the two private box pools. Recording reads other
+    // fields. The future joins on error before the JNI sources expire.
+    std::future<void> indexWork;
+    if (compactDraws()) {
+      drawGroups = draw_visibility::groupBounds(draws);
+      if (budget >= allocationBytes + (32ull << 20)) {
+        const auto build = [this, &sources, transforms] {
+          indexPreviewFills(sources, transforms);
+          indexPreviewStrokes(sources, transforms);
+        };
+        if (parallel && std::thread::hardware_concurrency() >= 4) {
+          try {
+            indexWork = std::async(std::launch::async, build);
+          } catch (const std::system_error &) {
+            // No available worker. Fall back to synchronous preparation.
+          } catch (const std::bad_alloc &) {
+            // Future allocation failed. Each optional pool has its own cap.
+          }
+        }
+        if (!indexWork.valid()) build();
+      }
     }
     uint32_t imageN = env->GetArrayLength(pixels);
     require((draws.empty() && imageN > 0) ||
@@ -1425,7 +1875,7 @@ public:
     uint32_t setCount = images.size() * (2 + textures.size());
     VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, setCount},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, setCount * 3},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, setCount * 4},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, setCount}};
     VkDescriptorPoolCreateInfo dp{
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1434,7 +1884,10 @@ public:
     dp.pPoolSizes = poolSizes;
     VKC(vkCreateDescriptorPool(device, &dp, nullptr, &descriptors));
     for (size_t i = 0; i < images.size(); i++) {
-      cameras.push_back(buffer(96, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
+      cameras.push_back(buffer(96 + layerPalette.size() * sizeof(jint),
+          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+      uploadedPalette.push_back(0);
       indirect.push_back(
           buffer(draws.size() * (compactDraws()?20:16), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
@@ -1443,13 +1896,15 @@ public:
       for (auto &t : textures)
         imageSets.back().push_back(descriptor(i, &t));
     }
+    if (promote) uploadDeviceGeometry(sources, lodStart, reduced);
     commands.resize(images.size());
     for (size_t i = 0; i < images.size(); i++)
       for (int level = 0; level < 3; level++)
         record(i, level);
     const auto recorded = Clock::now();
     // Recording only binds the buffer. Join before the first draw can submit it.
-    upload.finish();
+    if (indexWork.valid()) indexWork.get();
+    if (!promote) upload.finish();
     const auto ready = Clock::now();
     auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
     __android_log_print(ANDROID_LOG_INFO,"OccUpload",
@@ -1477,7 +1932,7 @@ public:
         {metadata.buffer, 0, metadata.size},
         {indirect[i].buffer, 0, indirect[i].size}};
     if(overlay)infos[1]={overlay->buffer,0,overlay->size};
-    std::array<VkWriteDescriptorSet, 5> writes{};
+    std::array<VkWriteDescriptorSet, 6> writes{};
     for (uint32_t b = 0; b < 4; b++) {
       auto &w = writes[b];
       w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1488,11 +1943,15 @@ public:
                                 : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       w.pBufferInfo = &infos[b];
     }
+    VkDescriptorBufferInfo paletteInfo{cameras[i].buffer, 0, cameras[i].size};
+    writes[4] = writes[3];
+    writes[4].dstBinding = 5;
+    writes[4].pBufferInfo = &paletteInfo;
     VkDescriptorImageInfo image{};
     if (texture) {
       image = {sampler, texture->view,
                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-      auto &w = writes[4];
+      auto &w = writes[5];
       w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       w.dstSet = set;
       w.dstBinding = 4;
@@ -1500,7 +1959,7 @@ public:
       w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
       w.pImageInfo = &image;
     }
-    vkUpdateDescriptorSets(device, texture ? 5 : 4, writes.data(), 0, nullptr);
+    vkUpdateDescriptorSets(device, texture ? 6 : 5, writes.data(), 0, nullptr);
     return set;
   }
   // Called exclusively on the render worker after the acquired image fence.
@@ -1510,6 +1969,7 @@ public:
     require(i<overlays.size(),"No acquired markup image");
     auto &o=overlays[i];
     if(o.version==version)return;
+    stagedLevel = -1;
     if(!data){
       if(o.storage.mapped)std::memset(o.storage.mapped,0,16);
       o.version=version;
@@ -1605,6 +2065,8 @@ public:
       const auto &d = draws[i];
       int kind = d.stride == 8 ? 6 : d.triangles >= 2 ? int(d.triangles + 2)
                    : (d.triangles ? 2 : 0) + (d.stride == 16 ? 1 : 0);
+      const bool thin = paths[i].singleLine;
+      if (thin) kind = kind == 6 ? 9 : 7 + kind;
       if (d.triangles == 2) {
         VkClearAttachment attachment{};
         attachment.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -1625,7 +2087,7 @@ public:
         while (i + n < end &&
                n < properties.limits.maxDrawIndirectCount &&
                draws[i + n].stride == d.stride &&
-               draws[i + n].triangles == d.triangles)
+               draws[i + n].triangles == d.triangles && paths[i + n].singleLine == thin)
           n++;
       uint32_t model[] = {multiDraw ? i : d.model, multiDraw ? 0 : static_cast<const Meta*>(metadata.mapped)[i].model[1]};
       vkCmdPushConstants(c, pipelineLayout, VK_SHADER_STAGE_ALL, 0, 8, model);
@@ -1655,6 +2117,7 @@ public:
     VKC(vkEndCommandBuffer(c));
   }
   void style(uint32_t color, bool light, bool weights) {
+    stagedLevel = -1;
     weightsEnabled=weights;
     std::array<float,4> next{float((color>>16)&255)/255,float((color>>8)&255)/255,float(color&255)/255,1};
     lightStyle=light?1.f:0.f;
@@ -1668,6 +2131,9 @@ public:
     }
   }
   uint32_t pendingImage = UINT32_MAX;
+  // A dialog selection may render into the one acquired image without
+  // presenting it. Only an identical committed view can consume that frame.
+  int stagedLevel = -1;
 
   // The display driver may block even on a zero-timeout acquire. Only the
   // acquisition thread touches this state until it hands the image to draw().
@@ -1707,6 +2173,7 @@ public:
   // A surface can disappear after acquisition and before submission.
   // Consume the binary semaphore before recycling it on a new swapchain.
   void drainAcquired() {
+    stagedLevel = -1;
     if (pendingImage == UINT32_MAX) return;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     VkSubmitInfo wait{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1716,13 +2183,16 @@ public:
     VKC(vkQueueSubmit(queue, 1, &wait, VK_NULL_HANDLE));
     pendingImage = UINT32_MAX;
   }
-  int draw(float sx, float sy, float px, float py, int level, float gx, float gy, float step, float radius, uint32_t ink, bool moving, int hiddenSlot) {
+  int draw(float sx, float sy, float px, float py, int level, float gx, float gy, float step, float radius, uint32_t ink, bool moving, int hiddenSlot, bool stageOnly) {
     require(std::isfinite(sx) && std::isfinite(sy) && std::isfinite(px) &&
                 std::isfinite(py) && sx > 0 && sy > 0 && level >= 0 &&
                 level < 3,
             "Invalid camera");
+    require(level == 0 || pendingLines.empty(), "Incomplete detail upload");
     require(pendingImage < images.size(), "Missing acquired image");
     const uint32_t i = pendingImage;
+    for (auto &transfer : transfers)
+      retireTransfer(transfer, false);
     // Only read a previously submitted pair after the image fence has signaled.
     if (timings && timedLevel[i] >= 0) {
       uint64_t ticks[2]{};
@@ -1748,10 +2218,25 @@ public:
     float values[] = {
         sx, sy, px, py, lightStyle, 4.f / extent.width, 4.f / extent.height, float(columns),
         gx, gy, step, radius, ((ink>>16)&255)/255.f, ((ink>>8)&255)/255.f, (ink&255)/255.f, (ink>>24)/255.f,
-        motionPixels, weightsEnabled ? 1.f : 0.f, float(hiddenSlot), 0};
+        motionPixels, weightsEnabled ? 1.f : 0.f, float(hiddenSlot), float(layerPalette.size())};
     VkDrawIndirectCommand grid{6, columns*rows, 0, 0};
+    const bool reuse = stagedLevel == level && !moving && !stageOnly &&
+        uploadedPalette[i] == paletteRevision && capturePath.empty() &&
+        std::memcmp(cameras[i].mapped, values, sizeof(values)) == 0;
+    stagedLevel = -1;
+    if (reuse) {
+      // Restore the signaled completion semaphore to the presentation slot.
+      std::swap(acquired[slot], finished[i]);
+      pendingImage = UINT32_MAX;
+      return presentFrame(i, start, false);
+    }
     std::memcpy(cameras[i].mapped, values, sizeof(values));
     std::memcpy(static_cast<char *>(cameras[i].mapped)+80, &grid, sizeof(grid));
+    if (!layerPalette.empty() && uploadedPalette[i] != paletteRevision) {
+      std::memcpy(static_cast<char *>(cameras[i].mapped) + 96, layerPalette.data(),
+                  layerPalette.size() * sizeof(jint));
+      uploadedPalette[i] = paletteRevision;
+    }
     // For GPU culling the exact visible subset is unknown without a stall.
     // Conservatively refine whenever it could select a simplified block.
     bool reducedFrame=motionPixels>0 && !compactDraws();
@@ -1761,36 +2246,89 @@ public:
       auto *dst=static_cast<VkDrawIndirectCommand*>(indirect[i].mapped);
       auto *counts=reinterpret_cast<uint32_t*>(dst+draws.size());
       auto *meta=static_cast<const Meta*>(metadata.mapped);
-      const float xGuard=1.f+4.f/extent.width,yGuard=1.f+4.f/extent.height;
+      const float guard = weightsEnabled ? 14.f : 4.f;
+      const draw_visibility::View view{sx, sy, px, py, 1.f + guard / extent.width, 1.f + guard / extent.height};
+      const auto bits = properties.limits.subPixelPrecisionBits;
+      const draw_visibility::SampleAxis xSamples(sx, px, extent.width, bits);
+      const draw_visibility::SampleAxis ySamples(sy, py, extent.height, bits);
+      const fill_visibility::Coverage coverage{view, xSamples, ySamples};
+      const bool trimRanges = xSamples.guard < .5 && ySamples.guard < .5;
+      // acquire() has retired this image's fence. A resized swapchain may
+      // contain more images than the original allocation, so check the slot.
+      const bool translating = sx == previousScaleX && sy == previousScaleY;
+      // At overview scale a large share of the repeated strokes is subpixel.
+      // At higher magnifications avoid rescanning placements during zoom.
+      const bool compactStrokes = moving && level == 1 && i < modelSlices &&
+                                  (translating || sx <= 1.f);
+      previousScaleX = sx;
+      previousScaleY = sy;
+      const uint32_t sliceBase = uint32_t(previewModels.size()) + i * modelsPerImage;
+      uint32_t compacted = 0;
       uint32_t visible=0;
       for(const auto run:drawRuns[level]){
         uint32_t used=0, previousModel=UINT32_MAX;
         VkDrawIndirectCommand last{};
-        for(uint32_t k=run.base;k<run.base+run.size;k++){
-          const auto *b=draws[k].bounds;
-          if(b[2]*sx+px < -xGuard || b[0]*sx+px > xGuard ||
-             b[3]*sy+py < -yGuard || b[1]*sy+py > yGuard)continue;
-          auto cmd=meta[k].command;
-          if(!cmd.instanceCount || !cmd.vertexCount)continue;
+        draw_visibility::visit(draws, drawGroups, run.base, run.base + run.size, view, [&](uint32_t k) {
           const auto &d=draws[k];
-          if(values[17]>0 && (meta[k].model[1]&4u))cmd.instanceCount*=5;
+          // Preview records are immutable. Reconstruct their ranges from
+          // the CPU draw list without reading back mapped GPU metadata.
+          // Detail tiles can move or be evicted and need the live record.
+          VkDrawIndirectCommand cmd;
+          if (level == 1 && (translating || d.triangles)) {
+            cmd = {d.count, d.instances, d.first + uint32_t(offsets[d.buffer] / d.stride), 0};
+          } else {
+            cmd = meta[k].command;
+          }
+          if (!cmd.instanceCount || !cmd.vertexCount) return;
+          if (paths[k].sampleTest && (xSamples.misses(d.bounds[0], d.bounds[2]) ||
+                                      ySamples.misses(d.bounds[1], d.bounds[3]))) return;
+          if (weightsEnabled)
+            cmd.instanceCount *= level == 1 ? paths[k].copies : (meta[k].model[1] >> 2);
           if(motion::eligible(d.pad[2],motionPixels)){
             reducedFrame=true;
             cmd.firstVertex=d.pad[1];
             cmd.vertexCount=d.pad[2]&motion::mask;
           }
-          // Join adjacent plain ranges only inside a single painter-ordered run.
-          // Preserve the first record index for the vertex shader.
-          if(used && d.mode==0 && d.model==previousModel && cmd.instanceCount==1 &&
-             last.firstVertex+last.vertexCount==cmd.firstVertex){
-            last.vertexCount+=cmd.vertexCount;
-            dst[run.base+used-1].vertexCount=last.vertexCount;
-            continue;
+          const bool direct = directTransform(d.stride) &&
+                              (d.triangles == 1 || paths[k].singleLine);
+          cmd.firstInstance = direct ? d.model : k + 1;
+          auto emit = [&](VkDrawIndirectCommand piece) {
+            // Join only adjacent plain ranges within this painter-ordered run.
+            const bool plain = d.mode == 0 && piece.instanceCount == 1;
+            if (used && plain && d.model == previousModel &&
+                last.firstVertex + last.vertexCount == piece.firstVertex) {
+              last.vertexCount += piece.vertexCount;
+              dst[run.base + used - 1].vertexCount = last.vertexCount;
+              return;
+            }
+            previousModel = plain ? d.model : UINT32_MAX;
+            dst[run.base + used++] = last = piece;
+          };
+          if (!trimRanges || paths[k].boundsBase == fill_visibility::noIndex) {
+            emit(cmd);
+          } else if (paths[k].singleLine) {
+            const auto *boxes = strokeBounds.data() + paths[k].boundsBase;
+            if (!stroke_visibility::trim(cmd, boxes, view, xSamples, ySamples)) return;
+            if (compactStrokes)
+              stroke_compaction::compact(cmd, boxes, d.model, view, xSamples, ySamples,
+                                         previewModels, matrices.mapped, sliceBase,
+                                         modelsPerImage, compacted);
+            // A repeated mesh may span adjacent placement pages. Join only
+            // contiguous transform spans of that exact mesh in this run.
+            if (used && last.firstVertex == cmd.firstVertex && last.vertexCount == cmd.vertexCount &&
+                last.firstInstance + last.instanceCount == cmd.firstInstance) {
+              last.instanceCount += cmd.instanceCount;
+              dst[run.base + used - 1].instanceCount = last.instanceCount;
+              previousModel = UINT32_MAX;
+            } else {
+              emit(cmd);
+            }
+          } else {
+            // All records after k keep a reserved slot, even when fully visible.
+            const uint32_t slots = k - run.base + 1 - used;
+            fillIndex.emit(paths[k].boundsBase, cmd, coverage, slots, emit);
           }
-          cmd.firstInstance=k+1;
-          previousModel=d.mode==0 && cmd.instanceCount==1 ? d.model : UINT32_MAX;
-          dst[run.base+used++]=last=cmd;
-        }
+        });
         counts[run.base]=used;
         visible+=used;
       }
@@ -1812,15 +2350,27 @@ public:
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &finished[i];
     VKC(vkQueueSubmit(queue, 1, &submit, fences[slot]));
-    pendingImage = UINT32_MAX;
     timedLevel[i] = level;
     detailFence[slot]=level==2;
+    if (stageOnly) {
+      // acquire() checks imageFences[i] before any subsequent write. The
+      // completion semaphore replaces the consumed acquire semaphore, so
+      // redraw, cancellation and teardown all use the usual wait path.
+      std::swap(acquired[slot], finished[i]);
+      stagedLevel = level;
+      ATrace_endSection();
+      return 3;
+    }
+    pendingImage = UINT32_MAX;
     if (!capturePath.empty()) {
       lastImage = i;
       hasFrame = true;
       capture(capturePath.c_str());
       capturePath.clear();
     }
+    return presentFrame(i, start, reducedFrame);
+  }
+  int presentFrame(uint32_t i, std::chrono::steady_clock::time_point start, bool reducedFrame) {
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     present.waitSemaphoreCount = 1;
     present.pWaitSemaphores = &finished[i];
@@ -1901,43 +2451,109 @@ void error(JNIEnv *e, const std::exception &x) {
 }
 } // namespace
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_opencadcloud_bench_VulkanNative_create(
-    JNIEnv *e, jobject, jobject surface, jobjectArray buffers, jintArray sizes,
-    jobject records, jobject models, jobjectArray pixels, jintArray images,
-    jlong budget, jint streamId, jbyteArray cache) {
-  Renderer *r = new Renderer();
+Java_com_opencadcloud_bench_VulkanNative_prepareDevice(JNIEnv *e, jobject) {
   try {
+    auto renderer = std::make_unique<Renderer>();
+    renderer->initDevice(e, nullptr);
+    return reinterpret_cast<jlong>(renderer.release());
+  } catch (const std::exception &) {
+    // Optional. Let the normal surface-aware path select a compatible queue.
+    return 0;
+  }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_opencadcloud_bench_VulkanNative_begin(
+    JNIEnv *e, jobject, jlong device, jobject surface, jobject records, jlong budget) {
+  std::unique_ptr<Renderer> r(reinterpret_cast<Renderer *>(device));
+  try {
+    if (r) {
+      r->attachWindow(e, surface);
+      if (!r->supportsWindow()) r.reset();
+    }
+    if (!r) {
+      r = std::make_unique<Renderer>();
+      r->initDevice(e, surface);
+    }
     r->readDraws(e, records);
-    r->init(e, surface, budget);
-    r->openCache(e, cache);
-    r->streamId = streamId;
-    r->load(e, buffers, sizes, models, pixels, images);
-    return reinterpret_cast<jlong>(r);
+    r->initFrames(budget);
+    return reinterpret_cast<jlong>(r.release());
   } catch (const std::exception &x) {
-    delete r;
     error(e, x);
     return 0;
+  }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_opencadcloud_bench_VulkanNative_upload(
+    JNIEnv *e, jobject, jlong handle, jobjectArray buffers, jintArray sizes,
+    jobject models, jobjectArray pixels, jintArray images, jint streamId, jint mainLines, jbyteArray cache) {
+  auto *r = reinterpret_cast<Renderer *>(handle);
+  try {
+    r->openCache(e, cache);
+    r->streamId = streamId;
+    r->mainLines = mainLines;
+    r->load(e, buffers, sizes, models, pixels, images);
+    return !r->pendingLines.empty();
+  } catch (const std::exception &x) {
+    error(e, x);
+    return JNI_FALSE;
+  }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_opencadcloud_bench_VulkanNative_completeLines(JNIEnv *e, jobject, jlong h, jobject lines) {
+  try {
+    reinterpret_cast<Renderer *>(h)->completeLines(e, lines);
+  } catch (const std::exception &x) {
+    error(e, x);
+  }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_opencadcloud_bench_VulkanNative_layers(JNIEnv *e, jobject, jlong h, jintArray palette) {
+  try {
+    auto &renderer = *reinterpret_cast<Renderer *>(h);
+    const size_t count = e->GetArrayLength(palette);
+    if (!renderer.cameras.empty() && count != renderer.layerPalette.size())
+      throw std::runtime_error("Layer palette changed size after scene upload");
+    renderer.layerPalette.resize(count);
+    if (count) e->GetIntArrayRegion(palette, 0, count, renderer.layerPalette.data());
+    ++renderer.paletteRevision;
+  } catch (const std::exception &x) {
+    error(e, x);
   }
 }
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_draw(JNIEnv *e, jobject, jlong h,
                                             jfloat sx, jfloat sy, jfloat px,
-                                            jfloat py, jint level, jfloat gx, jfloat gy, jfloat step, jfloat radius, jint ink, jboolean moving, jint hiddenSlot) {
+                                            jfloat py, jint level, jfloat gx, jfloat gy, jfloat step, jfloat radius, jint ink, jboolean moving, jint hiddenSlot, jboolean stageOnly) {
   try {
-    return reinterpret_cast<Renderer *>(h)->draw(sx, sy, px, py, level, gx, gy, step, radius, ink, moving, hiddenSlot);
+    return reinterpret_cast<Renderer *>(h)->draw(sx, sy, px, py, level, gx, gy, step, radius, ink, moving, hiddenSlot, stageOnly);
   } catch (const std::exception &x) {
     error(e, x);
     return false;
   }
 }
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_opencadcloud_bench_VulkanNative_resize(JNIEnv *e, jobject, jlong h) {
-  try { return reinterpret_cast<Renderer *>(h)->resize(); }
+Java_com_opencadcloud_bench_VulkanNative_resize(JNIEnv *e, jobject, jlong h, jobject surface) {
+  try { return reinterpret_cast<Renderer *>(h)->resize(e, surface); }
   catch (const std::exception &x) { error(e, x); return false; }
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_opencadcloud_bench_VulkanNative_destroy(JNIEnv *, jobject, jlong h) {
   delete reinterpret_cast<Renderer *>(h);
+}
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_opencadcloud_bench_VulkanNative_detachTab(JNIEnv *, jobject, jlong h, jlong limit) {
+  auto *r = reinterpret_cast<Renderer *>(h);
+  try {
+    if (limit <= 0 || r->allocationBytes > uint64_t(limit) || !r->detachTab()) return 0;
+    return jlong(r->allocationBytes);
+  } catch (const std::exception &) { return 0; }
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_opencadcloud_bench_VulkanNative_attachTab(JNIEnv *env, jobject, jlong h, jobject surface, jlong limit) {
+  try { return limit > 0 && reinterpret_cast<Renderer *>(h)->attachTab(env, surface, uint64_t(limit)); }
+  catch (const std::exception &) { return false; }
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_opencadcloud_bench_VulkanNative_capture(JNIEnv *e, jobject, jlong h,
@@ -2010,6 +2626,20 @@ Java_com_opencadcloud_bench_VulkanNative_motionDetail(JNIEnv *, jobject, jlong h
   return renderer->timings && renderer->motionDetail.allow(period);
 }
 
+// The acquisition worker owns the current slot until its task completes.
+// A resize, detach or destroy joins that task before recycling the fences.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_opencadcloud_bench_VulkanNative_waitForSlot(JNIEnv *, jobject, jlong h) {
+  auto &r = *reinterpret_cast<Renderer *>(h);
+  if (!r.modelSlices || r.pendingImage != UINT32_MAX) return false;
+  const auto fence = r.fences[r.slot];
+  if (vkGetFenceStatus(r.device, fence) != VK_NOT_READY) return false;
+  // Spend the existing 60 Hz retry interval waiting for a completion signal.
+  // On timeout yield to the renderer. acquire() handles any device error.
+  const auto result = vkWaitForFences(r.device, 1, &fence, VK_TRUE, 2000000);
+  return result == VK_SUCCESS || result == VK_TIMEOUT;
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_acquire(JNIEnv *e, jobject, jlong h) {
   try { return reinterpret_cast<Renderer *>(h)->acquire(); }
@@ -2037,7 +2667,7 @@ Java_com_opencadcloud_bench_VulkanNative_pickTile(JNIEnv* env,jobject,jobject bu
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_pickChunk(JNIEnv* env,jobject,jobject buffer,
     jint first,jint count,jfloatArray matrix,jdouble x,jdouble y,jdouble max2,
-    jboolean modelOnly,jdoubleArray output){
+    jboolean modelOnly,jdoubleArray output,jobject visibility){
   if(!buffer || !matrix || !output || first<0 || count<=0 || count>64 || count%2 ||
      env->GetDirectBufferCapacity(buffer)<(int64_t(first)+count)*12 ||
      env->GetArrayLength(matrix)<8 || env->GetArrayLength(output)<count*3)return -1;
@@ -2046,8 +2676,11 @@ Java_com_opencadcloud_bench_VulkanNative_pickChunk(JNIEnv* env,jobject,jobject b
   float m[8];
   env->GetFloatArrayRegion(matrix,0,8,m);
   if(env->ExceptionCheck())return -1;
+  const auto slots=visibility?env->GetDirectBufferCapacity(visibility):0;
+  const auto* mask=visibility?static_cast<const uint8_t*>(env->GetDirectBufferAddress(visibility)):nullptr;
+  if(visibility && (!mask || slots<=0 || slots>0x1000000))return -1;
   double rows[pick_tile::chunk*3];
-  int used=pick_tile::scan(data+size_t(first)*12,count,m,x,y,max2,modelOnly,rows);
+  int used=pick_tile::scan(data+size_t(first)*12,count,m,x,y,max2,modelOnly,rows,{mask,uint32_t(slots)});
   if(used>0)env->SetDoubleArrayRegion(output,0,used*6,rows);
   return used;
 }
@@ -2055,7 +2688,7 @@ Java_com_opencadcloud_bench_VulkanNative_pickChunk(JNIEnv* env,jobject,jobject b
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_pickBatch(JNIEnv* env,jobject,jobject buffer,
     jint first,jint count,jfloatArray matrix,jdoubleArray rows,jdouble x,jdouble y,
-    jdouble radius,jdouble guard,jboolean modelOnly,jdoubleArray state,jint size){
+    jdouble radius,jdouble guard,jboolean modelOnly,jdoubleArray state,jint size,jobject visibility){
   using namespace pick_tile;
   if(!buffer || !matrix || !rows || !state || first<0 || count<=0 || count>4096 ||
      env->GetDirectBufferCapacity(buffer)<(int64_t(first)+count)*12 ||
@@ -2063,6 +2696,9 @@ Java_com_opencadcloud_bench_VulkanNative_pickBatch(JNIEnv* env,jobject,jobject b
      env->GetArrayLength(state)<limit*width)return -1;
   int length=env->GetArrayLength(rows);
   if(length>maxChunks*fields || length%fields)return -1;
+  const auto slots=visibility?env->GetDirectBufferCapacity(visibility):0;
+  const auto* mask=visibility?static_cast<const uint8_t*>(env->GetDirectBufferAddress(visibility)):nullptr;
+  if(visibility && (!mask || slots<=0 || slots>0x1000000))return -1;
   auto* data=static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
   if(!data)return -1;
   float m[8];
@@ -2076,7 +2712,8 @@ Java_com_opencadcloud_bench_VulkanNative_pickBatch(JNIEnv* env,jobject,jobject b
   if(size)env->GetDoubleArrayRegion(state,0,size*width,values);
   if(env->ExceptionCheck())return -1;
   std::memcpy(heap,values,size*sizeof(Hit));
-  int used=collect(data+size_t(first)*12,count,m,boxes,length/fields,x,y,radius,guard,modelOnly,heap,size);
+  int used=collect(data+size_t(first)*12,count,m,boxes,length/fields,x,y,radius,guard,modelOnly,heap,size,
+                   {mask,uint32_t(slots)});
   if(used>0){
    std::memcpy(values,heap,used*sizeof(Hit));
    env->SetDoubleArrayRegion(state,0,used*width,values);

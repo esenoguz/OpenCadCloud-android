@@ -21,6 +21,7 @@ internal fun RendererFailureDialog(canClose: Boolean, onRetry: () -> Unit, onClo
 
 @Composable
 internal fun DrawingReportDialog(
+    accuracy: DrawingAccuracy,
     status: String,
     reportText: String,
     canDecode: Boolean,
@@ -30,13 +31,20 @@ internal fun DrawingReportDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(ui("Motor ölçümleri")) },
+        title = { Text(ui("Çizim doğruluğu")) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(uiMessage(status))
-                Text(
-                    "\nYazılar sistem fontuyla çizilir. Özel SHX/TTF görünümü, satır stilleri ve bazı CAD nesneleri henüz birebir desteklenmiyor.\n"
-                )
+                if (accuracy.incomplete) Text(ui("Eksik geometri"))
+                accuracy.missing.forEach { (kind, count) -> Text("$kind × $count") }
+                if (accuracy.substitutions > 0)
+                    Text(ui("Yazı tipi değişti") + " · " + accuracy.substitutions)
+                if (accuracy.missingGlyphs > 0)
+                    Text(ui("Eksik karakterler") + " ≥ " + accuracy.missingGlyphs)
+                if (accuracy.droppedSnaps > 0)
+                    Text(ui("Eksik yakalama noktaları") + " · " + accuracy.droppedSnaps)
+                HorizontalDivider()
+                Text(ui("Motor ölçümleri"))
                 Text(reportText.ifEmpty { "Henüz ölçüm yok." })
                 Text("Vulkan 1.1+")
             }

@@ -11,18 +11,22 @@ void main(){
  i+=work.base;
  // Non-resident detail tiles need neither bounds transforms nor vertex fetches.
  if(items[i].command.y==0u){commands[i]=uvec4(0u);return;}
- Record r=items[i];
- vec2 lo=r.bounds.xy*view.camera.xy+view.camera.zw;
- vec2 hi=r.bounds.zw*view.camera.xy+view.camera.zw;
- uvec4 c=r.command;
- // Match motion_lod.h. A zero scale always requests original vertices.
- if(view.lod.x>0. && view.lod.x<=float(r.model.w>>20u)*8.){
-  c.x=r.model.w&0xfffffu;
-  c.z=r.model.z;
+ vec2 lo=items[i].bounds.xy*view.camera.xy+view.camera.zw;
+ vec2 hi=items[i].bounds.zw*view.camera.xy+view.camera.zw;
+ // Match the CPU raster guard. Avoid fetching model and LOD
+ // fields for rejected commands, retaining the original command indices.
+ vec2 guard=view.style.yz * (view.lod.y>0. ? 3.5 : 1.);
+ if(hi.x < -1.-guard.x || hi.y < -1.-guard.y || lo.x > 1.+guard.x || lo.y > 1.+guard.y){
+  commands[i]=uvec4(0u);
+  return;
  }
- // Two pixels of conservative guard protect line endpoints at viewport boundaries.
- vec2 guard=view.style.yz;
- if(hi.x < -1.-guard.x || hi.y < -1.-guard.y || lo.x > 1.+guard.x || lo.y > 1.+guard.y) c=uvec4(0u);
- if(view.lod.y>0. && (r.model.y&4u)!=0u)c.y*=5u;
+ uvec4 c=items[i].command;
+ uvec4 model=items[i].model;
+ // Match motion_lod.h. A zero scale always requests original vertices.
+ if(view.lod.x>0. && view.lod.x<=float(model.w>>20u)*8.){
+  c.x=model.w&0xfffffu;
+  c.z=model.z;
+ }
+ if(view.lod.y>0.)c.y*=model.y>>2u;
  commands[i]=c;
 }

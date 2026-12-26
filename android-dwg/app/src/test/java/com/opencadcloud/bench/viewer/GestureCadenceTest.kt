@@ -7,6 +7,57 @@ class GestureCadenceTest {
     private val cadence = GestureCadence()
     private var time = 1_000_000_000L
 
+    @Test fun delayedSubmissionsUseShortDeadlinesUntilStable() {
+        repeat(3) { move(8) }
+        val period = 1000f / 60
+        cadence.submitted(1000, period)
+        assertTrue(cadence.waitForVsync)
+        cadence.submitted(1033, period)
+        assertFalse(cadence.waitForVsync)
+        assertTrue(move(8))
+        assertTrue(cadence.smooth(4f, 0f))
+        assertEquals(cadence.deadline(1033, period), cadence.watchdog(1033, period))
+        repeat(23) { cadence.submitted(1049L + it * 16, period) }
+        assertFalse(cadence.waitForVsync)
+        cadence.submitted(1417, period)
+        assertTrue(cadence.waitForVsync)
+        assertTrue(move(8))
+        cadence.submitted(1450, period)
+        cadence.reset()
+        assertTrue(cadence.waitForVsync)
+    }
+
+    @Test fun missedFramesShortenTheWatchdogUntilRecovery() {
+        for (hz in listOf(60, 90, 120, 144)) {
+            val period = 1000f / hz
+            val normal = cadence.watchdog(100L, period)
+            assertTrue(normal >= 100L + period.toLong())
+            cadence.observe(8, period)
+            assertTrue(cadence.watchdog(100L, period) < normal)
+            assertFalse(cadence.smooth(2f, 1f))
+            repeat(5) { cadence.observe(1, period) }
+            assertEquals(normal, cadence.watchdog(100L, period))
+            cadence.reset()
+        }
+    }
+
+    @Test fun reversalBypassesSmoothingWithoutCarryingAcrossGestures() {
+        assertTrue(cadence.smooth(5f, 2f))
+        cadence.smooth(0f, 0f)
+        assertFalse(cadence.smooth(-3f, -1f))
+        assertTrue(cadence.smooth(-2f, -1f))
+        cadence.reset()
+        assertTrue(cadence.smooth(2f, 1f))
+    }
+
+    @Test fun batchedDeliveryKeepsCoalescingButAvoidsASecondVsync() {
+        repeat(6) { move(8) }
+        assertTrue(cadence.waitForVsync)
+        assertTrue(move(16))
+        assertFalse(cadence.waitForVsync)
+        assertEquals(110L, cadence.watchdog(100, 1000f / 60))
+    }
+
     private fun move(ms: Int, hz: Int = 60): Boolean {
         time += ms * 1_000_000L
         return cadence.paced(time, 1000f / hz)

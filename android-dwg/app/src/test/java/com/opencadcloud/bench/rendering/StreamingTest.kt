@@ -53,6 +53,30 @@ class StreamingTest {
         assertNull(PipelineStore.read(temp.root))
     }
 
+    @Test fun repeatedLabelsLeavePaletteSpaceForDistinctNeighbors() {
+        val tile = RenderTile(0, 3, 0f, 0f, 1f, 1f)
+        // Charging all 1024 copies at 16 bytes per vertex would exceed 16 MiB.
+        val meshes = listOf(1200, 1500, 1500).map { ByteBuffer.allocateDirect(it * 12) }
+        val placements = List(1026) { i ->
+            BlockPlacement(maxOf(0, i - 1023), ScenePackets.IDENTITY, tile, 2)
+        }
+        val scene = RenderScene(
+            ByteBuffer.allocateDirect(0),
+            List(3) { emptyList() },
+            blocks = BlockMeshes(emptyList(), placements, meshes),
+            providedFills = placements.indices.map { FillCommand(it, tile) },
+        )
+        val packets = ScenePackets(scene)
+        assertEquals(1024, packets.fills.sumOf { it.instances })
+        assertEquals(2, packets.batchedCommands)
+        assertEquals(3000 * 16, packets.batchBytes)
+        assertEquals(3000, packets.fills.last().count)
+
+        val separated = ScenePackets(scene, setOf(1025))
+        assertEquals(0, separated.batchBytes)
+        assertEquals(1025, separated.fills.last().fillOrderSegment)
+    }
+
     @Test fun batchedFillsKeepEveryWordAndRespectPaletteBoundaries() {
         val tile = RenderTile(0,3,0f,0f,1f,1f)
         val meshes = List(67) { i ->

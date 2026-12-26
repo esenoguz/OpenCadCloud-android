@@ -69,9 +69,15 @@ internal static class AnnotationGeometry
         var encoded=new StringBuilder("{\\fArial|b0|i0;\\W1;\\Q0;\\pxqc;");
         int lines=1,column=0,maximum=0;
         foreach(var rune in text.EnumerateRunes()) {
-            if(rune.Value=='\n' || column==24) {
-                encoded.Append("\\P");maximum=Math.Max(maximum,column);column=0;lines++;
-                if(rune.Value=='\n')continue;
+            bool explicitBreak = rune.Value == '\n';
+            if(explicitBreak || column == 24) {
+                // An empty MTEXT group after \P marks a display-only wrap.
+                // Literal user braces are escaped, so this token is unambiguous.
+                encoded.Append(explicitBreak ? "\\P" : "\\P{}");
+                maximum = Math.Max(maximum, column);
+                column = 0;
+                lines++;
+                if(explicitBreak)continue;
             }
             foreach(char c in rune.ToString()) {
                 if(c is '\\' or '{' or '}')encoded.Append('\\');

@@ -13,12 +13,29 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import java.io.File
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
 
 private data class OfflineChoice(
     val drawing: CloudDrawing,
     val folder: String,
     val selected: Boolean,
 )
+
+internal fun rememberCloudFolders(
+    preferences: android.content.SharedPreferences?,
+    client: GatewayClient,
+    project: String,
+    folders: List<CloudFolder>,
+) {
+    val key = "listing:${client.base}:${client.accountId}:$project:folders"
+    val rows = org.json.JSONArray()
+    for (folder in folders) rows.put(
+        org.json.JSONObject().put("id", folder.id).put("parent", folder.parent).put("name", folder.name)
+    )
+    val value = rows.toString()
+    if (preferences?.getString(key, null) != value)
+        preferences?.edit()?.putString(key, value)?.apply()
+}
 
 class GatewayState(
     private val scope: CoroutineScope,
@@ -48,23 +65,13 @@ class GatewayState(
     private fun listingKey(c: GatewayClient, project: String, kind: String) =
         "listing:${c.base}:${c.accountId}:$project:$kind"
 
-    private fun loadFolders(c: GatewayClient, project: String): List<CloudFolder> {
+    internal fun loadFolders(c: GatewayClient, project: String): List<CloudFolder> {
         val key = listingKey(c, project, "folders")
         return try {
-            c.folders(project).also { list ->
-                val rows = org.json.JSONArray()
-                list.forEach {
-                    rows.put(
-                        org.json
-                            .JSONObject()
-                            .put("id", it.id)
-                            .put("parent", it.parent)
-                            .put("name", it.name)
-                    )
-                }
-                preferences?.edit()?.putString(key, rows.toString())?.apply()
-            }
+            c.folders(project).also { rememberCloudFolders(preferences, c, project, it) }
         } catch (e: java.io.IOException) {
+            if (syncContext != null && !DrawingSync(syncContext).ownsSession(c.accountId))
+                return emptyList()
             val rows = org.json.JSONArray(preferences?.getString(key, "[]") ?: "[]")
             List(rows.length()) {
                 rows.getJSONObject(it).let { f ->
@@ -74,40 +81,15 @@ class GatewayState(
         }
     }
 
-    private fun loadDrawings(
+    internal fun loadDrawings(
         c: GatewayClient,
         project: String,
         folder: String,
     ): List<CloudDrawing> {
-        val key = listingKey(c, project, folder)
         return try {
-            c.drawings(project, folder).also { list ->
-                val rows = org.json.JSONArray()
-                list.forEach {
-                    rows.put(
-                        org.json
-                            .JSONObject()
-                            .put("id", it.id)
-                            .put("version", it.version)
-                            .put("name", it.name)
-                            .put("size", it.size)
-                    )
-                }
-                preferences?.edit()?.putString(key, rows.toString())?.apply()
-            }
+            c.drawings(project, folder)
         } catch (e: java.io.IOException) {
-            val rows = org.json.JSONArray(preferences?.getString(key, "[]") ?: "[]")
-            List(rows.length()) {
-                    rows.getJSONObject(it).let { d ->
-                        CloudDrawing(
-                            d.getString("id"),
-                            d.getString("version"),
-                            d.getString("name"),
-                            d.getLong("size"),
-                        )
-                    }
-                }
-                .filter { d -> syncContext?.let { DrawingSync(it).cached(project, d.id) } != null }
+            syncContext?.let { DrawingSync(it).files(c.accountId, project, folder) }.orEmpty()
         }
     }
 
@@ -228,10 +210,11 @@ class GatewayState(
                 try {
                     withContext(Dispatchers.IO) {
                         val sync = FolderSync(context)
+                        // Removal retires its selection only after validating all affected links.
                         if (selected) sync.set(c.accountId, p.id, folder, true)
                         try {
-                            sync.apply(c, p.id, folder, selected)
-                            sync.recordResult(c.accountId, p.id, folder)
+                            sync.apply(c, p.id, folder, selected, cancelled = { !isActive })
+                            if (selected) sync.recordResult(c.accountId, p.id, folder)
                         } catch (e: Exception) {
                             sync.recordResult(
                                 c.accountId,
@@ -241,22 +224,21 @@ class GatewayState(
                             )
                             throw e
                         }
-                        if (!selected) sync.set(c.accountId, p.id, folder, false)
                     }
                     folderChanges.remove(folder)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     if (e is GatewayFailure && e.status == 401) throw e
-                    failures +=
-                        "${folders.find { it.id == folder }?.name ?: "Klasör"}: ${e.message}"
+                    val label = folders.find { it.id == folder }?.name ?: ui("Klasör")
+                    failures += "$label · ${uiMessage(e.message ?: ui("Klasör eşitlenemedi."))}"
                 }
             }
             for ((drawing, folder, selected) in changes) {
                 try {
                     withContext(Dispatchers.IO) {
                         val sync = DrawingSync(context)
-                        if (!selected) sync.stopOffline(p.id, drawing.id)
+                        if (!selected) sync.stopOffline(p.id, drawing.id, c.accountId)
                         else {
                             val target = File.createTempFile("offline-", ".dwg", cache)
                             try {
@@ -273,7 +255,7 @@ class GatewayState(
                     throw e
                 } catch (e: Exception) {
                     if (e is GatewayFailure && e.status == 401) throw e
-                    failures += "${drawing.name}: ${e.message ?: "İşlem tamamlanamadı."}"
+                    failures += "${drawing.name} · ${uiMessage(e.message ?: ui("İşlem tamamlanamadı."))}"
                 }
             }
             updateStates()
@@ -404,7 +386,9 @@ class GatewayState(
                     throw e
                 } catch (e: Exception) {
                     if (generation == choicesGeneration)
-                        choicesError = e.message ?: ui("Seçenekler alınamadı.")
+                        choicesError = if (e is java.net.UnknownHostException)
+                            ui("Sunucu bulunamadı. Adresi ve bağlantını kontrol et.")
+                        else e.message ?: ui("Seçenekler alınamadı.")
                 } finally {
                     if (generation == choicesGeneration) choicesBusy = false
                 }
@@ -439,6 +423,7 @@ class GatewayState(
             scope.launch {
                 busy = true
                 error = ""
+                val session = sessions?.sessionRevision()
                 try {
                     action()
                 } catch (e: CancellationException) {
@@ -453,7 +438,7 @@ class GatewayState(
                             else -> e.message ?: ui("Bağlantı kurulamadı.")
                         }
                     if (e is GatewayFailure && e.status == 401) {
-                        sessions?.clear()
+                        sessions?.clearIfCurrent(session)
                         clearChoices()
                         client = null
                         user = ""
@@ -472,7 +457,10 @@ class GatewayState(
     }
 
     fun restore() = run {
-        val saved = withContext(Dispatchers.IO) { sessions?.load() } ?: return@run
+        val store = sessions ?: return@run
+        val expected = store.sessionRevision() ?: return@run
+        val saved = withContext(Dispatchers.IO) { store.load() } ?: return@run
+        if (expected != store.sessionRevision()) return@run
         val candidate = GatewayClient(CLOUD_ORIGIN)
         var offline = false
         val name =
@@ -484,15 +472,19 @@ class GatewayState(
                     candidate.restoreSession(saved, offline = true)
                 }
             }
-        val list =
-            if (offline) cachedProjects(candidate)
-            else
-                withContext(Dispatchers.IO) { candidate.projects() }
-                    .also { rememberProjects(candidate, it) }
-        if (!offline) withContext(Dispatchers.IO) { sessions?.save(candidate.sessionSnapshot()) }
-        client = candidate
-        user = name
-        projects = list
+        val list = if (offline) cachedProjects(candidate)
+            else withContext(Dispatchers.IO) { candidate.projects() }
+        val revision = if (offline) expected else withContext(Dispatchers.IO) {
+            store.refreshIfCurrent(expected, candidate.sessionSnapshot())
+        } ?: return@run
+        // Logout may also win after the refresh, while waiting for the UI thread.
+        val restored = store.applyRestoredSession(revision) {
+            client = candidate
+            user = name
+            projects = list
+        }
+        if (!restored) return@run
+        if (!offline) rememberProjects(candidate, list)
         syncContext?.let { DrawingSync.schedule(it) }
     }
 
@@ -597,7 +589,7 @@ class GatewayState(
     fun open(d: CloudDrawing, onOpen: (android.net.Uri, String) -> Unit) = run {
         val cached =
             withContext(Dispatchers.IO) {
-                project?.let { p -> syncContext?.let { DrawingSync(it).cached(p.id, d.id) } }
+                project?.let { p -> syncContext?.let { DrawingSync(it).cached(p.id, d.id, client?.accountId) } }
             }
         if (cached != null) {
             drawingProject = project
@@ -821,13 +813,11 @@ fun GatewayFiles(
     onLogin: () -> Unit,
     onOpen: (android.net.Uri, String) -> Unit,
 ) {
-    LaunchedEffect(state.project, state.client) {
-        var tick = 0
-        while (isActive) {
-            state.updateStates()
-            if (tick++ % 15 == 0) state.ensureProject()
-            delay(2000)
-        }
+    LaunchedEffect(state.project, state.client, state.folders) {
+        if (state.client == null) return@LaunchedEffect
+        state.ensureProject()
+        combine(DrawingSync.linkChanges, FolderSync.changes) { files, folders -> files to folders }
+            .collect { state.updateStates() }
     }
     BrowserPanes(
         pane = LibraryTab.CLOUD,

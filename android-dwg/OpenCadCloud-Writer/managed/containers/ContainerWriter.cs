@@ -39,12 +39,28 @@ internal static partial class ContainerWriter
         return true;
     }
     sealed record BlockChange(ulong[] Handles, bool Created, bool Existing, ulong Control, ulong[] DrawingAdded, ulong ModelAdded, ulong DrawingBlock) {
-        public bool Changed(int operation)=>Created || (Existing && operation==2) || (operation is 3 or 4 && DrawingBlock!=0);
-        public ulong[] Removed(int operation,ulong target)=>operation==5?new[]{target}:operation!=2?Array.Empty<ulong>():
-            Existing?Handles.Concat(new[]{target,target+1}).ToArray():new[]{target,target+1};
+        public ulong RetiredDimension { get; init; }
+        public ulong[] UnusedDimensions { get; init; } = Array.Empty<ulong>();
+        public bool Changed(int operation)=>Created || (Existing && operation==2) ||
+            (operation is 3 or 4 && DrawingBlock!=0) || RetiredDimension!=0;
+        // A native AC1015 standalone text operation addresses two model records directly.
+        public ulong TextPair(int operation,ulong target) =>
+            (operation is 1 or 2) && !Created && !Existing ? target : 0;
+        public ulong[] Removed(int operation,ulong target) {
+            if(RetiredDimension!=0 || UnusedDimensions.Length!=0) {
+                var headers=UnusedDimensions.AsEnumerable();
+                if(RetiredDimension!=0)headers=headers.Append(RetiredDimension);
+                var records=headers.SelectMany(h=>Enumerable.Range(0,7).Select(i=>checked(h+(ulong)i)));
+                return (operation==5 ? records.Append(target) : records).ToArray();
+            }
+            if(operation==5)return new[]{target};
+            if(operation!=2)return Array.Empty<ulong>();
+            return Existing?Handles.Concat(new[]{target,target+1}).ToArray():new[]{target,target+1};
+        }
         public int Added(int operation)=>(operation>=3?DrawingAdded.Length:operation==0?2:0)+(Created?4:0);
     }
-    static void CheckControl(string donorPath,string kind,ulong added,ulong removed) {
+    static void CheckControl(string donorPath,string kind,ulong added,ulong removed,ulong[] batch=null,
+        ulong[] unused=null) {
         using var before=JsonDocument.Parse(JobFiles.Text(donorPath+".before-"+kind+".json"));
         using var after=JsonDocument.Parse(JobFiles.Text(donorPath+".after-"+kind+".json"));
         var excluded=new[]{"size","bitsize","address","hdlpos","index","entries","num_entries"};
@@ -61,10 +77,16 @@ internal static partial class ContainerWriter
         }
         var oldRefs=Entries(before.RootElement);
         var newRefs=Entries(after.RootElement);
-        if(removed!=0 && oldRefs.Count(v=>Ref(v)==removed)!=1)throw new InvalidDataException("Missing owned block reference");
-        var kept=oldRefs.Where(v=>removed==0 || Ref(v)!=removed).ToArray();
-        if(newRefs.Length!=kept.Length+(added!=0?1:0) || kept.Where((v,i)=>!JsonElement.DeepEquals(v,newRefs[i])).Any() ||
-            (added!=0 && Ref(newRefs[^1])!=added))throw new InvalidDataException("Original table entries changed");
+        var removals=(unused ?? Array.Empty<ulong>()).ToHashSet();
+        if(removed!=0 && !removals.Add(removed))throw new InvalidDataException("Duplicate block removal");
+        var found=oldRefs.Select(Ref).Where(removals.Contains).ToArray();
+        if(found.Length!=removals.Count || !removals.SetEquals(found))
+            throw new InvalidDataException("Missing or repeated block reference");
+        var kept=oldRefs.Where(v=>!removals.Contains(Ref(v))).ToArray();
+        var additions=batch ?? (added!=0 ? new[]{added} : Array.Empty<ulong>());
+        if(newRefs.Length!=kept.Length+additions.Length || kept.Where((v,i)=>!JsonElement.DeepEquals(v,newRefs[i])).Any() ||
+            !newRefs.Skip(kept.Length).Select(Ref).SequenceEqual(additions))
+            throw new InvalidDataException("Original table entries changed");
     }
     static int Verify(Dictionary<string,byte[]> original, DwgFileHeaderAC18 before,
         Dictionary<string,byte[]> rewritten, DwgFileHeaderAC18 after,
@@ -79,9 +101,9 @@ internal static partial class ContainerWriter
         if (!prefix || changed.Except(new[]{"AcDb:Header","AcDb:AcDbObjects","AcDb:Handles"}).Any())
             throw new InvalidDataException("Original object bytes or unrelated sections changed");
         var a=Handles(original,before); var b=Handles(rewritten,after);
-        var removed=block.Removed(operation,target);
+        var removed=block.Removed(operation,target).ToHashSet();
         if(a.Keys.Except(removed).Any(h=>!b.ContainsKey(h)) || removed.Any(h=>b.ContainsKey(h)) ||
-           b.Count-a.Count!=block.Added(operation)-removed.Length+(layer!=0?1:0))
+           b.Count-a.Count!=block.Added(operation)-removed.Count+(layer!=0?1:0))
             throw new InvalidDataException("Original handle removed or unexpected entity count");
         var hr=new DwgHeaderReader(before.AcadVersion,DwgStreamReaderBase.GetStreamHandler(before.AcadVersion,new MemoryStream(original["AcDb:Header"])),new CadHeader());
         hr.Read(before.AcadMaintenanceVersion,out var pointers);
@@ -101,11 +123,36 @@ internal static partial class ContainerWriter
         => new DwgHandleReader(fh.AcadVersion, DwgStreamReaderBase.GetStreamHandler(fh.AcadVersion,
             new MemoryStream(sections["AcDb:Handles"]))).Read();
 
+    // Only the seven records in the writer's private dimension block may leave
+    // the handle map. Check their types against the input, independently of the donor.
+    static void CheckDimensionRecords(byte[] objects,Dictionary<ulong,long> map,
+        ACadVersion version,ulong target,ulong header) {
+        using var stream=new MemoryStream(objects,false);
+        var reader=DwgStreamReaderBase.GetStreamHandler(version,stream);
+        ObjectType TypeAt(ulong handle) {
+            reader.Position=map[handle];
+            reader.ReadModularShort();
+            if(version>=ACadVersion.AC1024)reader.ReadModularChar();
+            return reader.ReadObjectType();
+        }
+        if(target!=0 && TypeAt(target) is not (ObjectType.DIMENSION_LINEAR or ObjectType.DIMENSION_ALIGNED))
+            throw new InvalidDataException("Expected a dimension");
+        var types=new[]{ObjectType.BLOCK_HEADER,ObjectType.BLOCK,ObjectType.LINE,ObjectType.LINE,
+            ObjectType.LINE,ObjectType.MTEXT,ObjectType.ENDBLK};
+        for(int i=0;i<types.Length;i++)
+            if(TypeAt(checked(header+(ulong)i))!=types[i])
+                throw new InvalidDataException("Unexpected dimension block record");
+    }
+
     static void OverlayObjects(Dictionary<string,byte[]> original, Dictionary<string,byte[]> donor,
         Dictionary<string,byte[]> expected, DwgFileHeaderAC18 fh, int operation, ulong target, ulong layer, ulong layerControl, BlockChange block)
     {
         var oldMap = Handles(original, fh);
         var newMap = Handles(donor, fh);
+        if(block.RetiredDimension!=0)
+            CheckDimensionRecords(original["AcDb:AcDbObjects"],oldMap,fh.AcadVersion,target,block.RetiredDimension);
+        foreach(ulong stale in block.UnusedDimensions)
+            CheckDimensionRecords(original["AcDb:AcDbObjects"],oldMap,fh.AcadVersion,0,stale);
         var added = newMap.Keys.Except(oldMap.Keys).ToArray();
         if (added.Length != block.Added(operation)+(layer!=0?1:0)) throw new InvalidDataException("Unexpected new handles");
         if(operation>=3 && (!added.Where(h=>layer==0 || h!=layer).OrderBy(h=>h).SequenceEqual(block.DrawingAdded.OrderBy(h=>h)) || added.Any(oldMap.ContainsKey)))throw new InvalidDataException("Drawing handle mismatch");
@@ -249,20 +296,59 @@ internal static partial class ContainerWriter
         return result;
     }
 
-    public static void Save(string input, string donorPath, string output, ulong nextHandle, int operation, ulong target)
+    public static void Save(string input, string donorPath, string output, ulong nextHandle, int operation, ulong target,
+        int batchCount=0, int batchWidth=0)
     {
         if(operation<0 || operation>5 || (operation is 1 or 2 or 4 or 5 && (target==0 || target==ulong.MaxValue)))
             throw new InvalidDataException("Invalid markup operation");
         ulong layer=0,layerControl=0;
+        ulong[] batchModels=null, batchBlocks=null;
         BlockChange block;
         using(var metadata=JsonDocument.Parse(JobFiles.Text(donorPath+".annotation.json"))) {
             var m=metadata.RootElement;
+            if(batchCount!=0) {
+                if(operation!=3 || target!=0 || batchCount is <2 or >256 || batchWidth is not (1 or 6))
+                    throw new InvalidDataException("Invalid append batch");
+                var handles=m.GetProperty("drawingAdded").EnumerateArray().Select(v=>v.GetUInt64()).ToArray();
+                if(handles.Length!=batchCount*batchWidth || handles.Distinct().Count()!=handles.Length ||
+                    handles.Any(h=>h==0 || h>=nextHandle))
+                    throw new InvalidDataException("Unexpected batch handles");
+                // A cloud owns HEADER, BLOCK, polyline, MTEXT, ENDBLK and model INSERT.
+                // A pen or text primitive is itself the sole new model-space handle.
+                batchModels=Enumerable.Range(0,batchCount).Select(i=>handles[(i+1)*batchWidth-1]).ToArray();
+                if(batchWidth==6) {
+                    batchBlocks=Enumerable.Range(0,batchCount).Select(i=>handles[i*6]).ToArray();
+                    for(int i=0;i<handles.Length;i+=6)
+                        if(handles[i+2]+1!=handles[i+3])throw new InvalidDataException("Broken batch annotation pair");
+                }
+                block=new BlockChange(new ulong[4],false,false,m.GetProperty("blockControl").GetUInt64(),
+                    handles,batchModels[0],batchBlocks?[0] ?? 0);
+            } else {
             block=new BlockChange(m.GetProperty("group").EnumerateArray().Select(v=>v.GetUInt64()).ToArray(),
                 m.GetProperty("groupCreated").GetInt32()==1,m.GetProperty("oldGrouped").GetInt32()==1,m.GetProperty("blockControl").GetUInt64(),
                 operation>=3?m.GetProperty("drawingAdded").EnumerateArray().Select(v=>v.GetUInt64()).ToArray():Array.Empty<ulong>(),
                 operation>=3?m.GetProperty("modelAdded").GetUInt64():0, operation>=3?m.GetProperty("drawingBlock").GetUInt64():0);
             if(operation>=3) {
+                if(m.TryGetProperty("retiredDimension",out var retired) && retired.GetUInt64()!=0) {
+                    if(operation is not (4 or 5) ||
+                       (operation==4 && (block.DrawingAdded.Length!=7 || block.DrawingBlock==0)))
+                        throw new InvalidDataException("Invalid dimension replacement");
+                    block=block with { RetiredDimension=retired.GetUInt64() };
+                }
                 int cols=m.TryGetProperty("coordinateColumns",out var nc)?nc.GetInt32():3;
+                if(m.TryGetProperty("unusedDimensions",out var unused) && unused.GetArrayLength()!=0) {
+                    if(unused.GetArrayLength()>1024 ||
+                       (operation==3 ? block.DrawingAdded.Length!=8 || block.DrawingBlock==0 : block.RetiredDimension==0))
+                        throw new InvalidDataException("Unexpected dimension cleanup");
+                    var headers=unused.EnumerateArray().Select(h=>h.GetUInt64()).Order().ToArray();
+                    for(int i=0;i<headers.Length;i++) {
+                        ulong h=headers[i];
+                        if(h==0 || h>ulong.MaxValue-6 || (i>0 && h-headers[i-1]<7) ||
+                           (target>=h && target<=h+6))
+                            throw new InvalidDataException("Invalid display range");
+                    }
+                    block=block with { UnusedDimensions=headers };
+                }
                 if(cols!=3 && cols!=4) throw new InvalidDataException("Invalid coordinate columns");
                 int rows=m.TryGetProperty("coordinateRows",out var nr)?nr.GetInt32():0;
                 if(rows!=0 && ((operation!=3 && operation!=4) || rows<1 || rows>255 || block.DrawingBlock==0 ||
@@ -275,11 +361,12 @@ internal static partial class ContainerWriter
                 if(operation>=4 && m.GetProperty("drawingTarget").GetUInt64()!=target)throw new InvalidDataException("Invalid drawing target");
                 if(block.DrawingBlock!=0 && !block.DrawingAdded.Contains(block.DrawingBlock))throw new InvalidDataException("Missing drawing block");
             }
+            }
             if(block.Handles.Length!=4 || (block.Created && block.Existing) ||
                 ((block.Created || block.Existing) && (block.Handles.Any(h=>h==0) || block.Handles.Distinct().Count()!=4)))
                 throw new InvalidDataException("Invalid annotation block manifest");
             if(block.Changed(operation))CheckControl(donorPath,"block",block.Created?block.Handles[0]:block.DrawingBlock,
-                operation==2?block.Handles[0]:0);
+                operation==2?block.Handles[0]:block.RetiredDimension,batchBlocks,block.UnusedDimensions);
             if(m.GetProperty("layerCreated").GetInt32()==1) {
                 layer=m.GetProperty("layer").GetUInt64();layerControl=m.GetProperty("layerControl").GetUInt64();
                 CheckControl(donorPath,"layer",layer,0);
@@ -298,7 +385,9 @@ internal static partial class ContainerWriter
             if(before.Count!=updated.Count || before.Any(p=>!updated.TryGetValue(p.Key,out var v)||!JsonElement.DeepEquals(p.Value,v)))
                 throw new InvalidDataException("Model-space properties failed preservation check");
             if(ac15) {
-                Ac15Container.CheckModel(a.RootElement,b.RootElement,operation==3?block.ModelAdded:block.Handles[3],operation,donorPath);
+                Ac15Container.CheckModel(a.RootElement,b.RootElement,
+                    operation==5?target:operation==3?block.ModelAdded:block.Handles[3],
+                    operation==5?2:operation,donorPath,batchModels?.Last(),block.TextPair(operation,target));
             } else {
             var oldRefs=a.RootElement.GetProperty("entities").EnumerateArray().ToArray();
             var newRefs=b.RootElement.GetProperty("entities").EnumerateArray().ToArray();
@@ -308,8 +397,10 @@ internal static partial class ContainerWriter
                 throw new InvalidDataException("Markup is not uniquely owned by model space");
             var remove=operation is 2 or 5 || (operation==1 && block.Created);
             var kept=remove?oldRefs.Where(v=>!modelTargets.Contains(Ref(v))).ToArray():oldRefs;
-            if(newRefs.Length!=kept.Length+(block.Created || operation==3?1:0) || kept.Where((v,i)=>!JsonElement.DeepEquals(v,newRefs[i])).Any() ||
-                (block.Created && Ref(newRefs[^1])!=block.Handles[3]) || (operation==3 && Ref(newRefs[^1])!=block.ModelAdded))
+            var additions=batchModels ?? (block.Created ? new[]{block.Handles[3]} :
+                operation==3 ? new[]{block.ModelAdded} : Array.Empty<ulong>());
+            if(newRefs.Length!=kept.Length+additions.Length || kept.Where((v,i)=>!JsonElement.DeepEquals(v,newRefs[i])).Any() ||
+                !newRefs.Skip(kept.Length).Select(Ref).SequenceEqual(additions))
                 throw new InvalidDataException("Model-space entity order changed");
             }
         }
@@ -345,7 +436,9 @@ internal static partial class ContainerWriter
         }
         OverlayObjects(original,donor,expected,header,operation,target,layer,layerControl,block);
         var linkedNeighbors=ac15?(preparedLinks!=null?preparedLinks(original,expected):
-            Ac15Container.LinkChain(original,expected,donorPath,operation==3?block.ModelAdded:block.Handles[3],operation)):Array.Empty<ulong>();
+            Ac15Container.LinkChain(original,expected,donorPath,
+                operation==5?target:operation==3?block.ModelAdded:block.Handles[3],
+                operation==5?2:operation,donorPath==null?0:block.TextPair(operation,target))):Array.Empty<ulong>();
         Ac21Trace.Mark(output,"objects-overlaid");
         // The final gate re-reads source pages and compares every original byte.
         // Do not retain a second full object section during repack.

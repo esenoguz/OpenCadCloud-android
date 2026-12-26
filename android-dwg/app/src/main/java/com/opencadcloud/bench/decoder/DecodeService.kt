@@ -13,12 +13,15 @@ object NativeEngine {
         System.loadLibrary("opencadcloud")
     }
 
+    external fun prepareOutlines(reuse: Boolean)
+
     external fun decode(
         input: String,
         output: String,
         sceneBytes: Long,
         readerBytes: Long,
         parallel: Boolean,
+        layerOverrides: String = "",
     ): String
 
     external fun memoryFile(): Int
@@ -32,6 +35,7 @@ object NativeEngine {
 }
 
 open class DecodeService : Service() {
+    protected open val backgroundPreparation = false
     protected open fun createBackend(): DecodeBackend =
         LegacyDecodeBackend
     private val executor = Executors.newSingleThreadExecutor()
@@ -58,6 +62,11 @@ open class DecodeService : Service() {
         val output = job.getString("output") ?: return
         val engine = createBackend()
         executor.execute {
+            if (backgroundPreparation) {
+                // Keep the UI and render threads ahead of speculative work. Android's
+                // background CPU group can otherwise delay a requested layer by seconds.
+                Process.setThreadPriority(if (job.getBoolean("userSelection")) Process.THREAD_PRIORITY_DEFAULT else 2)
+            }
             val info = android.app.ActivityManager.MemoryInfo()
             var lowRam = false
             var ramBytes = 0L
@@ -235,6 +244,9 @@ open class DecodeService : Service() {
                 val fontInitializeMs = SystemClock.elapsedRealtime() - fontsStarted
                 val brokerStarted = SystemClock.elapsedRealtime()
                 engine.installFileBroker()
+                if (engine === LegacyDecodeBackend && job.getBoolean("outlineCache")) {
+                    NativeEngine.prepareOutlines(backgroundPreparation)
+                }
                 val brokerInitializeMs = SystemClock.elapsedRealtime() - brokerStarted
                 val nativeStarted = SystemClock.elapsedRealtime()
                 val json =
@@ -251,6 +263,7 @@ open class DecodeService : Service() {
                             if (BuildConfig.RAM_FIRST) DecoderMemory.readerBytes(budgetMb.get())
                             else 0,
                             BuildConfig.PARALLEL_PREPARE,
+                            job.getString("layerOverrides").orEmpty(),
                         )
                     )
                 if (engine === LegacyDecodeBackend && NativeEngine.storageFull()) {
@@ -296,7 +309,23 @@ open class DecodeService : Service() {
                         .firstOrNull { it.startsWith("VmHWM:") }
                         ?.trim(),
                 )
+                // Layer names belong to the document. Keep them out of logs and split large
+                // inventories before crossing the isolated decoder's Binder boundary.
+                val layers = JSONObject()
+                for (key in listOf("layers", "gpuMaterials", "gpuMasks")) {
+                    json.remove(key)?.let { layers.put(key, it) }
+                }
+                val unused = json.remove("unusedLayers")
                 android.util.Log.i("OpenCadCloudDecode", json.toString())
+                if (unused != null) json.put("unusedLayers", unused)
+                // Background packets reuse the open inventory, but their material
+                // indices and blocked switches are specific to this traversal.
+                if (backgroundPreparation) layers.remove("layers")
+                if (layers.length() != 0) {
+                    layers.toString().chunked(32768).forEach { chunk ->
+                        receiver.send(5, Bundle().apply { putString("layers", chunk) })
+                    }
+                }
                 receiver.send(1, Bundle().apply { putString("json", json.toString()) })
             } catch (e: Throwable) {
                 receiver.send(

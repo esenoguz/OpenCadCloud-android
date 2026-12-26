@@ -227,7 +227,7 @@ internal fun InlineMarkupEditor(
                             onDelete()
                         },
                     ) {
-                        DockLabel("trash", if (mtext) photoLabel("MText sil", "Delete MText")
+                        DockLabel("trash", if (mtext) ui("MText sil")
                             else ui("Markup sil"), MaterialTheme.colorScheme.error)
                     }
                     if (onCloudSave != null) TextButton(
@@ -258,7 +258,7 @@ internal fun InlineMarkupEditor(
                             onAdd()
                         },
                     ) {
-                        if (mtext) DockLabel("mtext", photoLabel("MText ekle", "Add MText"))
+                        if (mtext) DockLabel("mtext", ui("MText ekle"))
                         else DockLabel("cloud", ui("Markup ekle"))
                     }
                 }

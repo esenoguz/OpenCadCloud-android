@@ -6,12 +6,16 @@ endif()
 foreach(SHADER scene.vert indirect.vert scene.frag cull.comp image.vert image.frag grid.vert grid.frag markup.vert markup.frag)
  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${SHADER}.inc"
   COMMAND "${GLSLC}" --target-env=vulkan1.1 -mfmt=num "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER}" -o "${CMAKE_CURRENT_BINARY_DIR}/${SHADER}.inc"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER}" "${CMAKE_CURRENT_SOURCE_DIR}/table_ink.glsl" VERBATIM)
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER}" "${CMAKE_CURRENT_SOURCE_DIR}/table_ink.glsl"
+          "${CMAKE_CURRENT_SOURCE_DIR}/layer_palette.glsl"
+          "${CMAKE_CURRENT_SOURCE_DIR}/point_marker.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/lineweight.glsl" VERBATIM)
  list(APPEND SPIRV "${CMAKE_CURRENT_BINARY_DIR}/${SHADER}.inc")
 endforeach()
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/preview.vert.inc"
  COMMAND "${GLSLC}" --target-env=vulkan1.1 -DPREVIEW_GRID=1 -mfmt=num "${CMAKE_CURRENT_SOURCE_DIR}/indirect.vert" -o "${CMAKE_CURRENT_BINARY_DIR}/preview.vert.inc"
- DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/indirect.vert" "${CMAKE_CURRENT_SOURCE_DIR}/table_ink.glsl" VERBATIM)
+ DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/indirect.vert" "${CMAKE_CURRENT_SOURCE_DIR}/table_ink.glsl"
+         "${CMAKE_CURRENT_SOURCE_DIR}/layer_palette.glsl"
+         "${CMAKE_CURRENT_SOURCE_DIR}/point_marker.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/lineweight.glsl" VERBATIM)
 list(APPEND SPIRV "${CMAKE_CURRENT_BINARY_DIR}/preview.vert.inc")
 add_library(cgretained SHARED retained.cpp scene_draw_order.cpp ${SPIRV})
 target_compile_features(cgretained PRIVATE cxx_std_17)

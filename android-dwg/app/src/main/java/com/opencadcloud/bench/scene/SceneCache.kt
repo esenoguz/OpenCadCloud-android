@@ -95,6 +95,15 @@ object SceneCache {
 
     private val version = Regex("dwg-v[0-9]+-[a-z0-9-]+")
 
+    fun clearGenerated(noBackup: File) {
+        val parent = File(noBackup, "drawing-scenes")
+        if (Files.isSymbolicLink(parent.toPath())) return
+        for (folder in parent.listFiles().orEmpty()) {
+            if (version.matches(folder.name) && Files.isDirectory(folder.toPath(), LinkOption.NOFOLLOW_LINKS))
+                makeRoom(folder, keep = "", requiredFree = 0, budget = 0)
+        }
+    }
+
     /** Active decoder files must survive OS cache eviction, and must not enter backups. */
     fun workspace(noBackup: File, engineVersion: String): File {
         require(version.matches(engineVersion)) { "Invalid scene workspace version" }

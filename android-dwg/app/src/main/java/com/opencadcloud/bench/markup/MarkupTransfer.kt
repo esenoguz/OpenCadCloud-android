@@ -60,7 +60,7 @@ internal fun transferMarkups(
         require(listOf(a.x, a.y, b.x, b.y).all { it.toFloat().isFinite() } && b.x > a.x && b.y > a.y)
         rects.add(r)
         drafts.add(MarkupDraft(a, b, entry.note, entry.color))
-        require(drafts.size <= 256)
+        require(drafts.size <= DraftSession.MAX_MARKUPS)
     }
     val pending = JSONArray().also { array -> drafts.forEach { array.put(DraftSession.markup(it)) } }
     DraftSession.wrap(binding, JSONObject().put("pending", pending).put("points", JSONArray())
@@ -76,6 +76,7 @@ internal suspend fun readTransferSource(
     fun parse(file: File): List<MarkupEntry> {
         require(file.length() in 2..MAX_CATALOG)
         return readMarkupCatalog(file.readText(), 0.0, 0.0, 1.0)
+            .filterNot(MarkupEntry::mtext)
     }
     if (catalog != null) return@withContext parse(catalog)
     val folder = File(context.noBackupFilesDir, "markup-jobs/" + UUID.randomUUID())

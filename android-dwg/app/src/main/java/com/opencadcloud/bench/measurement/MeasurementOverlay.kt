@@ -23,6 +23,12 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.hypot
 
+private data class MeasurementDraft(
+    val points: List<MeasurePoint>,
+    val completed: Boolean,
+    val importedZ: Boolean,
+)
+
 /** Points stay in drawing coordinates while the camera moves independently. */
 @Composable
 internal fun MeasurementOverlay(
@@ -44,26 +50,52 @@ internal fun MeasurementOverlay(
     var snapOptions by rememberSnapOptions()
     var snapSettings by remember { mutableStateOf(false) }
     var movingIndex by remember { mutableIntStateOf(-1) }
-    if (snapSettings) SnapSettings(snapOptions, { snapOptions = it }, { snapSettings = false })
+    val coordinates = mode == "coordinates"
+    val areaMode = mode == "area"
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("measurement-display", 0) }
+    var precision by remember {
+        mutableIntStateOf(prefs.getInt("precision", MeasurementUnits.DEFAULT_PRECISION)
+            .coerceIn(0, MeasurementUnits.MAX_PRECISION))
+    }
+    val display = MeasurementUnits.resolve(unitCode, 0, 0)
+    val language = AppLanguage.code
+    val format = remember(display, precision, language) {
+        MeasurementUnits.Formatter(display, precision, Locale.forLanguageTag(language))
+    }
+    if (snapSettings) {
+        SnapSettings(
+            snapOptions, { snapOptions = it }, { snapSettings = false },
+            measurementSettings = if (coordinates) null else {
+                {
+                    PrecisionSettings(precision) {
+                        precision = it
+                        prefs.edit().putInt("precision", it).apply()
+                    }
+                }
+            },
+        )
+    }
     val journal = rememberDraftJournal(if (table == null) binding else null, mode)
     var travelJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val edits = remember(binding) { mutableMapOf<Long, List<MeasurePoint>>() }
     val restored = remember(journal) { journal?.restore() }
+    val importedHeights = remember(binding) { mutableStateMapOf<Long, Boolean>() }
+    val tableKey = table?.handle ?: 0L
+    val importedZ = importedHeights[tableKey] ?: (restored?.optBoolean("importedZ") == true)
     var points by remember(mode, scene, table, binding?.uri, binding?.frame, if(mode == "coordinates") binding?.revision else null) {
         mutableStateOf(table?.let { edits[it.handle] ?: it.rows } ?: runCatching { DraftSession.points(restored?.optJSONArray("points")) }.getOrDefault(emptyList()))
     }
     var completed by remember(mode, scene, binding?.uri, binding?.frame) { mutableStateOf(restored?.optBoolean("completed") ?: false) }
-    SideEffect {
-        // During a save the new revision arrives before the decoder publishes its new frame.
-        // Keep the committed journal intact until both refer to the same drawing.
-        if (!saving) journal?.write(org.json.JSONObject().put("points", DraftSession.points(points)).put("completed", completed))
+    // During a save the new revision arrives before the decoder publishes its new frame.
+    // Keep the committed journal intact until both refer to the same drawing.
+    if (!saving) PersistOverlayDraft(journal, MeasurementDraft(points, completed, coordinates && importedZ)) { draft ->
+        org.json.JSONObject().put("points", DraftSession.points(draft.points))
+            .put("completed", draft.completed).apply {
+                if (draft.importedZ && draft.points.any { it.z != null }) put("importedZ", true)
+            }
     }
     var measurementSession by remember(mode, scene) { mutableIntStateOf(0) }
-    var revision by remember { mutableIntStateOf(0) }
-    DisposableEffect(view) {
-        view.onCameraChanged = { revision++ }
-        onDispose { view.onCameraChanged = null }
-    }
     val accent = Color(0xff008be8)
     val labelBackground = MaterialTheme.colorScheme.background
     val labelPaint = remember {
@@ -100,7 +132,6 @@ internal fun MeasurementOverlay(
         activePoint = source
         lens.capture(source) { lensFrame = it }
     }
-    val coordinates = mode == "coordinates"
     var preview by remember(mode, scene, lens, binding, snapOptions, measurementSession) { mutableStateOf<MeasurePoint?>(null) }
     fun pick(position: Offset): MeasurePoint {
         val t = view.transform
@@ -119,20 +150,37 @@ internal fun MeasurementOverlay(
         val point = hit?.point ?: raw
         magnify(point)
         if (coordinates && hit != null) {
-            val z = hit.z ?: view.snapIndex?.nearest(point, 1e-9, SnapOptions())?.z
+            val z = if (hit.kind == 11) null else hit.z ?: view.snapIndex?.nearest(point, 1e-9, SnapOptions())?.z
             return point.copy(z = z)
         }
-        return point
+        // Projected intersections and free taps do not carry a trustworthy elevation.
+        return if (coordinates && hit?.z != null) point.copy(z = hit.z) else point
     }
     val handleDensity = LocalDensity.current
-    fun number(v: Double) = String.format(Locale.US, "%.2f", v)
-    val drawingTransform = remember(revision) { view.transform }
     var placing by remember(mode, scene) { mutableStateOf(false) }
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val showZ = coordinates && (table?.hasZ == true || remember(context) { coordinatePrefs(context).getBoolean("showZ",false) })
-    val areaMode = mode == "area"
+    val preferZ = remember(context) { coordinatePrefs(context).getBoolean("showZ", false) }
+    val showZ = coordinates && (table?.hasZ == true || preferZ || (importedZ && points.any { it.z != null }))
+    val heightLabels = remember(points, showZ) {
+        if (showZ) points.map { "Z " + (it.z?.let(::xyValue) ?: "—") } else emptyList()
+    }
     val visible = preview?.takeIf { points.size == 1 }?.let { points + it } ?: points
     val valid = points.size >= if (areaMode) 3 else 2
+    // Camera motion only moves the labels. Recalculate values when the model points change.
+    val labels = remember(visible, scale, format, mode) {
+        when {
+            coordinates -> "" to ""
+            areaMode -> {
+                val perimeter = if (visible.size < 2) "—" else format.length(Measurement.perimeter(visible, scale))
+                val area = if (visible.size < 3) "—" else format.area(Measurement.area(visible, scale))
+                perimeter to area
+            }
+            visible.size < 2 -> "—" to "—"
+            else -> {
+                val planar = format.distance(Measurement.distance(visible, scale))
+                planar to format.angle(Measurement.angle(visible))
+            }
+        }
+    }
     Box(Modifier.fillMaxSize().drawingKeyboard {
         if (placing || saving || points.isEmpty()) false else {
             points = points.dropLast(1)
@@ -327,11 +375,13 @@ internal fun MeasurementOverlay(
                 }
             }
         ) {
+            if (visible.isEmpty()) return@Canvas
+            val drawingTransform = view.transform
             val screens = visible.map { drawingTransform.screen(it) }
             if (!coordinates && screens.size > 1) {
                 val p = Path()
                 p.moveTo(screens[0].x.toFloat(), screens[0].y.toFloat())
-                screens.drop(1).forEach { p.lineTo(it.x.toFloat(), it.y.toFloat()) }
+                for (i in 1 until screens.size) p.lineTo(screens[i].x.toFloat(), screens[i].y.toFloat())
                 if (areaMode && screens.size > 2) {
                     p.close()
                     drawPath(p, accent.copy(alpha = .14f))
@@ -343,7 +393,7 @@ internal fun MeasurementOverlay(
                 val b = screens[1]
                 var angle = Math.toDegrees(kotlin.math.atan2(b.y - a.y, b.x - a.x)).toFloat()
                 if (angle > 90f) angle -= 180f else if (angle < -90f) angle += 180f
-                val label = number(Measurement.distance(visible, scale))
+                val label = labels.first
                 val canvas = drawContext.canvas.nativeCanvas
                 canvas.save()
                 canvas.rotate(angle, ((a.x + b.x) / 2).toFloat(), ((a.y + b.y) / 2).toFloat())
@@ -385,7 +435,7 @@ internal fun MeasurementOverlay(
                     if (kotlin.math.abs(crossSum) > 1e-8) o.y + cy / (3 * crossSum)
                     else screens.map { it.y }.average()
                 val canvas = drawContext.canvas.nativeCanvas
-                val label = number(Measurement.area(points, scale))
+                val label = labels.second
                 labelPaint.textSize = 14.sp.toPx()
                 val baseline = y.toFloat() - (labelPaint.ascent() + labelPaint.descent()) / 2
                 labelPaint.style = android.graphics.Paint.Style.STROKE
@@ -404,6 +454,20 @@ internal fun MeasurementOverlay(
                     val badge = at - Offset(0f, 20.dp.toPx())
                     drawCircle(coordinateInk(index), 14.dp.toPx(), badge)
                     drawContext.canvas.nativeCanvas.drawText((index+1).toString(), badge.x, badge.y+4.dp.toPx(), labelPaint)
+                    heightLabels.getOrNull(index)?.let { label ->
+                        val half = labelPaint.measureText(label) / 2
+                        val side = if (badge.x + 18.dp.toPx() + half * 2 < size.width) 1 else -1
+                        val x = badge.x + side * (18.dp.toPx() + half)
+                        val y = badge.y - (labelPaint.ascent() + labelPaint.descent()) / 2
+                        val canvas = drawContext.canvas.nativeCanvas
+                        labelPaint.style = android.graphics.Paint.Style.STROKE
+                        labelPaint.strokeWidth = 4.dp.toPx()
+                        labelPaint.color = labelBackground.toArgb()
+                        canvas.drawText(label, x, y, labelPaint)
+                        labelPaint.style = android.graphics.Paint.Style.FILL
+                        labelPaint.color = coordinateInk(index).toArgb()
+                        canvas.drawText(label, x, y, labelPaint)
+                    }
                 }
                 drawCircle(if(coordinates) coordinateInk(index) else accent, 8.dp.toPx(), at)
                 drawCircle(androidx.compose.ui.graphics.Color.White, 3.dp.toPx(), at)
@@ -418,7 +482,7 @@ internal fun MeasurementOverlay(
         PointLens(activePoint, lensFrame, viewport, lensSize, snapped != null, panelBounds)
         snapped?.let { hit ->
             Canvas(Modifier.fillMaxSize()) {
-                val p = drawingTransform.screen(hit.point)
+                val p = view.transform.screen(hit.point)
                 val at = Offset(p.x.toFloat(), p.y.toFloat())
                 val r = 6.dp.toPx()
                 val c = Color(0xffffb347)
@@ -437,23 +501,27 @@ internal fun MeasurementOverlay(
                 if (table != null) edits[table.handle] = points
                 selectTable(selected)
                 if (selected != null) center(selected.center, selected)
-            }, { center(it) }, { points = emptyList() },
+            }, { center(it) }, { points = emptyList(); importedHeights[tableKey] = false },
             { points = points.filterIndexed { i, _ -> i != it }; snapped = null },
             { active ->
                 if (active) travelJob?.cancel()
                 placing = active
             }, { from, to -> points = points.moveCoordinate(from, to) },
-            { snapSettings = true }, onClose, saveTable) }
+            { snapSettings = true }, onClose, saveTable) { incoming ->
+                if (!saving && points.size + incoming.size <= 255) {
+                    if (incoming.any { it.z != null }) importedHeights[tableKey] = true
+                    points = points + incoming
+                    snapped = null
+                }
+            }
+        }
         else ReferenceMeasurePanel(
             Modifier.align(Alignment.BottomCenter),
             areaMode,
             completed,
             valid,
-            number(
-                if (areaMode) Measurement.perimeter(points, scale)
-                else Measurement.distance(visible, scale)
-            ),
-            number(if (areaMode) Measurement.area(points, scale) else Measurement.angle(visible)),
+            labels.first,
+            labels.second,
             onMode,
             onClose,
             { snapSettings = true },

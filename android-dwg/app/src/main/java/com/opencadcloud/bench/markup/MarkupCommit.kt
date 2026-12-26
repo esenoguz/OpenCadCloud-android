@@ -30,19 +30,19 @@ internal class MarkupCommit(private val context: Context) {
                 mkdirs()
             }
         val backup = File(recovery, "original.dwg")
-        context.contentResolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "Orijinal dosya okunamıyor." }
-            FileOutputStream(backup).use {
-                input.copyTo(it)
-                it.fd.sync()
-            }
-        }
-        check(CadTextGlyphs.sha256(backup) == expectedSourceHash) {
-            "Dosya başka bir uygulamada değişmiş. Yeniden açın."
-        }
-        File(recovery, "target.txt").writeText(uri.toString())
         var writing = false
         try {
+            context.contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "Orijinal dosya okunamıyor." }
+                FileOutputStream(backup).use {
+                    AttachmentCopy.copy(input, it, 128L * 1024 * 1024)
+                    it.fd.sync()
+                }
+            }
+            check(CadTextGlyphs.sha256(backup) == expectedSourceHash) {
+                "Dosya başka bir uygulamada değişmiş. Yeniden açın."
+            }
+            DrawingRecovery.prepare(backup, uri, expectedSourceHash)
             // Probe write access without truncating the document first.
             context.contentResolver.openFileDescriptor(uri, "rw").use { requireNotNull(it) }
             writing = true
@@ -52,7 +52,7 @@ internal class MarkupCommit(private val context: Context) {
         } catch (error: Exception) {
             if (!writing) {
                 recovery.deleteRecursively()
-                error("Dosya yazma izni vermiyor. Yazılabilir klasörden açın.")
+                throw error
             }
             val restored =
                 runCatching {
@@ -67,6 +67,8 @@ internal class MarkupCommit(private val context: Context) {
                     "Dosya sağlayıcısı kaydı tamamlayamadı. Kurtarma kopyası uygulamada saklandı: ${recovery.name}",
                 error,
             )
+        } finally {
+            DrawingRecovery.finish(recovery)
         }
     }
 

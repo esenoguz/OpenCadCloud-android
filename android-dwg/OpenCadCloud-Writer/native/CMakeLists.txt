@@ -12,7 +12,7 @@ add_library(cgwriterio SHARED writer_io.cpp acadsharp_bridge.cpp ../../platform/
 target_compile_options(cgwriterio PRIVATE -O2)
 target_link_options(cgwriterio PRIVATE "-Wl,-z,max-page-size=16384")
 target_link_libraries(cgwriterio log dl)
-add_library(cgmarkup SHARED ${SOURCES} annotate.c edit.c bridge.cpp)
+add_library(cgmarkup SHARED ${SOURCES} annotate.c edit.c batch.c bridge.cpp)
 set_source_files_properties(../../platform/android/io/decoder_io.cpp PROPERTIES COMPILE_DEFINITIONS "Java_com_opencadcloud_bench_NativeEngine_installFileBroker=Java_com_opencadcloud_bench_MarkupNative_installFileBroker")
 target_include_directories(cgmarkup PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${DWG}/include ${DWG}/src)
 target_compile_definitions(cgmarkup PRIVATE HAVE_CONFIG_H USE_WRITE)

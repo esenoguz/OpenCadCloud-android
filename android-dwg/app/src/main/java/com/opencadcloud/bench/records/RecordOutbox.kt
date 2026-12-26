@@ -6,6 +6,7 @@ import android.util.AtomicFile
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -84,6 +85,8 @@ internal interface RecordStorage {
     fun write(value: String)
 
     fun copyAttachments(id: String, fields: Map<String, String>): Map<String, String>
+
+    fun attachment(uri: String): File = File(Uri.parse(uri).path ?: error("Ek bulunamadı."))
 }
 
 private class AndroidRecordStorage(private val context: Context) : RecordStorage {
@@ -132,14 +135,33 @@ private class AndroidRecordStorage(private val context: Context) : RecordStorage
     }
 }
 
+// A recreated screen must see in-flight writes. Only the sender is serialized across HTTP calls.
+private class RecordState {
+    val sender = Mutex()
+    val rows = MutableStateFlow<List<LocalRecord>>(emptyList())
+    val ready = MutableStateFlow(false)
+}
+
+private object RecordStates {
+    private val stores = java.util.WeakHashMap<RecordStorage, RecordState>()
+    private val application = RecordState()
+
+    @Synchronized
+    fun forStorage(storage: RecordStorage): RecordState =
+        if (storage is AndroidRecordStorage) application
+        else stores.getOrPut(storage) { RecordState() }
+}
+
 internal class RecordOutbox(
     private val storage: RecordStorage,
+    private val networkAllowed: () -> Boolean = { true },
     private val resolveBinding: (LocalRecord) -> Map<String, String> = { emptyMap() },
 ) {
     constructor(
         context: Context
     ) : this(
         AndroidRecordStorage(context),
+        { SyncNetworkPolicy.allows(context) },
         { row ->
             row.fields["_drawing"]
                 ?.takeIf { it.isNotBlank() }
@@ -148,13 +170,14 @@ internal class RecordOutbox(
         },
     )
 
-    private val mutex = Mutex()
-    val rows = MutableStateFlow<List<LocalRecord>>(emptyList())
-    val ready = MutableStateFlow(false)
+    private val state = RecordStates.forStorage(storage)
+    val rows = state.rows
+    val ready = state.ready
 
     suspend fun load() =
         withContext(Dispatchers.IO) {
-            mutex.withLock {
+            synchronized(state) {
+                if (ready.value) return@synchronized
                 val data = JSONArray(storage.read() ?: "[]")
                 rows.value =
                     (0 until data.length()).map { LocalRecord.parse(data.getJSONObject(it)) }
@@ -167,7 +190,15 @@ internal class RecordOutbox(
         rows.value = values
     }
 
-    private fun put(row: LocalRecord) = persist(rows.value.filterNot { it.id == row.id } + row)
+    private fun put(row: LocalRecord) {
+        persist(rows.value.filterNot { it.id == row.id } + row)
+    }
+
+    private fun replace(expected: LocalRecord, next: LocalRecord): Boolean = synchronized(state) {
+        if (expected !in rows.value) return@synchronized false
+        put(next)
+        true
+    }
 
     suspend fun save(
         kind: String,
@@ -176,7 +207,7 @@ internal class RecordOutbox(
         existing: String? = null,
     ) =
         withContext(Dispatchers.IO) {
-            mutex.withLock {
+            synchronized(state) {
                 check(ready.value) { "Kayıtlar henüz hazır değil." }
                 if (fields.containsKey("_drawing"))
                     require(RecordWorkflow.canSave(kind, fields, owner)) {
@@ -211,8 +242,9 @@ internal class RecordOutbox(
 
     suspend fun reconcile(client: GatewayClient, id: String, remote: LocalRecord?) =
         withContext(Dispatchers.IO) {
-            mutex.withLock {
+            state.sender.withLock {
                 val row = rows.value.first { it.id == id }
+                fun put(next: LocalRecord) = check(replace(row, next))
                 require(row.owner == client.accountId && row.phase == "uncertain")
                 if (remote != null) {
                     require(remote.project == row.project && remote.kind == row.kind)
@@ -247,12 +279,17 @@ internal class RecordOutbox(
             }
         }
 
-    suspend fun sync(client: GatewayClient) =
+    suspend fun sync(client: GatewayClient, current: () -> Boolean = { true }) =
         withContext(Dispatchers.IO) {
-            mutex.withLock {
-                if (!ready.value || client.accountId.isBlank()) return@withLock
+            val owner = client.accountId
+            val generation = CloudSessionStore.changes.value
+            fun allowed() = isActive && owner.isNotBlank() && owner == client.accountId &&
+                generation == CloudSessionStore.changes.value && current() && networkAllowed()
+            state.sender.withLock {
+                if (!ready.value || !allowed()) return@withLock
                 for (row in
-                    rows.value.filter { it.owner == client.accountId && it.remote.isBlank() }) {
+                    rows.value.filter { it.owner == owner && it.remote.isBlank() }) {
+                    fun put(next: LocalRecord) = replace(row, next)
                     if (row.kind == "Not" || RecordWorkflow.standalone(row.fields)) continue
                     val binding = resolveBinding(row)
                     // Recover device pins saved before personal tracking had a space ID.
@@ -284,7 +321,7 @@ internal class RecordOutbox(
                 rows.value
                     .filter {
                         it.kind != "Not" &&
-                            it.owner == client.accountId &&
+                            it.owner == owner &&
                             it.phase !in listOf("synced", "sending") &&
                             (it.phase != "uncertain" ||
                                 it.remote.isNotBlank() ||
@@ -294,7 +331,13 @@ internal class RecordOutbox(
                             !it.project.startsWith("demo:")
                     }
                     .forEach { initial ->
+                        if (!allowed()) return@withLock
                         var row = initial
+                        var expected = initial
+                        fun put(next: LocalRecord) {
+                            check(replace(expected, next))
+                            expected = next
+                        }
                         try {
                             if (row.remote.isEmpty()) {
                                 if (
@@ -319,10 +362,11 @@ internal class RecordOutbox(
                                 require(choices.acceptsAttachments(count)) {
                                     ui("Ekler") + " · " + ui("En fazla") + " " + choices.attachmentCount
                                 }
+                                if (!allowed()) return@withLock
                                 row = row.copy(phase = "sending", error = "")
                                 put(row)
                                 val response =
-                                    client.createRecord(row.kind, row.project, row.fields)
+                                    client.createRecord(row.kind, row.project, row.fields, ::allowed)
                                 row =
                                     row.copy(
                                         remote = response.getString("id"),
@@ -331,6 +375,7 @@ internal class RecordOutbox(
                                     )
                                 put(row)
                             }
+                            if (!allowed()) return@withLock
                             var remote =
                                 client.readRecord(
                                     row.kind,
@@ -347,15 +392,16 @@ internal class RecordOutbox(
                                 }
                             val byteLimit by lazy { client.attachmentLimit(row.project) }
                             uris.forEachIndexed { index, uri ->
+                                if (!allowed()) return@withLock
                                 var metadata = row.uploaded[uri]?.let { JSONObject(it) }
                                 if (metadata == null) {
-                                    val attachment =
-                                        File(Uri.parse(uri).path ?: error("Ek bulunamadı."))
+                                    val attachment = storage.attachment(uri)
                                     require(
                                         attachment.length() <= byteLimit
                                     ) {
                                         "Ek dosya projenin boyut sınırını aşıyor."
                                     }
+                                    if (!allowed()) return@withLock
                                     row = row.copy(phase = "sending")
                                     put(row)
                                     metadata =
@@ -366,6 +412,7 @@ internal class RecordOutbox(
                                             names.getOrElse(index) { "Ek" },
                                             attachment,
                                             row.fields["_version"].orEmpty(),
+                                            allowed = ::allowed,
                                         )
                                     row =
                                         row.copy(
@@ -381,6 +428,7 @@ internal class RecordOutbox(
                                             metadata!!.getString("id")
                                     }
                                 ) {
+                                    if (!allowed()) return@withLock
                                     client.appendRecordAttachment(
                                         row.kind,
                                         row.project,
@@ -388,6 +436,7 @@ internal class RecordOutbox(
                                         metadata!!,
                                         row.fields["_version"].orEmpty(),
                                     )
+                                    if (!allowed()) return@withLock
                                     remote =
                                         client.readRecord(
                                             row.kind,
@@ -406,10 +455,11 @@ internal class RecordOutbox(
                             }
                             put(row.copy(phase = "synced", error = ""))
                         } catch (e: Exception) {
+                            if (expected !in rows.value) return@forEach
                             val ambiguous =
                                 row.phase == "sending" &&
                                     !(e is GatewayFailure && e.status in 400..499)
-                            put(
+                            replace(expected,
                                 row.copy(
                                     phase = if (ambiguous) "uncertain" else "pending",
                                     error =

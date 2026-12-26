@@ -36,6 +36,7 @@ internal fun PhotoCamera(
     onShot: (String, String) -> Unit,
     onEdit: (String) -> Unit,
     close: () -> Unit,
+    temporary: Boolean = false,
 ) {
     val context = LocalContext.current
     val life = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -90,7 +91,7 @@ internal fun PhotoCamera(
                 Text(ui("Kamera açılamadı. Cihazdan dosya seçebilirsiniz."), color = Color.White)
             if (shots.isNotEmpty())
                 Text(
-                    photoLabel("Düzenlemek için fotoğrafa dokunun", "Tap a photo to edit"),
+                    ui("Düzenlemek için fotoğrafa dokunun"),
                     style = MaterialTheme.typography.labelMedium,
                     color = Color(0xffb3c4cf),
                     modifier = Modifier.padding(vertical = 6.dp),
@@ -133,7 +134,7 @@ internal fun PhotoCamera(
                     modifier = Modifier.width(80.dp),
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
-                val label = photoLabel("Fotoğraf çek", "Capture")
+                val label = ui("Fotoğraf çek")
                 val enabled = ready && !busy && count < limit
                 Box(
                     Modifier.size(74.dp)
@@ -146,7 +147,7 @@ internal fun PhotoCamera(
                             busy = true
                             error = false
                             runCatching {
-                                    val file = photoFile(context)
+                                    val file = photoFile(context, temporary)
                                     try {
                                         camera.takePicture(
                                             ImageCapture.OutputFileOptions.Builder(file).build(),
@@ -161,7 +162,7 @@ internal fun PhotoCamera(
                                                         error = true
                                                         return
                                                     }
-                                                    val uri = photoUri(context, file)
+                                                    val uri = if (temporary) file.absolutePath else photoUri(context, file)
                                                     currentShot(file.name, uri)
                                                     shots.add(0, uri)
                                                 }
@@ -191,7 +192,7 @@ internal fun PhotoCamera(
                         CircularProgressIndicator(Modifier.size(30.dp), color = Color(0xff66e1d0))
                 }
                 TextButton(close, modifier = Modifier.width(80.dp), enabled = !busy) {
-                    Text(photoLabel("Bitti", "Done"), color = Color(0xff66e1d0))
+                    Text(ui("Bitti"), color = Color(0xff66e1d0))
                 }
             }
         }

@@ -69,7 +69,7 @@ internal fun MarkupTextEdit(
     mtext: Boolean = false,
     onReload: () -> Unit = {},
 ): (Float, Float) -> Unit {
-    var target by remember { mutableStateOf<TextTarget?>(null) }
+    var target by remember(binding) { mutableStateOf<TextTarget?>(null) }
     val slop = with(LocalDensity.current) { 8.dp.toPx() }
     val currentBinding by rememberUpdatedState(binding)
     val hold: (Float, Float) -> Unit = hold@{ x, y ->
@@ -91,12 +91,13 @@ internal fun MarkupTextEdit(
             target = TextTarget(pending!![index], null, index)
             return@hold
         }
-        if (mtext) return@hold
         fun select(entries: List<MarkupEntry>) {
-            if (camera != view.transform || binding != currentBinding) return
+            if (camera != view.transform || binding != currentBinding || target != null) return
             for (entry in entries.asReversed()) {
+                // The viewer accepts both kinds. An active tool only edits its own objects.
+                if (pending != null && entry.mtext != mtext) continue
                 val bounds = entry.bounds ?: continue
-                val draft = MarkupDraft(bounds.first, bounds.second, entry.note, entry.color)
+                val draft = MarkupDraft(bounds.first, bounds.second, entry.note, entry.color, entry.mtext)
                 if (hit(draft)) {
                     target = TextTarget(draft, entry)
                     break
@@ -128,7 +129,7 @@ internal fun MarkupTextEdit(
         val cancel = { if (!saving && !submitting) target = null }
         val save: () -> Unit = submit@{
             if (saving || submitting) return@submit
-            val updated = draft.copy(note = draft.note.trim())
+            val updated = if (draft.mtext) draft else draft.copy(note = draft.note.trim())
             val entry = selected.entry
             if (entry == null) {
                 if (pending?.getOrNull(selected.index) == selected.draft) pending[selected.index] = updated
@@ -162,12 +163,12 @@ internal fun MarkupTextEdit(
                 { draft = draft.copy(color = it) }, saving, problem,
                 { draft = draft.copy(note = it) }, { draft = it }, cancel, save,
                 null, null, save, selected.entry?.let { selected.draft },
-                mtext = mtext, onDelete = { confirmDelete = true })
+                mtext = draft.mtext, onDelete = { confirmDelete = true })
         }
         if (confirmDelete) {
             AlertDialog(
                 onDismissRequest = { confirmDelete = false },
-                title = { Text(if (mtext) photoLabel("MText silinsin mi?", "Delete MText?")
+                title = { Text(if (draft.mtext) ui("MText silinsin mi?")
                     else ui("Markup silinsin mi?")) },
                 dismissButton = {
                     TextButton(onClick = { confirmDelete = false }) { Text(ui("Vazgeç")) }

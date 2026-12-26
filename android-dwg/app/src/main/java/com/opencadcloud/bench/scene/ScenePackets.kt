@@ -29,6 +29,7 @@ internal class ScenePackets(
         val instances: Int = 0,
         val instanceOffset: Int = 0,
         val fillOrderSegment: Int = 0,
+        val screenMarker: Boolean = false,
     )
 
     companion object {
@@ -75,12 +76,24 @@ internal class ScenePackets(
             }
         }
         val output = ArrayList<Packet>()
-        // Spend the fixed duplication budget on the most commands per byte, not the first
-        // fills in file order. The resulting commands themselves are never reordered.
+        fun meshAt(index: Int): Int {
+            val instance = commands.getOrNull(index)?.instance ?: return -1
+            return if (instance < 0) -1 else scene.blocks.placements[instance].mesh
+        }
+
+        // Consecutive copies use one mesh and a transform stream. Charging their vertices
+        // here would crowd out distinct labels that actually need palette storage.
+        // The write-side limit still applies if the transform stream fills up.
         val costs = java.util.TreeMap<Int, Long>()
-        for (c in commands) if (c.instance >= 0) {
-            val n = scene.blocks.fillMeshes[scene.blocks.placements[c.instance].mesh].limit() / 12
-            if (n in 1..1536) costs[n] = (costs[n] ?: 0L) + n * 16L
+        for (index in commands.indices) {
+            val mesh = meshAt(index)
+            if (mesh < 0) continue
+            if (index !in barriers && meshAt(index - 1) == mesh) continue
+            if (index + 1 !in barriers && meshAt(index + 1) == mesh) continue
+            val vertices = scene.blocks.fillMeshes[mesh].limit() / 12
+            if (vertices in 1..1536) {
+                costs[vertices] = (costs[vertices] ?: 0L) + vertices * 16L
+            }
         }
         var plannedBytes = 0L
         var paletteVertexLimit = 0
@@ -253,8 +266,7 @@ internal class ScenePackets(
                 if (
                     // Even small consecutive copies can share one mesh and transform stream.
                     (n > paletteVertexLimit || repeated.lastOrNull()?.mesh == p.mesh ||
-                        (commandIndex + 1 !in barriers && commands.getOrNull(commandIndex + 1)?.instance
-                            ?.takeIf { it >= 0 }?.let { scene.blocks.placements[it].mesh } == p.mesh)) &&
+                        (commandIndex + 1 !in barriers && meshAt(commandIndex + 1) == p.mesh)) &&
                         mesh.limit() <= GpuPageLayout.WHOLE_FILL_BYTES &&
                         fillTransforms.remaining() >= (repeated.size + 1) * 24
                 ) {
@@ -306,20 +318,20 @@ internal class ScenePackets(
         fills = merge(output)
         lines =
             scene.levels.map { level ->
-                merge(
-                    level.map { t ->
-                        Packet(
-                            scene.vertices,
-                            t.first,
-                            t.count,
-                            scene.stride,
-                            false,
-                            0,
-                            scene.rootMatrix,
-                            bounds(t, IDENTITY),
-                        )
-                    }
-                )
+                val packets = level.map { t ->
+                    Packet(
+                        scene.vertices,
+                        t.first,
+                        t.count,
+                        scene.stride,
+                        false,
+                        0,
+                        scene.rootMatrix,
+                        bounds(t, IDENTITY),
+                    )
+                }
+                // Keep wide stroke instances isolated from neighboring inks.
+                if (scene.gpuLayers?.ordered == true) packets else merge(packets)
             }
     }
 
@@ -346,8 +358,8 @@ internal class ScenePackets(
         return result
     }
 
-    private val fillIndex = OrderedBoundsIndex(fills.map { it.bounds })
-    private val lineIndices = lines.map { list -> OrderedBoundsIndex(list.map { it.bounds }) }
+    private val fillIndex by lazy { OrderedBoundsIndex(fills.map { it.bounds }) }
+    private val lineIndices by lazy { lines.map { list -> OrderedBoundsIndex(list.map { it.bounds }) } }
     private val placementIndices =
         scene.blocks.groups.mapValues { (_, group) ->
             OrderedBoundsIndex(group.map { bounds(it.bounds, IDENTITY) })
@@ -375,48 +387,64 @@ internal class ScenePackets(
         }.iterator()
     }
 
+    private fun lineLevel(pixelsPerUnit: Float): Int {
+        val level = RenderScene.level(pixelsPerUnit * kotlin.math.abs(scene.rootMatrix[0]))
+        return if (lines.getOrNull(level).isNullOrEmpty()) 0 else level
+    }
+
+    private inline fun split(packet: Packet, emit: (Packet) -> Unit) {
+        if (packet.transforms != null) {
+            val size = (131040 / packet.count.coerceAtLeast(1)).coerceIn(1, 128)
+            if (packet.instances in 1..size) {
+                emit(packet)
+                return
+            }
+            for (offset in 0 until packet.instances step size) {
+                emit(packet.copy(
+                    instances = minOf(size, packet.instances - offset),
+                    instanceOffset = packet.instanceOffset + offset * 24,
+                ))
+            }
+            return
+        }
+        var first = packet.first
+        val end = first + packet.count
+        while (first < end) {
+            val count = minOf(MAX_VERTICES, end - first, DrawRuns.PAGE_VERTICES - first % DrawRuns.PAGE_VERTICES)
+            emit(if (count == packet.count) packet else packet.copy(first = first, count = count))
+            first += count
+        }
+    }
+
     /** Lazy traversal lets the render scheduler yield between bounded packets. */
     fun visible(view: FrameCoverage, pixelsPerUnit: Float): Iterator<Packet> =
         sequence {
-                val requested =
-                    RenderScene.level(pixelsPerUnit * kotlin.math.abs(scene.rootMatrix[0]))
-                val level = if (lines.getOrNull(requested).isNullOrEmpty()) 0 else requested
-                for ((list, index) in
-                    listOf(
-                        fills to fillIndex,
-                        lines.getOrElse(level) { emptyList() } to
-                            lineIndices.getOrElse(level) { fillIndex },
-                    )) for (id in if (list.isEmpty()) emptyList() else index.query(view)) {
-                    val p = list[id]
-                    if (p.transforms != null) {
-                        val size = (131040 / p.count.coerceAtLeast(1)).coerceIn(1, 128)
-                        for (offset in 0 until p.instances step size) yield(
-                            p.copy(
-                                instances = minOf(size, p.instances - offset),
-                                instanceOffset = p.instanceOffset + offset * 24,
-                            )
-                        )
-                        continue
-                    }
-                    var first = p.first
-                    val end = p.first + p.count
-                    while (first < end) {
-                        val n =
-                            minOf(
-                                MAX_VERTICES,
-                                end - first,
-                                DrawRuns.PAGE_VERTICES - first % DrawRuns.PAGE_VERTICES,
-                            )
-                        yield(
-                            if (first == p.first && n == p.count) p
-                            else p.copy(first = first, count = n)
-                        )
-                        first += n
-                    }
-                }
-                for (packet in blockPackets(view)) yield(packet)
+            for (id in fillIndex.query(view)) split(fills[id]) { yield(it) }
+            val level = lineLevel(pixelsPerUnit)
+            if (level < lines.size) {
+                for (id in lineIndices[level].query(view)) split(lines[level][id]) { yield(it) }
             }
-            .iterator()
+            yieldAll(blockPackets(view))
+        }.iterator()
+
+    /** Vulkan uploads the same fill prefix and block suffix at each detail level. */
+    fun uploadPackets(view: FrameCoverage): (Float) -> List<Packet> {
+        val prefix = ArrayList<Packet>(fills.size)
+        for (packet in fills) {
+            if (view.intersects(packet.bounds)) split(packet) { prefix.add(it) }
+        }
+        val suffix = blockPackets(view).toList()
+        return { pixelsPerUnit ->
+            val strokes = lines.getOrNull(lineLevel(pixelsPerUnit)).orEmpty()
+            val result = ArrayList<Packet>(prefix.size + strokes.size + suffix.size)
+            result.addAll(prefix)
+            for (packet in strokes) {
+                if (view.intersects(packet.bounds)) split(packet) { result.add(it) }
+            }
+            result.addAll(suffix)
+            result
+        }
+    }
 
     private val instanceBases = HashMap<Int, Int>()
     private val instanceData =
@@ -487,8 +515,13 @@ internal class ScenePackets(
             var gaps = 0
             for (i in 1 until visible.size) if (visible[i] != visible[i - 1] + 1) gaps++
             val fragmented = gaps >= 4
+            val marker = group.first().flags == BlockMeshes.SCREEN_MARKER
+            // Marker matrices are four endpoint offsets, not world transforms.
+            // Keep them in a separate buffer so a Vulkan model table always
+            // has one interpretation for every entry in each source buffer.
+            if (marker) require(group.size <= 30 && group.all { it.flags == BlockMeshes.SCREEN_MARKER })
             val compact =
-                if (fragmented && visible.size * 24L + size < 4L * 1024 * 1024)
+                if (marker || (fragmented && visible.size * 24L + size < 4L * 1024 * 1024))
                     ByteBuffer.allocateDirect(visible.size * 24)
                         .order(ByteOrder.nativeOrder())
                         .apply {
@@ -549,6 +582,7 @@ internal class ScenePackets(
                             FrameCoverage(left, bottom, right, top),
                             transforms = compact ?: instanceData,
                             instances = at - start,
+                            screenMarker = marker,
                             instanceOffset =
                                 if (compact != null) (windowStart + start) * 24
                                 else instanceBases.getValue(meshId) + window[start] * 24,

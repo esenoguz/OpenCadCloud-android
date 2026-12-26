@@ -30,6 +30,11 @@ internal fun Glyph(kind: String, color: Color = LocalContentColor.current) {
             )
         }
         when (kind) {
+            "layers" -> {
+                path(2f, 7f, 12f, 2f, 22f, 7f, 12f, 12f, close = true)
+                path(2f, 12f, 12f, 17f, 22f, 12f)
+                path(2f, 17f, 12f, 22f, 22f, 17f)
+            }
             "crop" -> {
                 path(6f, 2f, 6f, 18f, 22f, 18f)
                 path(2f, 6f, 18f, 6f, 18f, 22f)

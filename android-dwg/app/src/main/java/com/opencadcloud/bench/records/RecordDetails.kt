@@ -19,6 +19,7 @@ internal fun RecordDetails(
     outbox: RecordOutbox,
     drawing: DraftBinding?,
     onVisit: ((PinTarget) -> Unit)?,
+    online: Boolean,
 ) {
     var recovery by remember(record.id, client) { mutableStateOf<List<LocalRecord>?>(null) }
     var activity by remember(record.id, client) { mutableStateOf(false) }
@@ -97,8 +98,9 @@ internal fun RecordDetails(
         record.fields["_version"],
         client,
         revision,
+        online,
     ) {
-        if (connected) {
+        if (connected && online) {
             busy = true
             try {
                 principals =
@@ -118,6 +120,10 @@ internal fun RecordDetails(
                             record.fields["_version"].orEmpty(),
                         )
                     }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: java.net.UnknownHostException) {
+                error = ui("Sunucu bulunamadı. Adresi ve bağlantını kontrol et.")
             } catch (e: Exception) {
                 error = e.message.orEmpty()
             } finally {
@@ -216,7 +222,7 @@ internal fun RecordDetails(
                             throw e
                         } catch (e: Exception) {
                             error =
-                                e.message ?: photoLabel("Çizim açılamadı", "Drawing unavailable")
+                                e.message ?: ui("Çizim açılamadı")
                         } finally {
                             result?.clearTemp()
                             busy = false
@@ -226,7 +232,7 @@ internal fun RecordDetails(
                 leadingIcon = { Glyph("pin") },
                 label = {
                     Text(
-                        photoLabel("İlgili doküman: ", "Related drawing: ") + name,
+                        ui("İlgili doküman: {{p0}}", name),
                         maxLines = 2,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
@@ -282,6 +288,8 @@ internal fun RecordDetails(
                                 .joinToString(", ")
                         } else if (key.isNotBlank() && remote?.has(key) == true)
                             remote!!.optString(key)
+                        else if (label == "Atananlar" && record.project == "personal" &&
+                            record.fields[label] == "Çevrimdışı") ui("Hesabım")
                         else record.fields[label].orEmpty()
                     Surface(
                         Modifier.weight(1f),
@@ -303,9 +311,29 @@ internal fun RecordDetails(
         }
         val names = record.fields["Ekler"].orEmpty()
         val uris = record.fields["_attachmentUris"].orEmpty()
-        if (uris.isNotBlank()) AttachmentPreview(names, uris)
-        remote?.optJSONArray("attachments")?.let {
-            ServerAttachments(it, record, client, ::openAttachment, local = true)
+        val items = remote?.optJSONArray("attachments")
+        val documents = remember(items, record.uploaded, names, uris) {
+            val shown = names.lines().filter { it.isNotBlank() }.zip(uris.lines()).map { it.second }
+            linkedDocuments(items, record.uploaded).filterKeys { it in shown }
+        }
+        if (uris.isNotBlank() || (items?.length() ?: 0) > 0) {
+            Text(ui("Ekler"), Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleMedium)
+        }
+        if (uris.isNotBlank()) {
+            val downloads = mutableMapOf<String, () -> Unit>()
+            if (connected && online && items != null) {
+                val byId = (0 until items.length()).map { items.getJSONObject(it) }.associateBy { it.optString("id") }
+                documents.forEach { (uri, id) ->
+                    byId[id]?.let { item -> downloads[uri] = { openAttachment(item) } }
+                }
+            }
+            AttachmentPreview(names, uris, downloads = downloads)
+        }
+        if (items != null) {
+            ServerAttachments(
+                items, record, client, ::openAttachment, local = true,
+                hiddenDocuments = documents.values,
+            )
         }
     } else {
         val events = remote?.optJSONArray("events")

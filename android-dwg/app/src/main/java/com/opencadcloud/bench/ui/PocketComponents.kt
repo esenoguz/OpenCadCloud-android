@@ -73,6 +73,18 @@ internal fun Glass(
 
 /** Shared icon-over-label content for every bottom action. */
 @Composable
+internal fun OfflineBadge() {
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.errorContainer, contentColor = colors.onErrorContainer, shape = Pill) {
+        Text(
+            ui("Çevrimdışı"),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            style = MaterialTheme.typography.labelMedium,
+        )
+    }
+}
+
+@Composable
 internal fun DockLabel(icon: String, label: String, color: Color = LocalContentColor.current) {
     val layout = LocalAppLayout.current
     Column(

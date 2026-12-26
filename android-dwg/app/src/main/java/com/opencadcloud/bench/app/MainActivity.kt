@@ -3,17 +3,20 @@ package com.opencadcloud.bench
 import android.content.Intent
 import android.net.Uri
 import android.os.*
-import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.opencadcloud.bench.session.DocumentTab
 import com.opencadcloud.bench.session.DocumentTabs
 import com.opencadcloud.bench.session.DrawingRequests
 import com.opencadcloud.bench.session.DrawingSession
 import java.io.File
-import java.security.MessageDigest
 import java.util.concurrent.Executors
 import org.json.JSONObject
 
@@ -31,7 +34,7 @@ class MainActivity : ComponentActivity() {
                 } catch (error: Exception) {
                     releaseDecoder()
                     busy = false
-                    finishMarkupPreview()
+                    finishOpen()
                     status = "Çizim motoruna bağlanılamadı."
                 }
             }
@@ -41,13 +44,15 @@ class MainActivity : ComponentActivity() {
                 if (busy) {
                     requests.cancel()
                     busy = false
-                    finishMarkupPreview()
+                    finishOpen()
                     status = "Çizim motoru sistem tarafından kapatıldı. Dosya değiştirilmedi."
                 }
             }
         }
 
-    private fun finishMarkupPreview() {
+    private fun finishOpen() {
+        // A failed tab switch must never leave the previous drawing under the new filename.
+        if (scene == null) drawing?.clear() else drawing?.hideTabFrame()
         markupPresented?.also {
             markupPresented = null
             it()
@@ -103,25 +108,7 @@ class MainActivity : ComponentActivity() {
     private var session by mutableStateOf(DrawingSession())
     private val draftBinding get() = session.binding
     private var lastUri: Uri? = null
-    private val tabCache = TabSceneCache()
-
-    private fun tabBudget(): Long {
-        val am = getSystemService(android.app.ActivityManager::class.java)
-        val info = android.app.ActivityManager.MemoryInfo()
-        am.getMemoryInfo(info)
-        val runtime = Runtime.getRuntime()
-        val free = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
-        return TabSceneCache.budget(
-            DecoderMemory.sceneBytes(info.totalMem,info.availMem,info.threshold,am.isLowRamDevice),
-            free, info.lowMemory || am.isLowRamDevice
-        )
-    }
-
-    private fun pruneTabs() {
-        tabCache.retain(tabs.items.mapNotNull {
-            Uri.parse(it.source).takeIf { uri -> uri.scheme=="file" }?.path?.let(::File)
-        }.toSet())
-    }
+    private val tabManager by lazy { DrawingTabManager(applicationContext) }
 
     private val tabs get() = session.tabs
     private data class Incoming(val uri: Uri, val name: String?, val refresh: Boolean,
@@ -130,22 +117,11 @@ class MainActivity : ComponentActivity() {
     private val openingTab get() = session.openingTab
     private val switchingTo get() = session.switchingTo
 
-    private fun documentKey(uri: Uri): String {
-        val source = drawingOrigins.getString(uri.toString(), null)?.let(Uri::parse) ?: uri
-        // The Android picker and a linked tree grant can point at the same document.
-        if (source.scheme == "content" && "document" in source.pathSegments) {
-            runCatching {
-                val id = android.provider.DocumentsContract.getDocumentId(source)
-                return android.provider.DocumentsContract.buildDocumentUri(source.authority, id).toString()
-            }
-        }
-        return source.toString()
-    }
 
     private fun requestDrawing(uri: Uri, name: String? = null, refresh: Boolean = false,
                                accepted: () -> Unit = {}, cancelled: () -> Unit = {}) {
         if (busy || saving || choice != null) { cancelled(); return }
-        val key = documentKey(uri)
+        val key = tabManager.documentKey(uri)
         val existing = session.existing(key, uri.toString())
         when {
             existing != null -> {
@@ -181,7 +157,8 @@ class MainActivity : ComponentActivity() {
         if (busy || saving || choice != null) return
         val selected = key == tabs.active
         session = session.close(key)
-        pruneTabs()
+        drawing?.releaseInactiveTab()
+        tabManager.retain(tabs)
         if (!selected) return
         val next = tabs.current
         if (next == null) closeDrawing()
@@ -191,15 +168,55 @@ class MainActivity : ComponentActivity() {
     private fun documentReady() {
         val target = lastUri ?: return
         val source = currentOriginal?.let(Uri::fromFile) ?: target
-        val tab = DocumentTab(documentKey(target), source.toString(), filename)
+        val tab = DocumentTab(tabManager.documentKey(target), source.toString(), filename)
         session = session.presented(tab, quietReload)
-        pruneTabs()
+        tabManager.retain(tabs)
     }
     private val drawingOrigins by lazy { getSharedPreferences("drawing-origins", MODE_PRIVATE) }
     private val requests = DrawingRequests()
     private val serial get() = requests.serial
     private var started = 0L
     private var lastReport = JSONObject()
+    private var drawingLayers by mutableStateOf(emptyList<DwgLayer>())
+    private var layerVisibility by mutableStateOf(LayerVisibility())
+    private val layerViews = mutableMapOf<String, LayerView>()
+    private val layerScenes by lazy { LayerScenes(applicationContext) }
+
+    private fun changeLayers(next: LayerVisibility) {
+        val target = lastUri ?: return
+        if (busy || saving || scene == null) return
+        val key = target.toString()
+        if (next.overrides == layerVisibility.overrides) {
+            layerVisibility = next
+            layerViews[key] = LayerView(next, layerViews[key]?.specification.orEmpty())
+            return
+        }
+        // Reuse the verified local original and camera. No writer or Cloud refresh is involved.
+        val frame = draftBinding?.frame ?: listOf(lastReport.optDouble("modelOriginX"),
+            lastReport.optDouble("modelOriginY"), modelScale).joinToString(":")
+        val selection = LayerView(next, next.specification(frame))
+        val requestId = serial
+        quietReload = true
+        busy = true
+        layerScenes.select(next) { prepared ->
+            if (requestId != serial || isDestroyed) return@select
+            busy = false
+            if (prepared == null) {
+                open(currentOriginal?.let(Uri::fromFile) ?: target, false, filename, quiet = true,
+                    layerRequest = selection)
+                return@select
+            }
+            // Keep the previous scene and snap index together until the replacement is ready.
+            scene = prepared.data
+            snapIndex = prepared.snaps
+            drawing?.snapIndex = prepared.snaps
+            tabManager.present(currentOriginal, target, layerCacheKey("view-$requestId", selection.specification))
+            drawing?.layerScene(prepared)
+            layerVisibility = next
+            layerViews[key] = selection
+        }
+    }
+    private var accuracy by mutableStateOf(DrawingAccuracy.read(lastReport))
     private val main = Handler(Looper.getMainLooper())
     private val picker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
@@ -228,7 +245,31 @@ class MainActivity : ComponentActivity() {
             return
         }
         DrawingSync.schedule(applicationContext)
-        refreshLocalFiles()
+        PhotoReconnect.start(applicationContext)
+        lifecycleScope.launch {
+            CloudSessionStore.changes.collectLatest {
+                drawing?.releaseInactiveTab()
+                recentFiles = emptyList()
+                val access = withContext(Dispatchers.IO) { documentAccess.snapshot() }
+                val selected = lastUri
+                val bound = draftBinding?.uri?.let(Uri::parse)
+                if ((selected != null && !access(selected)) || (bound != null && !access(bound))) {
+                    busy = false
+                    saving = false
+                    markupPresented = null
+                    markupRefreshPending = false
+                    details = false
+                    closeDrawing()
+                }
+                choice?.takeUnless { access(it.uri) }?.let {
+                    choice = null
+                    it.cancelled()
+                }
+                session = session.copy(tabs = tabs.filterSources { access(Uri.parse(it)) })
+                tabManager.retain(tabs)
+                refreshLocalFiles()
+            }
+        }
         val preferences = getSharedPreferences("appearance", MODE_PRIVATE)
         setContent {
             // A second attachment can arrive while decoding or saving the first.
@@ -271,10 +312,19 @@ class MainActivity : ComponentActivity() {
                         loaded = scene != null,
                         draftBinding = draftBinding,
                         recentFiles = recentFiles,
+                        accuracy = accuracy,
+                        onRefreshLibrary = ::refreshLocalFiles,
                         onClearRecent = {
+                            val revision = CloudSessionStore.changes.value
                             worker.execute {
-                                runCatching { recentDrawings.clearHistory() }
-                                    .onSuccess { main.post { recentFiles = recentDrawings.list() } }
+                                runCatching {
+                                    val access = documentAccess.snapshot()
+                                    if (revision == CloudSessionStore.changes.value)
+                                        recentDrawings.clearHistory { access(Uri.fromFile(it)) }
+                                }
+                                    .onSuccess { main.post {
+                                        if (revision == CloudSessionStore.changes.value) recentFiles = emptyList()
+                                    } }
                                     .onFailure {
                                         main.post { localMessage = "Geçmiş temizlenemedi." }
                                     }
@@ -322,6 +372,15 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onSaveLocal = { saveLocal() },
+                        layers = drawingLayers,
+                        visibility = layerVisibility,
+                        onLayers = ::changeLayers,
+                        onLayerPanelOpen = { layerScenes.panelOpened() },
+                        onLayerPreview = { next ->
+                            if (next.overrides != layerVisibility.overrides) {
+                                layerScenes.preview(next, drawing)
+                            }
+                        },
                         onCloudDestination = { done ->
                             val uri = lastUri
                             worker.execute {
@@ -362,23 +421,33 @@ class MainActivity : ComponentActivity() {
                         },
                         onCoordinateList = { done ->
                             val source = draftBinding
-                            if (source == null) done(Result.failure(IllegalStateException("DWG açılamadı.")))
+                            if (source == null) done(Result.failure(IllegalStateException(ui("Çizim açılamadı"))))
                             else listCatalog(drawings = true, tables = true, parse = { json, _, _, _ ->
                                 coordinateCatalog(json, source)
                             }, done = done)
                         },
-                        onPenSave = { source, strokes, done ->
+                        onPenList = { source, done ->
+                            val handles = lastReport.optJSONArray("penHandles")
+                            if (handles == null || handles.length() == 0) done(Result.success(emptyList()))
+                            else if (source != draftBinding) done(Result.failure(IllegalStateException("Çizim değişti.")))
+                            else listCatalog(drawings = true, pens = true, parse = { json, x, y, scale ->
+                                val visible = (0 until handles.length()).map { handles.getLong(it) }.toSet()
+                                val previous = DraftJournal(applicationContext, source, "pen").committedPen()
+                                savedPens(json, visible, previous, x, y, scale)
+                            }, done = done)
+                        },
+                        onPenSave = { source, edits, saved, done ->
                             val writes = runCatching {
                                 require(source == draftBinding)
-                                penWrites(source, strokes)
+                                edits.writes(source, saved)
                             }.getOrNull()
-                            if (writes.isNullOrEmpty()) done(photoLabel("Kalem çizimi doğrulanamadı.", "Could not verify pen strokes."))
+                            if (writes.isNullOrEmpty()) done(ui("Kalem çizimi doğrulanamadı."))
                             else persistMarkup(writes.first().rect, writes.first().note, writes.first().color,
                                 0, false, done, drawing = true, batch = writes)
                         },
                         onCoordinateSave = { table, done ->
                             val payload = runCatching { table.payload(requireNotNull(draftBinding)) }.getOrNull()
-                            if (payload == null) done("Koordinatlar doğrulanamadı.")
+                            if (payload == null) done(ui("Çizim koordinat bilgisi geçersiz."))
                             else persistMarkup(doubleArrayOf(0.0,0.0,1.0,1.0), payload, 7, table.handle, table.delete, done, drawing = true)
                         },
                         onDraftSave = { command, done -> saveDraft(command, done) },
@@ -438,6 +507,7 @@ class MainActivity : ComponentActivity() {
                                     entry.handle.toLong(16),
                                     delete,
                                     done,
+                                    savedText = entry.mtext,
                                 )
                         },
                         onShareLocal = { shareLocal() },
@@ -487,6 +557,7 @@ class MainActivity : ComponentActivity() {
                     }
                     if (details) {
                         DrawingReportDialog(
+                            accuracy = accuracy,
                             status = status,
                             reportText = reportText,
                             canDecode = !busy && lastUri != null,
@@ -504,9 +575,18 @@ class MainActivity : ComponentActivity() {
         }
         // A recreated task resumes its current document, never the stale launch attachment.
         if (savedInstanceState?.containsKey("documentUri") == true) {
-            session = DrawingSession(tabs = DocumentTabs.restore(savedInstanceState.getString("documentTabs")))
-            savedInstanceState.getString("documentUri")?.let {
-                startDocument(Uri.parse(it), tabs.current?.name, false)
+            val restored = DocumentTabs.restore(savedInstanceState.getString("documentTabs"))
+            val target = savedInstanceState.getString("documentUri")?.let(Uri::parse)
+            val generation = serial
+            lifecycleScope.launch {
+                val account = CloudSessionStore.changes.value
+                val allowed = withContext(Dispatchers.IO) {
+                    val access = documentAccess.snapshot()
+                    restored.filterSources { access(Uri.parse(it)) } to target?.takeIf(access)
+                }
+                if (generation != serial || account != CloudSessionStore.changes.value) return@launch
+                session = DrawingSession(tabs = allowed.first)
+                allowed.second?.let { startDocument(it, tabs.current?.name, false) }
             }
         } else {
             intent?.let(::openIncomingDrawing)
@@ -518,10 +598,9 @@ class MainActivity : ComponentActivity() {
                 this,
                 { error ->
                     android.util.Log.e("OpenCadCloudRenderer", "Vulkan failure", error)
-                    drawing?.hideTabFrame()
                     rendererFailed = true
                     busy = false
-                    finishMarkupPreview()
+                    finishOpen()
                 },
                 { rendered ->
                     if (rendered === scene) rendererFailed = false
@@ -529,11 +608,11 @@ class MainActivity : ComponentActivity() {
                         rendered === scene &&
                             !lastReport.optBoolean("preview", false)
                     ) {
-                        drawing?.hideTabFrame()
                         documentReady()
+                        layerScenes.warm()
                         busy = false
                         if (!quietReload) viewerRequest++
-                        finishMarkupPreview()
+                        finishOpen()
                         status = "Çizim hazır"
                     }
                     val elapsed = SystemClock.elapsedRealtime() - started
@@ -544,6 +623,7 @@ class MainActivity : ComponentActivity() {
             )
             .also {
                 drawing = it
+                if (busy && scene == null) it.prepareDevice()
                 it.setLight(light)
                 it.snapIndex = snapIndex
                 scene?.let(it::scene)
@@ -607,7 +687,12 @@ class MainActivity : ComponentActivity() {
                 val target =
                     if (external != null && android.provider.DocumentsContract.isTreeUri(external))
                         external
-                    else Uri.fromFile(recentDrawings.remember(name, source).file)
+                    else {
+                        // Retain the exact snapshot bound to this document, even after saving
+                        // a new revision. Equal bytes do not imply a shared destination.
+                        check(source.isFile)
+                        Uri.fromFile(source)
+                    }
                 main.post {
                     try {
                         localMessage =
@@ -629,20 +714,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val documentAccess by lazy { DocumentAccess(applicationContext) }
+    private val openCoordinator by lazy { DrawingOpenCoordinator(applicationContext, recentDrawings, localDrawings) }
+    private val cacheManager by lazy { DrawingCacheManager(applicationContext) }
+
     private fun refreshLocalFiles() {
+        val revision = CloudSessionStore.changes.value
         worker.execute {
             val files = localDrawings.list()
-            val recent = recentDrawings.list()
+            val access = documentAccess.snapshot()
+            val recent = recentDrawings.list().filter { access(Uri.fromFile(it.file)) }
             main.post {
+                if (revision != CloudSessionStore.changes.value || isDestroyed) return@post
                 savedFiles = files
                 recentFiles = recent
             }
         }
     }
 
-    private fun ramNotice() = if (AppLanguage.code == "tr")
-        "Depolama alanı yetersiz. Çizim bellekte açıldı. Kalıcı kopya oluşturulmadı."
-    else "Low storage. Drawing opened in memory. No permanent copy was saved."
+    private fun ramNotice() =
+        ui("Depolama alanı yetersiz. Çizim bellekte açıldı. Kalıcı kopya oluşturulmadı.")
 
     private fun rememberViewport() {
         if (scene?.volatileStorage == true) return
@@ -671,7 +762,8 @@ class MainActivity : ComponentActivity() {
         if (busy || saving) return
         rememberViewport()
         session = DrawingSession()
-        tabCache.clear()
+        layerScenes.reset()
+        tabManager.clear()
         requests.cancel()
         releaseDecoder()
         drawing?.clear()
@@ -685,6 +777,9 @@ class MainActivity : ComponentActivity() {
         rendererFailed = false
         reportText = ""
         lastReport = JSONObject()
+        drawingLayers = emptyList()
+        layerVisibility = LayerVisibility()
+        layerViews.clear()
         localMessage = ""
     }
 
@@ -746,6 +841,7 @@ class MainActivity : ComponentActivity() {
         drawing: Boolean = false,
         batch: List<MarkupWrite> = emptyList(),
         submittedDrafts: List<MarkupDraft> = emptyList(),
+        savedText: Boolean = false,
     ) {
         if (busy || saving || scene == null) {
             done("Çizimin hazır olmasını bekleyin.")
@@ -775,30 +871,33 @@ class MainActivity : ComponentActivity() {
             )
         saving = true
         val request = DrawingSaveRequest(source, opened, target, name, rect, note, color, handle,
-            delete, drawing, batch, saveBinding, submittedDrafts)
+            delete, drawing, batch, saveBinding, submittedDrafts, savedText)
+        val accountRevision = CloudSessionStore.changes.value
         DrawingSaveCoordinator.save(applicationContext, request).whenComplete { result, problem ->
             main.post {
-                if (!isDestroyed) {
+                if (!isDestroyed && id == serial) {
                     if (problem != null) {
                         saving = false
                         done(problem.message ?: "Kayıt doğrulanamadı. Orijinal dosya korundu.")
+                    } else if (accountRevision != CloudSessionStore.changes.value) {
+                        saving = false
+                        refreshLocalFiles()
+                        done(null)
                     } else {
                         refreshLocalFiles()
-                        if (id == serial) {
-                            session = session.copy(
-                                binding = saveBinding?.copy(uri = result.target.toString(), revision = result.hash)
-                            )
-                            currentOriginal = result.source
-                            lastUri = result.target
-                        }
+                        session = session.copy(
+                            binding = saveBinding?.copy(uri = result.target.toString(), revision = result.hash)
+                        )
+                        currentOriginal = result.source
+                        lastUri = result.target
                         if (submittedDrafts.isNotEmpty()) {
-                            if (id == serial) markupRefreshPending = true
+                            markupRefreshPending = true
                             saving = false
                             done(null)
-                        } else if (id == serial) {
+                        } else {
                             markupPresented = { saving = false; done(null) }
                             open(result.target, false, name, quiet = true)
-                        } else { saving = false; done(null) }
+                        }
                         if (result.message.isNotEmpty()) localMessage = result.message
                     }
                 }
@@ -827,6 +926,7 @@ class MainActivity : ComponentActivity() {
     private fun <T> listCatalog(
         drawings: Boolean,
         tables: Boolean = false,
+        pens: Boolean = false,
         parse: (String, Double, Double, Double) -> List<T>,
         done: (Result<List<T>>) -> Unit,
     ) {
@@ -880,7 +980,8 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    if (tables) writer.coordinates(folder, callback)
+                    if (pens) writer.pens(folder, callback)
+                    else if (tables) writer.coordinates(folder, callback)
                     else if (drawings) writer.drawings(folder, callback) else writer.list(folder, callback)
                 }
             } catch (e: Exception) {
@@ -977,39 +1078,58 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun open(uri: Uri, force: Boolean, sourceName: String? = null, quiet: Boolean = false,
-                     ramRetry: Boolean = false, refreshCloud: Boolean = false, fallback: File? = null) {
-        val origin = drawingOrigins.getString(uri.toString(), null)?.let(Uri::parse)
-        val localOrigin =
-            origin
-                ?.takeIf { it.scheme == "file" }
-                ?.path
-                ?.let(::File)
-                ?.let {
-                    it.isFile &&
-                        it.canonicalFile
-                            .toPath()
-                            .startsWith(File(filesDir, "drawings").canonicalFile.toPath())
-                } == true
-        if (
-            origin != null &&
-                origin != uri &&
-                (localOrigin || DrawingSync(applicationContext).linked(origin))
-        ) {
-            lastUri = origin
-            open(origin, force, sourceName, quiet, ramRetry, refreshCloud,
-                uri.path?.takeIf { uri.scheme == "file" }?.let(::File) ?: fallback)
-            return
+                     ramRetry: Boolean = false, refreshCloud: Boolean = false, fallback: File? = null,
+                     layerRequest: LayerView? = null) {
+        if (busy) return
+        val request = requests.begin(uri.toString())
+        layerScenes.reset()
+        // Resolution can span frames. A save refresh must stay quiet from the first busy frame.
+        quietReload = quiet
+        // Keep the verified save destination notice while refreshing the same drawing.
+        if (!quiet) localMessage = ""
+        busy = true
+        lifecycleScope.launch {
+            val generation = CloudSessionStore.changes.value
+            val target = withContext(Dispatchers.IO) {
+                runCatching { documentAccess.resolve(uri) }.getOrNull()
+            }
+            if (!requests.accepts(request)) return@launch
+            busy = false
+            if (generation != CloudSessionStore.changes.value) {
+                open(uri, force, sourceName, quiet, ramRetry, refreshCloud, fallback, layerRequest)
+                return@launch
+            }
+            if (target == null) {
+                lastUri = null
+                status = ui("Dosya açılamadı")
+                return@launch
+            }
+            lastUri = target
+            val copy = if (target != uri && uri.scheme == "file") uri.path?.let(::File) else null
+            openResolved(target, force, sourceName, quiet, ramRetry, refreshCloud, copy ?: fallback, layerRequest)
         }
+    }
+
+    private fun openResolved(uri: Uri, force: Boolean, sourceName: String?, quiet: Boolean,
+                             ramRetry: Boolean, refreshCloud: Boolean, fallback: File?,
+                             layerRequest: LayerView?) {
         DrawingSaveCoordinator.pending?.let { transaction ->
             if (busy) return
             busy = true
             status = "Devam eden kayıt tamamlanıyor…"
             transaction.whenComplete { _, _ -> main.post {
-                if (!isDestroyed) { busy = false; open(uri, force, sourceName, quiet, ramRetry, refreshCloud, fallback) }
+                if (!isDestroyed) { busy = false; open(uri, force, sourceName, quiet, ramRetry, refreshCloud, fallback, layerRequest) }
             } }
             return
         }
-        DrawingSync.activeUri = drawingOrigins.getString(uri.toString(), null) ?: uri.toString()
+        val activeTarget = drawingOrigins.getString(uri.toString(), null) ?: uri.toString()
+        val selection = layerRequest ?: layerViews[activeTarget] ?: LayerView()
+        val layerSpec = selection.specification
+        fun packetSpec(spec: String) = "ordered-xclip2-v${GpuLayers.FORMAT}/$spec"
+        // Reopening a tab must not repack an independently switchable layer.
+        // A fallback requested by the visibility worker needs the exact subset.
+        val tryDefaultPacket = layerRequest == null && layerSpec.isNotEmpty() && !force && !ramRetry
+        DrawingSync.activeUri = activeTarget
         if (busy) return
         rememberViewport()
         val savedViewport =
@@ -1017,7 +1137,6 @@ class MainActivity : ComponentActivity() {
                 .getString(drawingOrigins.getString(uri.toString(), null) ?: uri.toString(), null)
                 ?.let { runCatching { org.json.JSONArray(it) }.getOrNull() }
         viewportUri = uri
-        quietReload = quiet
         val request = requests.begin(uri.toString())
         val id = request.serial
         started = SystemClock.elapsedRealtime()
@@ -1029,22 +1148,23 @@ class MainActivity : ComponentActivity() {
         if (!quiet) {
             details = false
             viewerRequest++
-            if (session.keepPreviousFrame && !ramRetry) {
-                scene?.let(tabCache::entry)?.let { drawing?.rememberTabFrame(it) }
+            val keepTab = session.keepPreviousFrame && !ramRetry && scene != null &&
+                !rendererFailed && tabManager.displayed != null && tabManager.displayed?.file == currentOriginal
+            if (keepTab) {
+                tabManager.capture(drawing)
             }
             scene = null
             snapIndex = null
             currentOriginal = null
-            drawing?.clear(keepFrame = switchingTo != null)
+            drawing?.clear(keepFrame = keepTab)
+            if (!keepTab && !ramRetry) drawing?.prepareDevice()
         }
-        localMessage = ""
         val timedOut = Runnable {
             if (id == serial && busy) {
-                drawing?.hideTabFrame()
                 requests.cancel()
                 releaseDecoder()
                 busy = false
-                finishMarkupPreview()
+                finishOpen()
                 status = "Motor yanıt vermedi veya bellek sınırına ulaştı. Daha küçük DWG deneyin."
             }
         }
@@ -1055,7 +1175,7 @@ class MainActivity : ComponentActivity() {
             main.removeCallbacks(timedOut)
             busy = false
             android.util.Log.i("OccRam", "retryAfterStorageFailure=true")
-            open(uri, force, sourceName, quiet, ramRetry = true, fallback = fallback)
+            open(uri, force, sourceName, quiet, ramRetry = true, fallback = fallback, layerRequest = layerRequest)
             return true
         }
         val retainedSource = switchingTo?.takeIf { !force && !ramRetry && !refreshCloud && !quiet }
@@ -1063,7 +1183,14 @@ class MainActivity : ComponentActivity() {
             ?.let { Uri.parse(it.source) }?.takeIf { it.scheme == "file" }?.path?.let(::File)
         fun publish(data: RenderScene, snaps: SnapIndex, json: JSONObject, original: File?,
                     saveTarget: Uri, originalHash: String, early: VulkanScene?, cached: Boolean,
-                    retained: TabScene? = null) {
+                    sceneKey: String) {
+            val inventory = json.drawingLayers()
+            val decodedVisibility = if (json.optString("layerSpec").isEmpty()) LayerVisibility()
+                else selection.visibility
+            json.remove("gpuMaterials")
+            json.remove("gpuMasks")
+            json.remove("layers")
+            json.remove("layerSpec")
             main.post {
                 if (!requests.accepts(request)) return@post
                 busy = true
@@ -1082,6 +1209,11 @@ class MainActivity : ComponentActivity() {
                 drawingUnit = json.optInt("insunits", 0)
                 scene = data
                 lastReport = json
+                drawingLayers = inventory
+                data.gpuLayers?.update(selection.visibility.hiddenIds(inventory))
+                layerVisibility = selection.visibility
+                layerViews[saveTarget.toString()] = selection
+                accuracy = DrawingAccuracy.read(json)
                 status = "Görüntü ekrana yükleniyor…"
 
                 metrics =
@@ -1094,6 +1226,10 @@ class MainActivity : ComponentActivity() {
                     "${json.optDouble("modelOriginX")}:${json.optDouble("modelOriginY")}:$modelScale",
                 )
                 session = session.copy(binding = binding)
+                if (original != null && binding != null && !data.volatileStorage) {
+                    layerScenes.attach(original, binding, inventory, decodedVisibility, json.optString("currentLayerId"),
+                        RendererController.Prepared(data, snaps, early))
+                }
                 currentOriginal = original
                 if (original == null) localMessage = ramNotice()
                 lastUri = saveTarget
@@ -1116,10 +1252,11 @@ class MainActivity : ComponentActivity() {
                                 )
                         }
                 rendererFailed = false
-                if (retained != null && restore != null && drawing?.showTabFrame(retained.frame) == true) {
+                val cover = tabManager.present(original, saveTarget, sceneKey)
+                if (retainedSource != null && restore != null && drawing?.showTabFrame(cover, restore) == true) {
                     json.put("tabPreviewMs",SystemClock.elapsedRealtime()-started)
                 }
-                drawing?.scene(data, true, restore, early)
+                drawing?.scene(data, true, restore, early, tabManager.displayed)
             }
         }
         main.postDelayed(timedOut, 330000)
@@ -1135,14 +1272,21 @@ class MainActivity : ComponentActivity() {
                 }
             }
             try {
+                if (!refreshCloud || activeTarget != uri.toString()) {
+                    DrawingSync.awaitPublication(Uri.parse(activeTarget))
+                    if (!requests.accepts(request)) return@execute
+                }
                 if (retainedSource != null && uri.scheme == "file") {
-                    val target = drawingOrigins.getString(uri.toString(), null) ?: uri.toString()
-                    val hot = tabCache.get(retainedSource, target, tabBudget())
+                    val hot = tabManager.get(retainedSource, activeTarget)
                     if (hot != null && id == serial) {
                         val report = JSONObject(hot.report).put("memoryTab",true)
-                        publish(hot.scene, hot.snaps, report, hot.original, Uri.parse(hot.target),
-                            hot.revision, hot.packet, true, hot)
-                        return@execute
+                        val hotSpec = report.optString("layerSpec")
+                        if (hotSpec == layerSpec || (tryDefaultPacket && hotSpec.isEmpty() &&
+                            canReuseDefaultLayers(selection.visibility, hot.scene.gpuLayers, report.drawingLayers()))) {
+                            publish(hot.scene, hot.snaps, report, hot.original, Uri.parse(hot.target),
+                                hot.revision, hot.packet, true, hot.sceneKey)
+                            return@execute
+                        }
                     }
                 }
                 if (refreshCloud) {
@@ -1154,87 +1298,22 @@ class MainActivity : ComponentActivity() {
                     }
                     if (id != serial) return@execute
                 }
-                val localFile = if (uri.scheme == "file") File(uri.path!!) else null
-                // Read both columns in one provider round trip. Keep single-column
-                // fallback for providers which reject a combined projection.
-                val metadata = if (localFile != null || sourceName != null) null else runCatching {
-                    val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-                    contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
-                        if (!cursor.moveToFirst()) return@use null
-                        val displayName = cursor.getString(cursor.getColumnIndexOrThrow(columns[0]))
-                        val length = cursor.getColumnIndex(columns[1])
-                        displayName to if (length >= 0 && !cursor.isNull(length)) cursor.getLong(length) else null
-                    }
-                }.getOrNull()
-                val name = sourceName ?: localFile?.name ?: metadata?.first
-                    ?: contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                    ?: "drawing.dwg"
-                if (!name.endsWith(".dwg", true)) error("Yalnızca DWG dosyaları açılabilir")
-                var available = noBackupFilesDir.usableSpace
-                val sizeHint = localFile?.length() ?: metadata?.second ?: runCatching {
-                    contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-                        ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
-                }.getOrNull() ?: 0L
-                val priorOrigin = drawingOrigins.getString(uri.toString(), null) ?: uri.toString()
-                val aliases = if (ramRetry) emptyList() else
-                    drawingOrigins.all
-                        .filterValues { it == priorOrigin }
-                        .keys
-                        .mapNotNull {
-                            Uri.parse(it).takeIf { u -> u.scheme == "file" }?.path?.let(::File)
-                        }
-                val originalFile =
-                    Uri.parse(priorOrigin).takeIf { it.scheme == "file" }?.path?.let(::File)
-                val hint = if (ramRetry) null else
-                    SceneCache.candidateKey(File(filesDir, "recent-drawings"), aliases + listOfNotNull(originalFile), sizeHint)
-                // Recheck usable space before moving all reader spill files into RAM.
-                if (!quiet && !ramRetry && id == serial && SceneCache.needsRam(available, sizeHint)) {
-                    try {
-                        val cache = SceneCache.workspace(noBackupFilesDir, "dwg-v63-coordinate-slots")
-                        SceneCache.retireVersions(cache.parentFile!!, cache)
-                        SceneCache.reclaimForOpen(cache, hint ?: "-", SceneCache.workspaceBytes(sizeHint))
-                        available = noBackupFilesDir.usableSpace
-                    } catch (_: java.io.IOException) {
-                        // The bounded volatile path still works on a full volume.
-                    }
-                }
-                val ram = if (ramRetry || SceneCache.needsRam(available, sizeHint)) RamScene() else null
+                val source = openCoordinator.describe(uri, sourceName, ramRetry)
+                val name = source.name
+                val hint = if (ramRetry || layerSpec.isNotEmpty()) null else SceneCache.candidateKey(
+                    File(filesDir, "recent-drawings"), source.aliases, source.sizeHint,
+                )?.let { layerCacheKey(it, packetSpec(layerSpec)) }
+                if (id != serial) return@execute
+                val ram = if (cacheManager.needsRam(source.sizeHint, hint, quiet, ramRetry)) RamScene() else null
                 owned = ram
-                val root = if (ram != null) {
-                    val info = android.app.ActivityManager.MemoryInfo()
-                    val am = getSystemService(android.app.ActivityManager::class.java)
-                    am.getMemoryInfo(info)
-                    val allowance = DecoderMemory.budgetMb(info.totalMem, info.availMem, info.threshold,
-                        0L, 0L, am.isLowRamDevice)
-                    val inputBytes = sizeHint.takeIf { it in 1..128L * 1024 * 1024 } ?: (128L * 1024 * 1024)
-                    if (info.lowMemory || allowance * 1048576L < inputBytes + 64L * 1048576)
-                        throw SceneMemoryException()
-                    android.util.Log.i("OccRam", "volatile=true freeBytes=$available")
-                    File(noBackupFilesDir, "volatile-$id")
-                } else {
-                    val root = SceneCache.workspace(noBackupFilesDir, "dwg-v63-coordinate-slots")
-                    SceneCache.retireVersions(root.parentFile!!, root)
-                    root
-                        .listFiles()
-                        ?.filter {
-                            it.name.startsWith("input-") ||
-                                it.name.endsWith(".raw") ||
-                                it.name.endsWith(".visible") ||
-                                it.name.endsWith(".visiblefill") ||
-                                it.name.endsWith(".phase") ||
-                                it.name.endsWith(".part") ||
-                                it.name.endsWith(".coarse") ||
-                                it.name.endsWith(".fine")
-                        }
-                        ?.forEach { it.delete() }
-                    root
-                }
-                fun verify(dir: SceneDirectory, speculative: Boolean) = verifier.submit<Pair<JSONObject?, Long>> {
+                val root = cacheManager.workspace(id, ram, source.sizeHint)
+                fun verify(dir: SceneDirectory, speculative: Boolean, expected: String = layerSpec) = verifier.submit<Pair<JSONObject?, Long>> {
                     val begin = SystemClock.elapsedRealtime()
                     val value = dir.read { id == serial && !(speculative && skipEarly.get()) }?.let { raw ->
                         try {
-                            JSONObject(raw).takeIf { SceneCache.validReport(it::opt) }
+                            JSONObject(raw).takeIf { it.has("layers") && it.has("gpuMaterials") && it.has("gpuMasks") && it.optBoolean("orderedGpu") &&
+                                it.optInt("layerFormat") == GpuLayers.FORMAT && it.optString("layerSpec") == expected &&
+                                SceneCache.validReport(it::opt) }
                         } catch (_: org.json.JSONException) {
                             null
                         }
@@ -1246,75 +1325,28 @@ class MainActivity : ComponentActivity() {
                 val input = if (ram != null) File(root, "input-$id.dwg")
                     else File.createTempFile("input-", ".dwg", root).also { stagedInput = it }
                 val ramSource = ram?.let { SceneInput(it::input) }
-                val hash = MessageDigest.getInstance("SHA-256")
-                var size = 0L
-                val stream = try {
-                    contentResolver.openInputStream(uri) ?: throw java.io.FileNotFoundException()
-                } catch (e: Exception) {
-                    if (fallback?.isFile != true) throw e
-                    fallback.inputStream()
-                }
-                stream.use { src ->
-                    (ram?.output(input) ?: input.outputStream()).use { dst ->
-                        val buf = ByteArray(if (sizeHint in 1..65536L) 65536 else 256 * 1024)
-                        while (true) {
-                            if (id != serial) throw java.util.concurrent.CancellationException()
-                            val n = src.read(buf)
-                            if (n < 0) break
-                            size += n
-                            if (size > 128L * 1024 * 1024)
-                                error("Bu prototipte dosya sınırı 128 MB")
-                            hash.update(buf, 0, n)
-                            dst.write(buf, 0, n)
+                val staged = openCoordinator.stage(uri, fallback, input, source.sizeHint, ram, ramSource) { id == serial }
+                val (originalHash, sourceKey, size) = staged
+                // Check against the staged content hash and this packet's own
+                // dependency proof. Never infer compatibility from a URI.
+                val defaultKey = layerCacheKey(sourceKey, packetSpec(""))
+                val reusable = if (tryDefaultPacket && ram == null) {
+                    verify(SceneDirectory(root, defaultKey), false, "").takeIf { task ->
+                        val report = task.get().first ?: return@takeIf false
+                        try {
+                            canReuseDefaultLayers(selection.visibility, GpuLayers.read(report), report.drawingLayers())
+                        } catch (_: org.json.JSONException) {
+                            false
                         }
                     }
-                }
-                if (id != serial) throw java.util.concurrent.CancellationException()
-                ram?.seal(input)
-                val signature =
-                    (ram?.input(input) ?: input.inputStream()).use {
-                        val bytes = ByteArray(6)
-                        java.io.DataInputStream(it).readFully(bytes)
-                        String(bytes, Charsets.US_ASCII)
-                    }
-                if (!signature.startsWith("AC10") && !signature.startsWith("AC1."))
-                    error("Geçerli DWG imzası bulunamadı")
-                val originalHash = hash.digest().digestHex()
-                val fontData = if (ram == null) {
-                    if (uri.scheme == "file") CadTextGlyphs.copySidecar(File(uri.path!!), input)
-                    CadTextGlyphs.sidecar(input).let {
-                        if (it.isFile && CadTextGlyphs.matches(it, originalHash)) it
-                        else { it.delete(); null }
-                    }
-                } else if (uri.scheme == "file") {
-                    val sidecar = CadTextGlyphs.sidecar(File(uri.path!!))
-                    if (sidecar.isFile && sidecar.length() <= CadTextGlyphs.MAX_BYTES &&
-                        CadTextGlyphs.matches(sidecar, originalHash)) {
-                        CadTextGlyphs.sidecar(input).also { dst ->
-                            sidecar.inputStream().use { src ->
-                                ram.output(dst).use { AttachmentCopy.copy(src, it, CadTextGlyphs.MAX_BYTES.toLong()) }
-                            }
-                            ram.seal(dst)
-                            require(JSONObject(String(ramSource!!.bytes(dst), Charsets.UTF_8))
-                                .getString("sourceSha256") == originalHash)
-                        }
-                    } else null
                 } else null
-                hash.update(originalHash.toByteArray())
-                fontData?.let { ram?.input(it) ?: it.inputStream() }?.use { src ->
-                    val buf = ByteArray(65536)
-                    while (true) {
-                        val n = src.read(buf)
-                        if (n < 0) break
-                        hash.update(buf, 0, n)
-                    }
-                }
-                val key = hash.digest().digestHex()
+                val key = if (reusable != null) defaultKey else layerCacheKey(sourceKey, packetSpec(layerSpec))
                 val output = File(root, "$key.scene")
                 val directory = SceneDirectory(root, key)
                 // Never accept a speculative result based on URI, size or name.
                 val verification = when {
                     force || ram != null -> null
+                    reusable != null -> reusable
                     else -> SceneCache.verifiedTask(candidate, key, early) {
                         skipEarly.set(true)
                         verify(directory, false)
@@ -1322,15 +1354,7 @@ class MainActivity : ComponentActivity() {
                 }
                 if (id != serial) throw java.util.concurrent.CancellationException()
                 val am = getSystemService(android.app.ActivityManager::class.java)
-                fun loadScene(memory: android.app.ActivityManager.MemoryInfo) =
-                    RenderScene.read(
-                        File(output.path + ".tiles"),
-                        DecoderMemory.sceneBytes(
-                            memory.totalMem, memory.availMem, memory.threshold, am.isLowRamDevice,
-                        ),
-                        NativeEngine::coolMapping,
-                        ramSource,
-                    )
+                val renderer = RendererController(am, output, ram, ramSource, verifier) { id == serial }
                 // Queue behind the content-verified record. Only map immutable sections
                 // while the serial worker checks the recent copy and save destination.
                 val prefetch = if (verification != null && !quiet && !am.isLowRamDevice &&
@@ -1339,53 +1363,18 @@ class MainActivity : ComponentActivity() {
                     val info = android.app.ActivityManager.MemoryInfo()
                     am.getMemoryInfo(info)
                     if (info.lowMemory || info.availMem - info.threshold < 256L * 1024 * 1024) null
-                    else loadScene(info)
+                    else renderer.loadScene(info)
                 } else null
-                fun rememberSource(): Pair<File?, Uri> {
-                    if (ram != null) return null to uri
-                    val durable =
-                        recentDrawings.rememberVersion(
-                            name,
-                            input,
-                            originalHash,
-                            aliases + listOfNotNull(originalFile),
-                        )
-                    val sourceUri = Uri.parse(priorOrigin)
-                    // Messaging attachments are read-only grants, not writable documents.
-                    // Import once; aliases subsequently reopen the edited local original.
-                    val imported =
-                        if (
-                            sourceUri.scheme == "content" &&
-                                (sourceUri.authority == "com.whatsapp.provider.media" ||
-                                    sourceUri.authority == "com.whatsapp.w4b.provider.media")
-                        )
-                            localDrawings.saveVerified(name, input, originalHash).drawing
-                        else null
-                    val saveTarget =
-                        imported?.let { Uri.fromFile(it.file) }
-                            ?: DrawingSaveOrigin.target(uri, priorOrigin, durable.file, cacheDir)
-                    imported?.let { CadTextGlyphs.copySidecar(input, it.file) }
-                    val recentUri = Uri.fromFile(durable.file).toString()
-                    drawingOrigins
-                        .edit()
-                        .putString(recentUri, saveTarget.toString())
-                        .putString(uri.toString(), saveTarget.toString())
-                        .putString(priorOrigin, saveTarget.toString())
-                        .apply()
-                    main.post {
-                        recentFiles = recentDrawings.list()
-                        if (imported != null) refreshLocalFiles()
-                    }
-
-                    SceneCache.makeRoom(
-                        root, key,
-                        requiredFree = maxOf(512L * 1024 * 1024, size * 24),
-                        budget = 1024L * 1024 * 1024,
-                    )
-                    return durable.file to saveTarget
-                }
                 val (original, saveTarget) = try {
-                    rememberSource()
+                    if (ram != null) null to uri else {
+                        val result = openCoordinator.rememberSource(uri, source, input, staged)
+                        main.post { if (!isDestroyed) refreshLocalFiles() }
+                        SceneCache.makeRoom(root, key,
+                            requiredFree = maxOf(512L * 1024 * 1024, size * 24),
+                            budget = 1024L * 1024 * 1024,
+                        )
+                        result
+                    }
                 } catch (failure: Throwable) {
                     // Finish any mapping before another open can retire these files.
                     runCatching { prefetch?.join() }
@@ -1407,97 +1396,23 @@ class MainActivity : ComponentActivity() {
                 fun retainScene(value: TabScene) {
                     if (id != serial) return
                     val localTarget = saveTarget.takeIf { it.scheme == "file" }?.path?.let(::File)
-                    tabCache.put(value, directory, localTarget, tabBudget())
+                    tabManager.put(value, directory, localTarget)
                 }
                 fun display(json: JSONObject, cached: Boolean): SnapIndex {
-                    val memory = android.app.ActivityManager.MemoryInfo()
-                    am.getMemoryInfo(memory)
-                    require(!memory.lowMemory) { "Görüntü için yeterli boş RAM yok." }
                     main.post {
                         if (id == serial)
                             status =
                                 if (cached) "Kaydedilmiş görüntü okunuyor…"
                                 else "Görüntü ekrana yükleniyor…"
                     }
-                    // The isolated decoder releases its process after delivering the final result.
-                    // Recheck briefly instead of rejecting the scene against that transient
-                    // overlap.
-                    fun readScene(): RenderScene {
-                        val deadline = SystemClock.elapsedRealtime() + 2000
-                        while (true) {
-                            am.getMemoryInfo(memory)
-                            try {
-                                if (cached && mapped != null) {
-                                    val budget = DecoderMemory.sceneBytes(
-                                        memory.totalMem, memory.availMem, memory.threshold, am.isLowRamDevice,
-                                    )
-                                    if (memory.lowMemory || budget < RenderScene.MIN_SCENE_BYTES) throw SceneMemoryException()
-                                    return mapped
-                                }
-                                return loadScene(memory)
-                            } catch (e: SceneMemoryException) {
-                                if (SystemClock.elapsedRealtime() >= deadline) throw e
-                                Thread.sleep(100)
-                            }
-                        }
-                    }
-                    val sceneStart = SystemClock.elapsedRealtime()
-                    val data = readScene().also { it.markupSlots = json.optJSONObject("markupSlots") }
-                    val sceneReady = SystemClock.elapsedRealtime()
-                    if (ram == null) {
-                        SceneCache.touch(root, key)
-                    }
-                    val packed = if (cached) directory.readTree() else null
-                    val points = File(output.path + ".snap")
-                    val parallelWork = !am.isLowRamDevice &&
-                        Runtime.getRuntime().availableProcessors() >= 4 &&
-                        memory.availMem - memory.threshold >= 256L * 1024 * 1024 &&
-                        (ram?.size(points) ?: points.length()) >= 1024 * 1024
-                    val parallelSnap = !cached && parallelWork
-                    val gpuBudget = DecoderMemory.gpuBytes(memory.totalMem, memory.availMem, memory.threshold)
-                    val packing = if (parallelWork && !quiet && gpuBudget >= 256L * 1024 * 1024)
-                        VulkanScene.startPacking(data, gpuBudget) { id == serial } else null
-                    val snaps: SnapIndex
-                    val treeHit: Boolean
-                    val treeMs: Long
-                    try {
-                        if (parallelSnap) {
-                            val treeStart = SystemClock.elapsedRealtime()
-                            var elapsed = 0L
-                            snaps = SnapIndex.buildParallel(points, ramSource, data, verifier) {
-                                elapsed = SystemClock.elapsedRealtime() - treeStart
-                            }
-                            treeHit = false
-                            treeMs = elapsed
-                        } else {
-                            snaps = SnapIndex.read(points, packed, ramSource)
-                            val treeStart = SystemClock.elapsedRealtime()
-                            treeHit = snaps.attach(data, packed?.takeIf { snaps.gridHit && it.hasRemaining() })
-                            treeMs = SystemClock.elapsedRealtime() - treeStart
-                        }
-                    } catch (failure: Throwable) {
-                        packing?.handle { _, _ -> Unit }?.join()
-                        throw failure
-                    }
-                    val snapReady = SystemClock.elapsedRealtime()
-                    val early = packing?.join()
-                    // Leave off-screen file pages on disk; the GPU cache loads visible ranges.
+                    val (data, snaps, early) = renderer.prepare(json, cached, mapped, directory, quiet)
+                    if (ram == null) SceneCache.touch(root, key)
                     json
-                        .put("ramOnly", ram != null)
-                        .put("cacheHit", cached)
-                        .put("gridHit", snaps.gridHit)
-                        .put("treeHit", treeHit)
-                        .put("parallelSnap", parallelSnap)
-                        .put("treeMs", treeMs)
                         .put("verificationMs", verified?.second ?: 0L)
                         .put("verificationWaitMs", verificationWaitMs)
                         .put("earlyVerification", candidate == key)
                         .put("copyHashMs", copyMs)
                         .put("mapWaitMs", mapWaitMs)
-                        .put("prefetched", mapped != null)
-                        .put("sceneReadMs", sceneReady - sceneStart)
-                        .put("snapIndexMs", snapReady - sceneReady)
-                        .put("packWaitMs", SystemClock.elapsedRealtime() - snapReady)
                         .put("sourceBytes", size)
                         .put("device", Build.MANUFACTURER + " " + Build.MODEL)
                         .put("android", Build.VERSION.RELEASE)
@@ -1506,10 +1421,10 @@ class MainActivity : ComponentActivity() {
                             "LibreDWG 0.14 + OpenCadCloud patched source; direct-reader subset v3 text, fills and colors",
                         )
                     if (original != null && ram == null && id == serial) {
-                        val value = TabScene(data,snaps,json.toString(),original,saveTarget.toString(),originalHash,early)
+                        val value = TabScene(data,snaps,json.toString(),original,saveTarget.toString(),originalHash,early,key)
                         if (cached) retainScene(value) else pendingScene = value
                     }
-                    publish(data, snaps, json, original, saveTarget, originalHash, early, cached)
+                    publish(data, snaps, json, original, saveTarget, originalHash, early, cached, key)
                     return snaps
                 }
                 val cached = verified?.first
@@ -1523,11 +1438,17 @@ class MainActivity : ComponentActivity() {
                         directory.invalidate()
                         output.delete()
                     }
-                    val broker = DecodeFileBroker(this@MainActivity, input, output, ram)
+                    val outlines = if (ram == null) OutlineCache.forDrawing(this@MainActivity, sourceKey) else null
+                    val broker = DecodeFileBroker(this@MainActivity, input, output, ram, outlines)
+                    val layerData = StringBuilder()
                     val receiver =
                         object : ResultReceiver(main) {
                             override fun onReceiveResult(code: Int, b: Bundle?) {
                                 if (id != serial) return
+                                if (code == 5) {
+                                    layerData.append(b?.getString("layers").orEmpty())
+                                    return
+                                }
                                 if (code == 4) {
                                     status =
                                         when (b?.getString("phase")) {
@@ -1544,7 +1465,10 @@ class MainActivity : ComponentActivity() {
                                 val failed = code == 2 || exhausted
                                 worker.execute {
                                     releaseInput()
-                                    if (failed && ram == null) directory.discardIncomplete()
+                                    if (failed) {
+                                        broker.discardOutlines()
+                                        if (ram == null) directory.discardIncomplete()
+                                    }
                                 }
                                 if (!failed) volatileJob = null
                                 releaseDecoder()
@@ -1552,7 +1476,7 @@ class MainActivity : ComponentActivity() {
                                     if (ram == null && retryStorage(null, exhausted)) return
                                     main.removeCallbacks(timedOut)
                                     busy = false
-                                    finishMarkupPreview()
+                                    finishOpen()
                                     status = b?.getString("error") ?: "Motor hatası"
                                     return
                                 }
@@ -1560,9 +1484,18 @@ class MainActivity : ComponentActivity() {
                                     try {
                                         val json = JSONObject(b!!.getString("json")!!)
                                         if (json.has("error")) error(json.getString("error"))
+                                        if (layerData.isNotEmpty()) {
+                                            val metadata = JSONObject(layerData.toString())
+                                            for (key in listOf("layers", "gpuMaterials", "gpuMasks")) {
+                                                metadata.opt(key)?.let { json.put(key, it) }
+                                            }
+                                        }
+                                        json.put("layerSpec", layerSpec)
+                                        json.put("layerFormat", GpuLayers.FORMAT)
                                         if (id != serial) return@execute
                                         val metadata = json.takeIf { SceneCache.validReport(it::opt) }?.toString()
                                         val snaps = display(json, false)
+                                        if (metadata != null && id == serial) broker.commitOutlines()
                                         val begin = SystemClock.elapsedRealtime()
                                         val committed = ram == null && metadata != null && id == serial && directory.writeTree(snaps) &&
                                             directory.commit(metadata) { id == serial }
@@ -1574,7 +1507,7 @@ class MainActivity : ComponentActivity() {
                                             if (id == serial) {
                                                 main.removeCallbacks(timedOut)
                                                 busy = false
-                                                finishMarkupPreview()
+                                                finishOpen()
                                                 if (ram == null && retryStorage(e)) return@post
                                                 status = e.message ?: "Sahne hatası"
                                             }
@@ -1584,6 +1517,7 @@ class MainActivity : ComponentActivity() {
                                             directory.discardIncomplete()
                                         }
                                     } finally {
+                                        broker.discardOutlines()
                                         ram?.close()
                                     }
                                 }
@@ -1592,11 +1526,14 @@ class MainActivity : ComponentActivity() {
                     main.post {
                         if (id == serial) {
                             volatileJob = ram
+                            drawing?.releaseInactiveTab()
                             val service = Intent(this, DecodeService::class.java)
                             decoderRequest =
                                 Bundle().apply {
                                     putString("input", input.path)
                                     putString("output", output.path)
+                                    putString("layerOverrides", "ordered:$layerSpec")
+                                    putBoolean("outlineCache", outlines != null)
                                     putParcelable("receiver", receiver)
                                     putBinder(
                                         "files",
@@ -1612,7 +1549,7 @@ class MainActivity : ComponentActivity() {
                             if (!decoderBound) {
                                 releaseDecoder()
                                 busy = false
-                                finishMarkupPreview()
+                                finishOpen()
                                 worker.execute { releaseInput() }
                                 status = "Çizim motoru başlatılamadı."
                             }
@@ -1631,7 +1568,7 @@ class MainActivity : ComponentActivity() {
                         if (owned == null && retryStorage(e)) return@post
                         main.removeCallbacks(timedOut)
                         busy = false
-                        finishMarkupPreview()
+                        finishOpen()
                         status = e.message ?: "Dosya açılamadı"
                     }
                 }
@@ -1663,11 +1600,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) tabCache.clear()
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            tabManager.clear()
+            if (!busy) layerScenes.reset()
+        }
     }
 
     override fun onDestroy() {
-        tabCache.clear()
+        layerScenes.reset()
+        tabManager.clear()
         DrawingSync.activeUri = null
         requests.cancel()
         main.removeCallbacksAndMessages(null)

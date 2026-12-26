@@ -4,6 +4,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MarkupLinesTest {
+    @Test fun previewAndSavedParagraphUseTheSameBoxScale() {
+        val lines = MarkupLines(" TÜRKÇE\n\nİkinci satır ")
+        val width = 460
+        val height = 186
+        for ((w, h) in listOf(150.0 to 800.0, 950.0 to 90.0, 400.0 to 400.0)) {
+            val cap = lines.fit(w, h)
+            val savedWrap = .8 * w / cap
+            val restored = cap * lines.paragraphScale(width, height, savedWrap)
+            assertEquals(minOf(cap / MARKUP_EM, .8 * w / width, .8 * h / height), restored, 1e-7)
+        }
+    }
+
+    @Test fun displayBreaksAndLiteralCharactersSurviveReload() {
+        val first = "Ş".repeat(24)
+        val saved = "{\\fArial|b0|i0;\\W1;\\Q0;\\pxqc;" + first + "\\P{}X\\P\\PTürkçe \\{örnek\\} }"
+        assertTrue(DwgEncoding.isNativeBox(saved))
+        val typed = first + "X\n\nTürkçe {örnek} "
+        assertEquals(MarkupLines(typed).display, MarkupLines(markupPlainText(saved)).display)
+    }
+
     @Test fun zoomScalesWithoutReflow() {
         val lines = MarkupLines("CloudTwoABCDEFGHIJKLMNOPQRSTUVWXYZ")
         assertEquals("CloudTwoABCDEFGHIJKLMNOP\nQRSTUVWXYZ", lines.display)

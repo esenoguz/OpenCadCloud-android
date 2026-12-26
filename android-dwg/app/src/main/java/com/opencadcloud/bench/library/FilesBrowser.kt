@@ -18,6 +18,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,13 +78,22 @@ internal fun LocalLibraryPanel(
 ) {
     val nameFormat = rememberDrawingTimeFormat()
     val library = remember(root) { DrawingLibrary(root) }
+    val context = LocalContext.current
+    val session by CloudSessionStore.changes.collectAsState()
     val id = location.folders.lastOrNull()?.let(library::id) ?: "root"
-    var ready by remember(id) { mutableStateOf(false) }
-    var entries by remember(id) { mutableStateOf(emptyList<File>()) }
-    var error by remember(id) { mutableStateOf("") }
-    LaunchedEffect(id) {
+    var ready by remember(id, session) { mutableStateOf(false) }
+    var entries by remember(id, session) { mutableStateOf(emptyList<File>()) }
+    var error by remember(id, session) { mutableStateOf("") }
+    LaunchedEffect(id, session) {
+        val revision = session
         while (true) {
-            val result = withContext(Dispatchers.IO) { runCatching { library.entries(id) } }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val files = library.entries(id)
+                    if (id == "root") files + DrawingSync(context).recoveryFiles() else files
+                }
+            }
+            if (revision != CloudSessionStore.changes.value) return@LaunchedEffect
             entries = result.getOrDefault(emptyList())
             ready = true
             error = if (result.isFailure) ui("Klasör okunamadı. Üst klasöre dönebilirsiniz.") else ""
@@ -115,11 +125,7 @@ internal fun LocalLibraryPanel(
 
 @Composable
 internal fun EmptyFolderActions(openFile: () -> Unit, addFolder: () -> Unit) {
-    val openLabel = when (AppLanguage.code) {
-        "en" -> "Open File"
-        "tr" -> "Dosya Aç"
-        else -> ui("Çizimi aç")
-    }
+    val openLabel = ui("Dosya Aç")
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Row(
             Modifier.widthIn(max = 348.dp).fillMaxWidth().padding(top = 32.dp, bottom = 16.dp)
@@ -241,25 +247,22 @@ internal fun BrowserPanes(
                         onDragStopped = { preferences.edit().putFloat("${key}Width", fraction).apply() }),
                     contentAlignment = Alignment.Center) {
                     VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    if (!collapsed) {
+                    val label = when {
+                        cloud && collapsed -> ui("Projeleri aç")
+                        cloud -> ui("Projeleri daralt")
+                        collapsed -> ui("Klasörleri aç")
+                        else -> ui("Klasörleri daralt")
+                    }
+                    Box(
+                        Modifier.size(48.dp).semantics { contentDescription = label }
+                            .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                                collapsed = !collapsed
+                                preferences.edit().putBoolean("${key}Collapsed", collapsed).apply()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Box(Modifier.width(4.dp).height(44.dp).background(
                             MaterialTheme.colorScheme.outline, androidx.compose.foundation.shape.CircleShape))
-                    }
-                    val label = when {
-                        cloud && collapsed -> photoLabel("Projeleri aç", "Expand projects")
-                        cloud -> photoLabel("Projeleri daralt", "Collapse projects")
-                        collapsed -> photoLabel("Klasörleri aç", "Expand folders")
-                        else -> photoLabel("Klasörleri daralt", "Collapse folders")
-                    }
-                    IconButton(
-                        modifier = Modifier.align(Alignment.TopCenter).semantics { contentDescription = label },
-                        colors = IconButtonDefaults.iconButtonColors(containerColor = MaterialTheme.colorScheme.surface),
-                        onClick = {
-                            collapsed = !collapsed
-                            preferences.edit().putBoolean("${key}Collapsed", collapsed).apply()
-                        },
-                    ) {
-                        Text(if (collapsed != rtl) "›" else "‹", fontSize = 26.sp)
                     }
                 }
                 Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(contentScroll), content = content)

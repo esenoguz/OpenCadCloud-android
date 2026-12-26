@@ -17,4 +17,4 @@ struct CadEngineHost {
    const char* encoding, bool unicode, const char* handle, double wrap, double height) = 0;
 };
 std::string cadDecode(CadEngineHost& host, const char* input, const char* output,
- int64_t sceneBytes, int64_t readerBytes, bool parallel);
+ int64_t sceneBytes, int64_t readerBytes, bool parallel, const char* layerOverrides = "");

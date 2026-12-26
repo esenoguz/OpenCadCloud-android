@@ -16,7 +16,7 @@ class MTextBoxTest {
         val writes = recovered.drawingWrites(10.0, 20.0, 2.0)
         assertEquals(restored.payload(10.0, 20.0, 2.0), writes.first().note)
         assertTrue(writes.last().note.startsWith("1 1 "))
-        assertTrue(writes.last().note.endsWith(" 4 12.0 24.0 20.0 24.0 20.0 40.0 12.0 40.0\n"))
+        assertTrue(writes.last().note.endsWith(" 4 12.0 24.0 20.0 24.0 20.0 40.0 12.0 40.0\nTEXT_FRAME"))
         assertFalse(DraftSession.markup(DraftSession.markup(draft.copy(mtext = false))).mtext)
         assertEquals("6 0 4.0 2 12.0 24.0 20.0 40.0\n$text", restored.payload(10.0, 20.0, 2.0))
         assertFalse(box.copy(text = " ").valid())

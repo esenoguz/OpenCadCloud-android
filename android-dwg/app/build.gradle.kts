@@ -7,17 +7,22 @@ val writerJni = layout.buildDirectory.dir("generated/markupJni")
 val writerAbis = listOf("arm64-v8a", "x86_64")
 val writerLibraries = listOf("cgwriterio", "cgmarkup", "cgmarkupcontainer")
 android {
+ // The owner's in-place signed test install uses the release variant.
+ if (providers.gradleProperty("ownerDeviceChecks").orNull == "true") {
+  testBuildType = "release"
+ }
  sourceSets.getByName("main").jniLibs.setSrcDirs(listOf(writerJni.get().asFile))
  namespace = "com.opencadcloud.bench"
  compileSdk = 36
  ndkVersion = "27.2.12479018"
  defaultConfig {
   applicationId = "com.opencadcloud.android"
+  testInstrumentationRunner = "com.opencadcloud.bench.DrawingDeviceChecks"
   manifestPlaceholders["appLabel"] = "OpenCadCloud DWG Viewer"
   minSdk = 26
   targetSdk = 36
-  versionCode = 10005
-  versionName = "1.0.0"
+  versionCode = 10100
+  versionName = "1.1.0"
   buildConfigField("boolean", "RAM_FIRST", providers.gradleProperty("ramFirst").orElse("true").get())
   buildConfigField("boolean", "PARALLEL_PREPARE", providers.gradleProperty("parallelPrepare").orElse("true").get())
 

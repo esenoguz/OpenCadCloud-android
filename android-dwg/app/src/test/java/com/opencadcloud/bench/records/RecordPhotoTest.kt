@@ -7,6 +7,30 @@ import org.junit.Test
 
 class RecordPhotoTest {
     @Test
+    fun shortenOnlyGeneratedCameraNames() {
+        assertEquals("Foto · 123456", attachmentTitle("Foto-987654321123456.jpg"))
+        assertEquals("Foto-123.jpg", attachmentTitle("Foto-123.jpg"))
+        assertEquals("site-plan.jpg", attachmentTitle("site-plan.jpg"))
+    }
+
+    @Test
+    fun onlyMatchingDocumentReceiptsReplaceLocalRows() {
+        val items = org.json.JSONArray()
+            .put(JSONObject().put("id", "a").put("name", "plan.txt"))
+            .put(JSONObject().put("id", "b").put("name", "plan.txt"))
+            .put(JSONObject().put("id", "c").put("name", "camera.jpg"))
+        val receipts = mapOf(
+            "file:///one" to JSONObject().put("id", "b").toString(),
+            "file:///photo" to JSONObject().put("id", "c").toString(),
+            "file:///other" to JSONObject().put("id", "missing").toString(),
+            "file:///broken" to "invalid",
+        )
+        assertEquals(mapOf("file:///one" to "b"), linkedDocuments(items, receipts))
+        assertTrue(linkedDocuments(null, receipts).isEmpty())
+        assertTrue(linkedDocuments(items, emptyMap()).isEmpty())
+    }
+
+    @Test
     fun synchronizedSelectionSurvivesOpeningDetails() {
         for (kind in listOf("Görev", "Issue")) {
             val fields =

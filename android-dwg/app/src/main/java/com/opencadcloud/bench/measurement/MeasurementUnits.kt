@@ -1,7 +1,53 @@
 package com.opencadcloud.bench
 
+import java.text.NumberFormat
+import java.util.Locale
+import kotlin.math.hypot
+
 object MeasurementUnits {
-    data class Display(val code: Int, val factor: Double)
+    const val DEFAULT_PRECISION = 2
+    const val MAX_PRECISION = 6
+
+    data class Display(val code: Int, val factor: Double) {
+        fun length(value: Double) = value * factor
+        fun area(value: Double) = value * factor * factor
+    }
+
+    // A save may change both content and model scale, but the document keeps the same URI.
+    internal fun sourcePreference(uri: String?): String? =
+        uri?.takeIf { it.isNotBlank() }?.let { "source:$it" }
+
+    /** XY is normalized to the scene. Elevations in XYZ1 snap records are already in DWG units. */
+    fun spatialDistance(points: List<MeasurePoint>, scale: Double): Double? {
+        if (points.size != 2 || !scale.isFinite() || scale <= 0) return null
+        val start = points[0].z?.takeIf(Double::isFinite) ?: return null
+        val end = points[1].z?.takeIf(Double::isFinite) ?: return null
+        return hypot(Measurement.distance(points, scale), end - start).takeIf(Double::isFinite)
+    }
+
+    /** UI only. Do not use this formatter for coordinates, DWG payloads or persisted drafts. */
+    internal class Formatter(
+        private val display: Display,
+        precision: Int,
+        locale: Locale,
+    ) {
+        private val suffix = if (meters(display.code) == null) "" else " " + Measurement.unit(display.code)
+        private val numbers = NumberFormat.getNumberInstance(locale).apply {
+            isGroupingUsed = false
+            maximumFractionDigits = precision.coerceIn(0, MAX_PRECISION)
+            minimumFractionDigits = maximumFractionDigits
+        }
+
+        private fun format(value: Double?, unit: String): String =
+            if (value == null || !value.isFinite()) "—" else numbers.format(value) + unit
+
+        fun length(value: Double?) = format(value?.let(display::length), suffix)
+        fun distance(value: Double) =
+            if (display.code == 1) format(display.length(value), "") else length(value)
+
+        fun area(value: Double) = format(display.area(value), if (suffix.isEmpty()) "" else "${suffix}²")
+        fun angle(value: Double) = format(value, "°")
+    }
 
     fun meters(code: Int): Double? =
         when (code) {

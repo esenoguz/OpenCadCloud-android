@@ -5,6 +5,11 @@ import android.content.*
 import android.os.*
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.Executor
+
+// Only an unsupported *pre-publication* donor layout may select the serial path.
+// Timeouts, memory stops and preservation failures are terminal.
+private const val SERIAL_REQUIRED = "serial-required"
 
 internal object MarkupNative {
     init {
@@ -40,6 +45,7 @@ internal object MarkupNative {
     }
 
     external fun list(input: ByteArray, output: ByteArray, mode: Int): Boolean
+    external fun batch(input: ByteArray, donor: ByteArray, output: ByteArray, packet: ByteArray): String
 
     external fun write(
         input: ByteArray,
@@ -117,6 +123,7 @@ class MarkupService : Service() {
                         }
                     monitor.post(checkMemory)
                     executor.execute {
+                        var needsSerial = false
                         val error =
                             runCatching {
                                     val folder = File(job.getString("folder")!!)
@@ -159,7 +166,16 @@ class MarkupService : Service() {
                                     )
                                     val output = File(folder, "output.dwg")
                                     MarkupNative.installFileBroker()
-                                    val problem =
+                                    val packet = job.getByteArray("batch")
+                                    val problem = if (packet != null) {
+                                        require(operation == 0 && handle == 0L && packet.size in 1..MarkupBatchPacket.MAX_BYTES)
+                                        MarkupNative.batch(
+                                            source.path.toByteArray(),
+                                            File(folder, "donor.dwg").path.toByteArray(),
+                                            output.path.toByteArray(),
+                                            packet,
+                                        )
+                                    } else {
                                         MarkupNative.write(
                                             source.path.toByteArray(),
                                             File(folder, "donor.dwg").path.toByteArray(),
@@ -173,6 +189,11 @@ class MarkupService : Service() {
                                             handle,
                                             job.getInt("color", 1),
                                         )
+                                    }
+                                    if (packet != null && problem == SERIAL_REQUIRED) {
+                                        needsSerial = true
+                                        return@runCatching
+                                    }
                                     check(problem.isEmpty()) { problem }
                                     check(
                                         DecodeFiles.broker.size(output.path) in
@@ -191,7 +212,11 @@ class MarkupService : Service() {
                             )
                         if (finished.compareAndSet(false, true))
                             reply.send(
-                                if (error == null) 0 else 1,
+                                when {
+                                    error != null -> 1
+                                    needsSerial -> 2
+                                    else -> 0
+                                },
                                 Bundle().apply {
                                     putString(
                                         "error",
@@ -258,11 +283,39 @@ internal class MarkupWriter(private val context: Context) {
     fun coordinates(folder: File, done: (String?) -> Unit) =
         execute(folder, doubleArrayOf(), "", true, 7, 0, 1, done)
 
+    fun pens(folder: File, done: (String?) -> Unit) =
+        execute(folder, doubleArrayOf(), "", true, 8, 0, 1, done)
+
     fun drawings(folder: File, done: (String?) -> Unit) =
         execute(folder, doubleArrayOf(), "", true, 3, 0, 1, done)
 
     fun list(folder: File, done: (String?) -> Unit) =
         execute(folder, doubleArrayOf(), "", true, 0, 0, 1, done)
+
+    fun batch(
+        folder: File, items: List<MarkupWrite>, drawing: Boolean, packet: ByteArray?,
+        io: Executor, allowSerialFallback: Boolean = true, done: (String?) -> Unit,
+    ) {
+        fun single(step: File, item: MarkupWrite, callback: (String?) -> Unit) {
+            main.post {
+                try {
+                    if (drawing) {
+                        val handle = item.erasePenHandle
+                        this.drawing(step, item.note, item.color, callback, handle, handle > 0)
+                    } else run(step, item.rect, item.note, item.color, callback)
+                } catch (e: Exception) {
+                    callback(e.message ?: "Toplu kayıt başlatılamadı.")
+                }
+            }
+        }
+        fun serial() = MarkupBatchWriter(io, ::single).run(folder, items, done)
+        when {
+            items.size == 1 -> single(folder, items.single(), done)
+            packet == null -> serial()
+            else -> execute(folder, doubleArrayOf(0.0, 0.0, 1.0, 1.0), "batch", false, 0, 0, 1,
+                { result -> if (result == SERIAL_REQUIRED && allowSerialFallback) serial() else done(result) }, packet)
+        }
+    }
 
     private fun execute(
         folder: File,
@@ -273,6 +326,7 @@ internal class MarkupWriter(private val context: Context) {
         handle: Long,
         color: Int,
         done: (String?) -> Unit,
+        packet: ByteArray? = null,
     ) {
         var finished = false
         var bound = false
@@ -293,7 +347,11 @@ internal class MarkupWriter(private val context: Context) {
             object : ResultReceiver(main) {
                 override fun onReceiveResult(code: Int, data: Bundle?) {
                     finish(
-                        if (code == 0) null else data?.getString("error") ?: "DWG kaydedilemedi."
+                        when {
+                            code == 0 -> null
+                            code == 2 && packet != null -> SERIAL_REQUIRED
+                            else -> data?.getString("error") ?: "DWG kaydedilemedi."
+                        }
                     )
                 }
             }
@@ -313,6 +371,7 @@ internal class MarkupWriter(private val context: Context) {
                                                 putString("folder", folder.path)
                                                 putDoubleArray("rect", rect)
                                                 putString("note", note)
+                                                if (packet != null) putByteArray("batch", packet)
                                                 putParcelable("reply", reply)
                                                 putBinder(
                                                     "files",

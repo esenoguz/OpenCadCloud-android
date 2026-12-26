@@ -17,8 +17,6 @@ import androidx.compose.ui.window.DialogProperties
 import java.io.File
 import kotlinx.coroutines.*
 
-internal fun transferText(tr: String, en: String) = if (AppLanguage.code == "tr") tr else en
-
 @Composable
 private fun VersionRow(icon: String, title: String, enabled: Boolean, action: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = action)
@@ -79,13 +77,12 @@ internal fun MarkupVersionPicker(
             try {
                 val entries = load()
                 val drafts = withContext(Dispatchers.Default) { transferMarkups(entries, existing, binding) }
-                if (drafts.isEmpty()) message = transferText("Aktarılacak yeni markup yok.", "No new markups to import.")
+                if (drafts.isEmpty()) message = ui("Aktarılacak yeni markup yok.")
                 else onImport(drafts)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                message = transferText("Aktarım tamamlanamadı. DWG dosyasını ve bağlantıyı kontrol edin.",
-                    "Import failed. Check the DWG and connection.")
+                message = ui("Aktarım tamamlanamadı. DWG dosyasını ve bağlantıyı kontrol edin.")
             } finally { reading = false }
         }
     }
@@ -96,12 +93,11 @@ internal fun MarkupVersionPicker(
         properties = DialogProperties(usePlatformDefaultWidth = false),
         modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth(.94f),
         onDismissRequest = onBack,
-        title = { Text(transferText("Markupları aktar", "Import markups")) },
+        title = { Text(ui("Markupları aktar")) },
         text = {
             Column {
                 Text(filename, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
-                Text(transferText("Kaynak sürümü seçin. Bulut ve notlar aynı çizim koordinatlarına eklenir.",
-                    "Select a source version. Clouds and notes keep their drawing coordinates."),
+                Text(ui("Kaynak sürümü seçin. Bulut ve notlar aynı çizim koordinatlarına eklenir."),
                     style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
                 if (reading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.primary)
@@ -119,8 +115,8 @@ internal fun MarkupVersionPicker(
                         when {
                             client == null -> Text(ui("Dosyalarınızı bulutta yönetmek için giriş yapın."))
                             cloudLoading -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                            cloudError -> Text(transferText("Bulut sürümlerine ulaşılamadı.", "Cloud versions unavailable."))
-                            versions.isEmpty() -> Text(transferText("Bulutta eşleşen sürüm yok.", "No matching cloud version."))
+                            cloudError -> Text(ui("Bulut sürümlerine ulaşılamadı."))
+                            versions.isEmpty() -> Text(ui("Bulutta eşleşen sürüm yok."))
                         }
                     }
                     items(versions, key = { it.version }) { version ->

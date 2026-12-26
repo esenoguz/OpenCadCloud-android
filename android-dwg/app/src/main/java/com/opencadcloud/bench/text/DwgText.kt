@@ -2,15 +2,22 @@ package com.opencadcloud.bench
 
 /** Plain readable fallback for CAD formatting; original strings remain in the DWG. */
 object DwgText {
+    private val degrees = Regex("(?i)%%d")
+    private val plusMinus = Regex("(?i)%%p")
+    private val diameter = Regex("(?i)%%c")
+    private val unicodeEscape = Regex("\\\\U\\+([0-9a-fA-F]{4})")
+
     fun plain(raw: String): String {
-        var value =
-            raw.replace(Regex("(?i)%%d"), "°")
-                .replace(Regex("(?i)%%p"), "±")
-                .replace(Regex("(?i)%%c"), "Ø")
-        value =
-            Regex("\\\\U\\+([0-9a-fA-F]{4})").replace(value) {
+        var value = raw
+        if ("%%" in raw) {
+            value = raw.replace(degrees, "°").replace(plusMinus, "±").replace(diameter, "Ø")
+        }
+        if ("\\U+" in value) {
+            value = unicodeEscape.replace(value) {
                 it.groupValues[1].toInt(16).toChar().toString()
             }
+        }
+        if ('\\' !in value && '{' !in value && '}' !in value) return value
         val out = StringBuilder()
         var i = 0
         while (i < value.length) {

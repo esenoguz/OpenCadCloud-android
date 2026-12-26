@@ -11,6 +11,8 @@ class DrawingView(
     firstFrame: (RenderScene) -> Unit,
 ) : FrameLayout(context) {
     private val vk = VulkanDrawingView(context, firstFrame, failed)
+    internal fun layerScene(prepared: RendererController.Prepared) = vk.layerScene(prepared)
+    internal fun stageLayer(scene: RenderScene, palette: IntArray) = vk.stageLayer(scene, palette)
     private val tabCover = android.widget.ImageView(context).apply {
         scaleType = android.widget.ImageView.ScaleType.FIT_XY
         visibility = GONE
@@ -21,8 +23,9 @@ class DrawingView(
         tabCover.setImageDrawable(null)
     }
 
-    internal fun showTabFrame(frame: TabFrame?): Boolean {
+    internal fun showTabFrame(frame: TabFrame?, restore: Triple<Double, Double, Float>): Boolean {
         if (frame == null || frame.pose.width != width || frame.pose.height != height ||
+            !frame.pose.matchesViewport(restore) ||
             frame.light != light || frame.background != clearColor() || frame.weights != lineweights) return false
         tabCover.setImageBitmap(frame.bitmap)
         tabCover.visibility = VISIBLE
@@ -38,7 +41,7 @@ class DrawingView(
             kotlin.math.abs(panY - other.panY) * height < .5f
 
     // Copy only the Vulkan surface, never menus, notifications or the rest of the screen.
-    internal fun rememberTabFrame(entry: TabScene) {
+    internal fun rememberTabFrame(entry: PreviewSlot) {
         val pose = transform
         if (!isShown || pose.width != width || pose.height != height || width < 2 || height < 2) return
         val old = entry.frame
@@ -97,6 +100,7 @@ class DrawingView(
     internal fun grid(ink: Int, density: Float) = vk.grid(ink, density)
 
     fun retry() = vk.retry()
+    internal fun prepareDevice(forLayer: Boolean = false) = vk.prepareDevice(forLayer)
 
     fun scene(
         data: RenderScene,
@@ -106,8 +110,11 @@ class DrawingView(
         vk.scene(data, resetCamera, restore)
     }
 
-    internal fun scene(data: RenderScene, reset: Boolean, restore: Triple<Double, Double, Float>?, early: VulkanScene?) =
-        vk.scene(data, reset, restore, early)
+    internal fun scene(data: RenderScene, reset: Boolean, restore: Triple<Double, Double, Float>?,
+                       early: VulkanScene?, source: PreviewSource?) =
+        vk.scene(data, reset, restore, early, source)
+
+    internal fun releaseInactiveTab() = vk.releaseInactiveTab()
 
     fun clear(keepFrame: Boolean = false) {
         hideTabFrame()
@@ -154,6 +161,10 @@ class DrawingView(
     internal var onTableDoubleTap: ((Float, Float) -> Unit)?
         get() = vk.onTableDoubleTap
         set(value) { vk.onTableDoubleTap = value }
+
+    internal var onPhotoTap: ((Float, Float) -> Boolean)?
+        get() = vk.onPhotoTap
+        set(value) { vk.onPhotoTap = value }
 
     internal var onPinTap: ((Float, Float) -> Unit)?
         get() = vk.onPinTap

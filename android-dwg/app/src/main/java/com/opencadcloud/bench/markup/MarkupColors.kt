@@ -87,27 +87,35 @@ internal fun DrawingColorButton(selected: Int, enabled: Boolean, onColor: (Int) 
     }
 }
 
+internal fun AppLayout.paletteColumns(width: androidx.compose.ui.unit.Dp): Int {
+    if (window == WindowLayout.Compact) return 0
+    val space = (width - dockWidth) / 2 - edge
+    return (space / 48.dp).toInt().coerceIn(0, 5)
+}
+
 @Composable
 internal fun BoxScope.DrawingPalette(
     selected: Int, enabled: Boolean, onColor: (Int) -> Unit,
 ) {
     val layout = LocalAppLayout.current
-    if (layout.window == WindowLayout.Compact) return
+    val compact = layout.window == WindowLayout.Compact
     BoxWithConstraints(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-        val space = (maxWidth - layout.dockWidth) / 2 - layout.edge
-        val count = (space / 48.dp).toInt().coerceIn(0, 5)
-        if (count == 0) {
-            Box(Modifier.align(Alignment.BottomEnd).padding(end = layout.edge, bottom = layout.popupBottom)) {
+        val count = layout.paletteColumns(maxWidth)
+        val bottom = if (count == 0) layout.popupBottom else layout.dockBottom
+        Column(
+            Modifier.align(Alignment.BottomEnd).padding(start = layout.edge, end = layout.edge, bottom = bottom),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(layout.gap),
+        ) {
+            if (count > 0) {
+                val colors = markupPalette.take(count * 2).let {
+                    if (selected in it) it else it.dropLast(1) + selected
+                }
+                Glass(Modifier.width(48.dp * count)) {
+                    MarkupColors(selected, enabled, colors, count, layout.actionHeight / 2, onColor)
+                }
+            } else if (!compact) {
                 DrawingColorButton(selected, enabled, onColor)
-            }
-        } else {
-            val colors = markupPalette.take(count * 2).let {
-                if (selected in it) it else it.dropLast(1) + selected
-            }
-            Glass(Modifier.align(Alignment.BottomEnd)
-                .padding(end = layout.edge, bottom = layout.dockBottom)
-                .width(48.dp * count)) {
-                MarkupColors(selected, enabled, colors, count, layout.actionHeight / 2, onColor)
             }
         }
     }

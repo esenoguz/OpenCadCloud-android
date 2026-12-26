@@ -14,7 +14,10 @@ internal fun Throwable.isStorageFull(): Boolean =
     }
 
 /** Main-process capabilities: one input and this job's scene files, never account data. */
-internal class DecodeFileBroker(context: Context, input: File, output: File, private val ram: RamScene? = null) : IDecodeFiles.Stub() {
+internal class DecodeFileBroker(
+    context: Context, input: File, output: File, private val ram: RamScene? = null,
+    outlineCache: File? = null,
+) : IDecodeFiles.Stub() {
     @Volatile var storageFull = false
         private set
 
@@ -29,6 +32,14 @@ internal class DecodeFileBroker(context: Context, input: File, output: File, pri
     private val policy = DecodeFilePolicy(input, output)
     private val target = policy.target
     private val manager = context.getSystemService(ActivityManager::class.java)
+    private val outlineInput = input.path + ".outlines"
+    private val outlineOutput = output.path + ".outlines"
+    private val outlines = outlineCache?.takeIf { ram == null }?.let {
+        OutlineCache.job(context.cacheDir, it, requireNotNull(target.parentFile))
+    }
+
+    fun commitOutlines(): Boolean = outlines?.commit() ?: false
+    fun discardOutlines() { outlines?.discard() }
 
     private fun file(path: String, write: Boolean) = policy.resolve(path, write)
 
@@ -36,7 +47,17 @@ internal class DecodeFileBroker(context: Context, input: File, output: File, pri
         val access = flags and OsConstants.O_ACCMODE
         val writing =
             access != OsConstants.O_RDONLY ||
-                flags and (OsConstants.O_CREAT or OsConstants.O_TRUNC) != 0
+                flags and (OsConstants.O_CREAT or OsConstants.O_TRUNC or OsConstants.O_APPEND) != 0
+        if (path == outlineInput) {
+            require(!writing)
+            val file = outlines?.readable() ?: throw java.io.FileNotFoundException()
+            return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+        if (path == outlineOutput) {
+            require(access == OsConstants.O_WRONLY || access == OsConstants.O_RDWR)
+            val pending = requireNotNull(outlines).beginWrite()
+            return ParcelFileDescriptor.open(pending, ParcelFileDescriptor.MODE_WRITE_ONLY)
+        }
         val resolved = file(path, writing)
         if (ram != null) return ram.open(resolved, flags)
         var mode =
@@ -62,8 +83,11 @@ internal class DecodeFileBroker(context: Context, input: File, output: File, pri
         }
     }
 
-    override fun size(path: String): Long =
-        file(path, false).let { ram?.size(it) ?: if (it.isFile) it.length() else -1 }
+    override fun size(path: String): Long = when (path) {
+        outlineInput -> outlines?.readable()?.length() ?: -1L
+        outlineOutput -> -1L
+        else -> file(path, false).let { ram?.size(it) ?: if (it.isFile) it.length() else -1 }
+    }
 
     override fun alter(source: String, destination: String?): Int {
         val original = file(source, true)

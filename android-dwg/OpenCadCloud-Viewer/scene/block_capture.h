@@ -10,6 +10,7 @@ class BlockCapture {
  public:
  void reset(std::size_t bytes){remaining=bytes;rejected=false;}
  bool full()const{return rejected;}
+ void reject(){rejected=true;}
  template<class Item> bool accept(){
   if(rejected || remaining<sizeof(Item)){rejected=true;return false;}
   remaining-=sizeof(Item);

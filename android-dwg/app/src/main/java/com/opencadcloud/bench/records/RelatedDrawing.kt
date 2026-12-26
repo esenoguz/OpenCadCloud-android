@@ -94,7 +94,7 @@ internal fun relatedName(record: LocalRecord): String? {
     if (worldPin(f) == null && !f.containsKey("_pageX")) return null
     return f["_drawingName"]?.takeIf { it.isNotBlank() }
         ?: f["_drawing"]?.substringAfterLast('/')?.takeIf { it.endsWith(".dwg", true) }
-        ?: if (!f["_drawing"].isNullOrEmpty()) photoLabel("Çizim.dwg", "Drawing.dwg") else null
+        ?: if (!f["_drawing"].isNullOrEmpty()) ui("Çizim.dwg") else null
 }
 
 internal data class PinTarget(
@@ -155,7 +155,7 @@ internal fun resolvePin(
             return PinTarget(local, name, point, fields)
     }
     check(client != null && client.accountId == record.owner && version.isNotBlank()) {
-        photoLabel("İlgili çizime erişilemiyor.", "Drawing unavailable.")
+        ui("İlgili çizime erişilemiyor.")
     }
     val file = File.createTempFile("pin-", ".dwg", context.cacheDir)
     try {
@@ -240,6 +240,8 @@ internal fun DrawingMarkers(
     rows: List<LocalRecord>,
     selected: LocalRecord?,
     enabled: Boolean,
+    showIssues: Boolean = true,
+    showTasks: Boolean = true,
     onSelect: (DrawingPin) -> Unit,
 ) {
     val owner = client.accountId
@@ -269,7 +271,7 @@ internal fun DrawingMarkers(
             fetched = fetched + kind
         }
     }
-    val pins =
+    val allPins =
         remember(rows, remote, binding, link, mapping, fetched, owner) {
             visibleDrawingPins(
                 binding,
@@ -280,39 +282,24 @@ internal fun DrawingMarkers(
                 fetched,
             )
         }
+    val pins = remember(allPins, showIssues, showTasks) {
+        if (showIssues && showTasks) allPins
+        else allPins.filter { if (it.task) showTasks else showIssues }
+    }
     if (pins.isEmpty()) return
     val active = selected?.let { it.kind + ":" + it.remote.ifBlank { it.id } }
     val choose by rememberUpdatedState(onSelect)
     val density = androidx.compose.ui.platform.LocalDensity.current.density
     // Keep each leader tip on the original DWG point. Share the displaced
     // screen positions between rendering and hit testing.
-    fun positions(t: DrawingTransform): List<Pair<DrawingPin, Offset>> {
-        val result = ArrayList<Pair<DrawingPin, Offset>>()
-        val spacing = 26f * density
-        for (pin in pins) {
-            if (pin.key == active) continue
-            val p = t.screen(pin.point)
-            val x = p.x.toFloat()
-            val y = p.y.toFloat() - 18f * density
-            if (x !in -spacing..t.width + spacing || y !in -spacing..t.height + spacing) continue
-            var center = Offset(x, y)
-            var step = 0
-            while (result.any { (it.second - center).getDistanceSquared() < spacing * spacing }) {
-                step++
-                if (step > t.width / spacing * 2) break
-                val delta = ((step + 1) / 2) * spacing * (if (step % 2 == 1) 1 else -1)
-                if (x + delta in 0f..t.width.toFloat()) center = Offset(x + delta, y)
-            }
-            result.add(pin to center)
-        }
-        return result
+    val positions = remember(view, pins, active, density) {
+        derivedStateOf { layoutDrawingPins(pins, active, view.transform, density) }
     }
-    if (enabled) DisposableEffect(view, pins, density, active) {
+    if (enabled) DisposableEffect(view, positions) {
         view.onPinTap = { x, y ->
-            val t = view.transform
             var distance = 22f * density
             var hit: DrawingPin? = null
-            for ((pin, center) in positions(t)) {
+            for ((pin, center) in positions.value) {
                 val d = kotlin.math.hypot(center.x - x, center.y - y)
                 if (d <= distance) {
                     hit = pin
@@ -324,12 +311,10 @@ internal fun DrawingMarkers(
         onDispose { view.onPinTap = null }
     }
     Canvas(Modifier.fillMaxSize()) {
-        val t = view.transform
-        val r = 10.dp.toPx()
-        val stroke = 2.dp.toPx()
-        for ((pin, center) in positions(t)) {
-            val p = t.screen(pin.point)
-            val tip = Offset(p.x.toFloat(), p.y.toFloat())
+        val scale = drawingPinScale(view.transform.zoom)
+        val r = 10.dp.toPx() * scale
+        val stroke = 2.dp.toPx() * scale
+        for ((pin, center, tip) in positions.value) {
             if (tip.x !in -r..size.width + r || tip.y !in 0f..size.height + 3 * r) continue
             val ink = if (pin.task) Color(0xff058464) else Color(0xffde472d)
             drawLine(Color.White, center, tip, stroke * 2)
@@ -358,7 +343,8 @@ internal fun BoxScope.RecordMarker(view: DrawingView, point: MeasurePoint, dismi
     Canvas(Modifier.fillMaxSize()) {
         val pos = view.transform.screen(point)
         val tip = Offset(pos.x.toFloat(), pos.y.toFloat())
-        val r = 13.dp.toPx()
+        val scale = drawingPinScale(view.transform.zoom)
+        val r = 13.dp.toPx() * scale
         val center = tip - Offset(0f, 2 * r)
         fun marker(color: Color, radius: Float) {
             drawCircle(color, radius, center)
@@ -372,9 +358,9 @@ internal fun BoxScope.RecordMarker(view: DrawingView, point: MeasurePoint, dismi
                 color,
             )
         }
-        marker(Color.White, r + 2.dp.toPx())
+        marker(Color.White, r + 2.dp.toPx() * scale)
         marker(Color(0xffe04436), r)
-        drawCircle(Color.White, 5.dp.toPx(), center)
+        drawCircle(Color.White, 5.dp.toPx() * scale, center)
     }
     FilledTonalIconButton(
         onClick = dismiss,

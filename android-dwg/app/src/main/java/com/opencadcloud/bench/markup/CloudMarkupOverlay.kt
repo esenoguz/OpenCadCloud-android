@@ -27,30 +27,8 @@ data class MarkupEntry(
     val bounds: Pair<MeasurePoint, MeasurePoint>? = null,
     val color: Int = 1,
     val createdAt: Long = 0,
+    val mtext: Boolean = false,
 )
-
-/** Unescape only the format emitted by our writer; escaped literal controls stay literal. */
-internal fun markupPlainText(value: String): String {
-    val text =
-        value.removePrefix("{\\fArial|b0|i0;\\W1;\\Q0;").removePrefix("\\pxqc;").removeSuffix("}")
-    return buildString {
-        var i = 0
-        while (i < text.length) {
-            val c = text[i++]
-            if (c == '\\' && i < text.length) {
-                val next = text[i++]
-                val unicode =
-                    if (next == 'U' && i + 5 <= text.length && text[i] == '+')
-                        text.substring(i + 1, i + 5).toIntOrNull(16)
-                    else null
-                if (unicode != null) {
-                    append(unicode.toChar())
-                    i += 5
-                } else append(if (next == 'P') '\n' else next)
-            } else append(c)
-        }
-    }
-}
 
 /** Selection is stored in drawing space; the persisted entities use original DWG coordinates. */
 @Composable
@@ -82,14 +60,18 @@ internal fun CloudMarkupOverlay(
     val journal = rememberDraftJournal(binding, if (mtext) "mtext" else "markup")
     val restored = remember(journal) { journal?.restore() }
     val pending = remember(binding?.uri, binding?.frame) {
-        mutableStateListOf<MarkupDraft>().apply {
-            runCatching {
-                val values = restored?.optJSONArray("pending") ?: return@runCatching emptyList<MarkupDraft>()
-                require(values.length() <= 256)
-                (0 until values.length()).map { DraftSession.markup(values.getJSONObject(it)) }
-            }.getOrNull()?.let { addAll(it) }
-        }
+        runCatching { DraftSession.pendingMarkups(restored).toMutableStateList() }.getOrNull()
     }
+    if (pending == null) {
+        // Never replace a partially unreadable draft with an empty list on recomposition.
+        AlertDialog(
+            onDismissRequest = onClose,
+            text = { Text(ui("Taslak okunamadı. Mevcut kopya korundu.")) },
+            confirmButton = { TextButton(onClick = onClose) { Text(ui("Geri")) } },
+        )
+        return
+    }
+    val batchFull = pending.size >= DraftSession.MAX_MARKUPS
     val restoredPoints = remember(journal) {
         runCatching { DraftSession.points(restored?.optJSONArray("points"), 2) }.getOrDefault(emptyList())
     }
@@ -109,7 +91,7 @@ internal fun CloudMarkupOverlay(
     var note by remember(binding?.uri, binding?.frame) { mutableStateOf(restored?.optString("note") ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
     var placing by remember(binding?.uri, binding?.frame) {
-        mutableStateOf(restoredPoints.isEmpty() && restored?.optJSONObject("editing") == null)
+        mutableStateOf(!batchFull && restoredPoints.isEmpty() && restored?.optJSONObject("editing") == null)
     }
     var listOpen by remember(binding) { mutableStateOf(false) }
     var importing by remember(binding) { mutableStateOf(false) }
@@ -169,7 +151,7 @@ internal fun CloudMarkupOverlay(
                         val batch =
                             pending.toList() +
                                 if (a != null && b != null)
-                                    listOf(MarkupDraft(a, b, note.trim(), color, mtext))
+                                    listOf(MarkupDraft(a, b, if (mtext) note else note.trim(), color, mtext))
                                 else emptyList()
                         if (batch.isEmpty()) done(null)
                         else
@@ -190,7 +172,7 @@ internal fun CloudMarkupOverlay(
         val a = start
         val b = end
         if (a != null && b != null && note.isNotBlank())
-            pending.add(MarkupDraft(a, b, note.trim(), color, mtext))
+            pending.add(MarkupDraft(a, b, if (mtext) note else note.trim(), color, mtext))
         dialog = false
         start = null
         end = null
@@ -205,7 +187,7 @@ internal fun CloudMarkupOverlay(
     }
     fun addNext() {
         stageCurrent()
-        placing = true
+        placing = pending.size < DraftSession.MAX_MARKUPS
         if (autoSave) savePending()
     }
     fun closeMarkup() {
@@ -264,7 +246,7 @@ internal fun CloudMarkupOverlay(
             Modifier.fillMaxSize()
                 .padding(bottom = layout.contentBottom)
                 .then(
-                    if (placing)
+                    if (placing && !batchFull)
                         Modifier.trackCancellation(cancellation).pointerInput(view) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
@@ -304,14 +286,14 @@ internal fun CloudMarkupOverlay(
                     else Modifier
                 )
         )
-        if (placing && start == null)
+        if (placing && !batchFull && start == null)
             Surface(
                 Modifier.align(Alignment.Center).padding(horizontal = layout.edge),
                 shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surface.copy(alpha = .92f),
             ) {
                 Text(
-                    if (mtext) photoLabel("MText kutusu için alanı sürükleyin", "Drag to draw an MText box")
+                    if (mtext) ui("MText kutusu için alanı sürükleyin")
                     else ui("Bulut oluşturmak için alanı sürükleyin"),
                     Modifier.padding(16.dp),
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -331,14 +313,14 @@ internal fun CloudMarkupOverlay(
                     Modifier.padding(12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Text(
-                        error
-                            ?: if (viewing != null) ui("Markup görüntüleniyor")
-                            else if (mtext) photoLabel("MText Kutusu", "MText box")
-                            else if (placing) ui("Bulut için bir alan sürükleyin")
-                            else if (saving) ui("Kaydediliyor…")
-                            else ui("Yeni bir bulut ve not ekleyin")
-                    )
+                    val status = error ?: when {
+                        batchFull && !saving -> ui("Yeni not eklemeden önce mevcut notları kaydedin.")
+                        viewing != null -> ui("Markup görüntüleniyor")
+                        mtext -> ui("MText Kutusu")
+                        placing || saving -> null
+                        else -> ui("Yeni bir bulut ve not ekleyin")
+                    }
+                    status?.let { Text(it) }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         TextButton(
                             onClick = { closeMarkup() },
@@ -358,7 +340,7 @@ internal fun CloudMarkupOverlay(
                                 onList { result ->
                                     listLoading = false
                                     result
-                                        .onSuccess { entries = it }
+                                        .onSuccess { entries = it.filterNot(MarkupEntry::mtext) }
                                         .onFailure { listError = it.message ?: ui("Liste okunamadı.") }
                                 }
                             },
@@ -377,7 +359,7 @@ internal fun CloudMarkupOverlay(
                         ) {
                             DockLabel("save", if (writing) ui("Kaydediliyor…") else ui("Kaydet") + " (${pending.size})")
                         }
-                        if (!placing) TextButton(
+                        if (!placing && !batchFull) TextButton(
                             onClick = {
                                 viewing = null
                                 editing = null
@@ -389,7 +371,7 @@ internal fun CloudMarkupOverlay(
                             },
                             modifier = Modifier.weight(1f),
                         ) {
-                            if (mtext) DockLabel("mtext", photoLabel("MText ekle", "Add MText"))
+                            if (mtext) DockLabel("mtext", ui("MText ekle"))
                             else DockLabel("cloud", ui("Markup ekle"))
                         }
                     }
@@ -436,8 +418,8 @@ internal fun CloudMarkupOverlay(
     if (discard)
         AlertDialog(
             onDismissRequest = { discard = false },
-            title = { Text(if (mtext) photoLabel("Kaydedilmemiş metin var", "Unsaved text") else ui("Kaydedilmemiş markuplar var")) },
-            text = { Text(if (mtext) photoLabel("Kaydedilmemiş metinler silinecek.", "Unsaved text will be discarded.") else ui("Çıkarsanız kaydedilmemiş bulutlar silinir.")) },
+            title = { Text(if (mtext) ui("Kaydedilmemiş metin var") else ui("Kaydedilmemiş markuplar var")) },
+            text = { Text(if (mtext) ui("Kaydedilmemiş metinler silinecek.") else ui("Çıkarsanız kaydedilmemiş bulutlar silinir.")) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -666,7 +648,7 @@ internal fun CloudMarkupOverlay(
                     ) {
                         Glyph("down")
                         Spacer(Modifier.width(6.dp))
-                        Text(transferText("Markupları aktar", "Import markups"))
+                        Text(ui("Markupları aktar"))
                     }
                     TextButton(onClick = { listOpen = false }) { Text(ui("Geri")) }
                 }

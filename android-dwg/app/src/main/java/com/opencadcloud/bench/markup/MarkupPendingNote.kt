@@ -49,6 +49,12 @@ internal class MarkupLines(source: String) : OffsetMapping {
     }
 
     fun fit(w: Double, h: Double) = min(w * .8 / (columns * 1.2), h * .8 / (rows * 1.8))
+
+    // Drawing units per layout pixel, relative to the capital height saved by cg_box_layout.
+    fun paragraphScale(width: Int, height: Int, wrap: Double): Double {
+        val horizontal = if (wrap > 0.0) wrap / width else Double.POSITIVE_INFINITY
+        return minOf(1.0 / MARKUP_EM, horizontal, rows * 1.8 / height)
+    }
 }
 
 internal fun markupTransform(text: AnnotatedString): TransformedText {

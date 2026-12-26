@@ -5,6 +5,22 @@ import org.json.JSONObject
 
 internal object DraftSession {
     const val MAX_BYTES = 262144
+    const val MAX_MARKUPS = 256
+
+    /** Never cross a URI, normalization frame or revision when recovering archived edits. */
+    fun recover(
+        binding: DraftBinding,
+        current: String?,
+        transaction: String?,
+        archived: () -> String?,
+    ): JSONObject? = restore(binding, current, transaction) ?: restore(binding, archived())
+
+    // Older versions allowed adding more than MAX_MARKUPS by hand. Their size-checked
+    // journals remain readable even when a new batch would now be rejected.
+    fun pendingMarkups(state: JSONObject?): List<MarkupDraft> {
+        val items = state?.optJSONArray("pending") ?: return emptyList()
+        return (0 until items.length()).map { markup(items.getJSONObject(it)) }
+    }
 
     fun wrap(binding: DraftBinding, state: JSONObject): String = JSONObject()
         .put("schema", 1).put("uri", binding.uri).put("revision", binding.revision)
@@ -61,6 +77,8 @@ internal object DraftSession {
                         MeasurePoint((old[0] + it.x * old[2] - next[0]) / next[2],
                             (old[1] + it.y * old[2] - next[1]) / next[2], it.z)
                     }))
+                } else if (key == "widths" && child is JSONArray) {
+                    for (i in 0 until child.length()) child.put(i, child.getDouble(i) * old[2] / next[2])
                 } else if (key == "height" && child is Number) {
                     value.put(key, child.toDouble() * old[2] / next[2])
                 } else if (child is JSONObject) visit(child)

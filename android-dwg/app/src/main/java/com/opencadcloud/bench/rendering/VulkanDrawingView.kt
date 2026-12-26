@@ -7,7 +7,6 @@ import android.view.*
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import java.util.concurrent.CountDownLatch
 import kotlin.math.*
 
 /** The renderer queue owns the scene and camera. Surface acquisition runs separately. */
@@ -26,6 +25,24 @@ internal class VulkanDrawingView(
     }
     private var pending: java.util.concurrent.FutureTask<Int>? = null
     private var imageReady = false
+    private var preparedDevice = 0L
+    private var pendingLines = false
+
+    // No window or drawing data is held while the CPU verifies the first file.
+    private val expireDevice = Runnable { discardDevice() }
+
+    fun prepareDevice(forLayer: Boolean = false) = enqueue {
+        if (!paused && !broken && (forLayer || handle == 0L) && inactive == null && preparedDevice == 0L) {
+            preparedDevice = VulkanNative.prepareDevice()
+            if (forLayer) worker.postDelayed(expireDevice, 10000)
+        }
+    }
+
+    private fun discardDevice() {
+        worker.removeCallbacks(expireDevice)
+        if (preparedDevice != 0L) VulkanNative.destroy(preparedDevice)
+        preparedDevice = 0L
+    }
 
     // Camera events continue on the renderer queue. Only the newest camera is
     // submitted after Android returns a buffer, with at most one request in flight.
@@ -33,7 +50,15 @@ internal class VulkanDrawingView(
         if (pending != null) return
         lastAcquireMs = android.os.SystemClock.uptimeMillis()
         val renderer = handle
-        val task = java.util.concurrent.FutureTask { VulkanNative.acquire(renderer) }
+        val token = renderToken
+        // Wait only on the acquisition thread, outside the surface lock.
+        // A completed fence can wake us before the next Handler retry.
+        val allowWait = retryMs >= 2
+        val task = java.util.concurrent.FutureTask {
+            val waited = allowWait && VulkanNative.waitForSlot(renderer)
+            val status = lifetime.use(token) { VulkanNative.acquire(renderer) } ?: 0
+            if (waited && status == 0) 2 else status
+        }
         pending = task
         acquisition.execute {
             task.run()
@@ -46,8 +71,9 @@ internal class VulkanDrawingView(
                         requestRender()
                     }
                     0 -> worker.postDelayed(retryFrame, retryMs)
+                    2 -> worker.post(retryFrame) // Already waited for the slot.
                     else -> {
-                        if (!VulkanNative.resize(handle)) destroyNative()
+                        if (lifetime.use(token) { VulkanNative.resize(handle, nativeSurface) } == false) destroyNative()
                         requestRender()
                     }
                 }
@@ -76,21 +102,43 @@ internal class VulkanDrawingView(
     private val cadence = GestureCadence()
     private var gesturePending = false
     private var lastAcquireMs = 0L
+    // Created and used only on CAD-Vulkan. A late vsync must not hold the
+    // newest camera for a second refresh. Whichever callback fires first wins.
+    private val frameClock by lazy { Choreographer.getInstance() }
     private val gestureTick = Runnable {
+        cancelTick()
+        requestRender()
+    }
+    private val vsync = Choreographer.FrameCallback { frameTime ->
         if (gesturePending) {
+            cadence.observe((System.nanoTime() - frameTime) / 1_000_000L, frameMs)
+            worker.removeCallbacks(gestureTick)
             gesturePending = false
             requestRender()
         }
     }
 
+    private fun scheduleGesture() {
+        if (gesturePending || pending != null || framePending || imageReady) return
+        val deadline = cadence.watchdog(lastAcquireMs, frameMs)
+        if (deadline <= android.os.SystemClock.uptimeMillis()) {
+            requestRender()
+            return
+        }
+        gesturePending = true
+        if (cadence.waitForVsync) frameClock.postFrameCallback(vsync)
+        worker.postAtTime(gestureTick, deadline)
+    }
+
     private fun cancelTick() {
         if (gesturePending) {
+            frameClock.removeFrameCallback(vsync)
             worker.removeCallbacks(gestureTick)
             gesturePending = false
         }
     }
     private val retryFrame = Runnable { requestRender() }
-    private var retryMs = 4L
+    private var retryMs = 2L
     private val traceFrames = android.util.Log.isLoggable("OccFrame", android.util.Log.VERBOSE)
     private var motionUntil = 0L
     private var frameMs = 1000f / 60f
@@ -151,9 +199,71 @@ internal class VulkanDrawingView(
     private var initial: VulkanScene? = null
     private var prepared: VulkanScene? = null
     private var loaded: RenderScene? = null
+    private var sceneSource: PreviewSource? = null
+    private var inactive: InactiveTab? = null
+    private val expireTab = Runnable { discardInactive() }
+
+    private fun discardInactive() {
+        worker.removeCallbacks(expireTab)
+        val previous = inactive ?: return
+        inactive = null
+        VulkanNative.destroy(previous.handle)
+    }
+
+    fun releaseInactiveTab() = enqueue { discardInactive() }
+
+    private fun suspendTab() {
+        val key = sceneSource ?: return
+        val scene = loaded ?: return
+        if (pendingLines || streaming || broken || paused || first || scene.volatileStorage ||
+            loadedLevels != 0..2 || loadedArea != null || handle == 0L) return
+        val geometry = scene.vertices.limit().toLong() + (scene.fills?.limit() ?: 0)
+        if (geometry < InactiveTab.MIN_GEOMETRY) return
+        val limit = InactiveTab.limit(memoryBudget(required = false).toLong())
+        if (geometry > limit) return
+        discardInactive()
+        joinAcquisition()
+        val bytes = VulkanNative.detachTab(handle, limit)
+        if (bytes <= 0) return
+        inactive = InactiveTab(key, handle, bytes)
+        handle = 0L
+        worker.postDelayed(expireTab, 60000)
+    }
+
+    private fun resumeTab(scene: RenderScene, surface: Surface, token: Any?) {
+        val tab = inactive ?: return
+        if (sceneSource != tab.source || scene.volatileStorage) return
+        val budget = memoryBudget(required = false).toLong()
+        val attached = tab.bytes <= InactiveTab.limit(budget) &&
+            lifetime.use(token) { VulkanNative.attachTab(tab.handle, surface, budget) } == true
+        if (!attached) {
+            discardInactive()
+            return
+        }
+        worker.removeCallbacks(expireTab)
+        inactive = null
+        handle = tab.handle
+        uploadedPalette = null
+        initial = null
+        loaded = scene
+        loadedLevels = 0..2
+        loadedArea = null
+        streaming = false
+        hasWeightedPreview = VulkanNative.hasWeightedPreview(handle)
+        styleDirty = true
+        scene.releaseUploadedBlocks()
+        scene.releaseUploadedPages()
+        android.util.Log.i("OccUpload", "resumedTabBytes=${tab.bytes}")
+    }
     private var loadedLevels = IntRange.EMPTY
     private var loadedArea: FrameCoverage? = null
     private var nativeSurface: Surface? = null
+    private val lifetime = SurfaceLifetime()
+    private var holderToken: Any? = null
+    @Volatile private var lastResize: Any? = null
+    private var surfaceFormat = 0
+    private var openingCamera: Triple<Double, Double, Float>? = null
+    private var renderToken: Any? = null
     private var paused = false
     @Volatile private var dead = false
     @Volatile private var broken = false
@@ -176,15 +286,57 @@ internal class VulkanDrawingView(
     private var overlayEncoder: MarkupPacket? = null
     private var overlayBytes: ByteArray? = null
     private var hiddenSlot = 0
+    private var editedHandle: String? = null
+    private var layerFramePending = false
+    private var uploadedPalette: IntArray? = null
+
+    fun layerScene(next: RendererController.Prepared) {
+        require(next.data.gpuLayers?.ordered != false) { "Layer display requires an ordered scene" }
+        val generation = ++revision
+        enqueue {
+            if (generation != revision) return@enqueue
+            sceneRevision = generation
+            sceneSource = null
+            if (source !== next.data) {
+                source = next.data
+                hiddenSlot = editedHandle?.let { next.data.markupSlots?.optInt(it, 0) } ?: 0
+                initial = next.early
+                prepared = null
+                uploadedPalette = null
+                useWindow = false
+            }
+            layerFramePending = true
+            requestRender()
+        }
+    }
+
+    private fun syncLayers(scene: RenderScene, draft: IntArray? = null) {
+        val palette = draft ?: scene.gpuLayers?.palette ?: return
+        if (uploadedPalette !== palette && !palette.contentEquals(uploadedPalette)) {
+            VulkanNative.layers(handle, palette)
+        }
+        uploadedPalette = palette
+    }
+
+    // Only speculate on a settled, resident view. Never block the UI or
+    // compete with a real acquisition, a pan or an incomplete upload.
+    fun stageLayer(scene: RenderScene, palette: IntArray) = enqueue {
+        if (source !== scene || loaded !== scene || handle == 0L || first || paused || broken ||
+            pending != null || imageReady || framePending || pendingLines || layerFramePending ||
+            styleDirty || needsRefinement || interpolated || loadedArea != null ||
+            android.os.SystemClock.uptimeMillis() < motionUntil || sceneRevision != revision) return@enqueue
+        draw(palette)
+    }
     private var overlayVersion = 0L
 
     internal fun setMarkup(notes: List<MarkupDraft>, stroke: Float, hiddenHandle: String?) = enqueue {
-        hiddenSlot = hiddenHandle?.let { source?.markupSlots?.optInt(it.uppercase(), 0) } ?: 0
+        editedHandle = hiddenHandle?.uppercase()
+        hiddenSlot = editedHandle?.let { source?.markupSlots?.optInt(it, 0) } ?: 0
         if (notes.isEmpty()) {
             overlayEncoder = null
             overlayBytes = null
         } else {
-            val encoder = overlayEncoder ?: MarkupPacket().also { overlayEncoder = it }
+            val encoder = overlayEncoder ?: MarkupPacket(context.assets).also { overlayEncoder = it }
             overlayBytes = encoder.encode(notes, stroke)
         }
         overlayVersion++
@@ -215,12 +367,13 @@ internal class VulkanDrawingView(
 
     var onCameraChanged: (() -> Unit)? = null
 
-    private fun memoryBudget(): Int {
+    private fun memoryBudget(required: Boolean = true): Int {
         val am = context.getSystemService(android.app.ActivityManager::class.java)
         val info = android.app.ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
         val limit = DecoderMemory.gpuBytes(info.totalMem, info.availMem, info.threshold).toInt()
-        if (limit < 48 * 1024 * 1024) throw SceneMemoryException()
+        if (required && limit < 48 * 1024 * 1024) throw SceneMemoryException()
+        if (!required && (info.lowMemory || am.isLowRamDevice)) return 0
         android.util.Log.i(
             "OpenCadCloudGpu",
             "budgetBytes=$limit availableBytes=${info.availMem} totalBytes=${info.totalMem}",
@@ -244,6 +397,8 @@ internal class VulkanDrawingView(
     }
 
     private fun fail(e: Throwable) {
+        discardDevice()
+        discardInactive()
         if (broken) return
         broken = true
         val failedRevision = sceneRevision
@@ -256,6 +411,7 @@ internal class VulkanDrawingView(
     }
 
     private fun destroyNative() {
+        pendingLines = false
         cancelTick()
         cadence.reset()
         joinAcquisition()
@@ -305,19 +461,29 @@ internal class VulkanDrawingView(
         return VulkanScene(s, residentLevels = levels, coverage = area)
     }
 
-    private fun draw() {
+    private fun draw(draft: IntArray? = null) {
         val generation = sceneRevision
         val s = source ?: return
         val surface = nativeSurface ?: return
-        if (broken || paused || !surface.isValid) return
+        val token = renderToken ?: return
+        if (broken || paused || lifetime.use(token) { surface.isValid } != true) return
         val aspect = widthPx.toFloat() / heightPx
         val sx = camera.zoom / maxOf(1f, aspect)
         val level = RenderScene.level(widthPx * sx / 2 * abs(s.rootMatrix[0]))
         val viewport = FrameCoverage.viewport(widthPx, heightPx, camera.zoom, camera.x, camera.y)
+        if (draft != null && (level !in loadedLevels || (streaming && level == 2))) return
+        if (handle == 0L && inactive != null) resumeTab(s, surface, token)
         // Memory callbacks can evict CPU packets while GPU data remains valid.
         if (loaded !== s || handle == 0L || level !in loadedLevels || loadedArea?.contains(viewport) == false) {
             destroyNative()
-            val budget = memoryBudget().toLong()
+            var budget = memoryBudget(required = inactive == null).toLong()
+            inactive?.let { tab ->
+                val remaining = InactiveTab.incomingBytes(s)?.let { tab.remaining(budget, it) }
+                if (remaining == null) {
+                    discardInactive()
+                    budget = memoryBudget().toLong()
+                } else budget = remaining
+            }
             val prepareStart = android.os.SystemClock.elapsedRealtime()
             // Skip building a streaming renderer just to destroy it on its first
             // upload. Later camera changes still use the native fit/retry path.
@@ -335,25 +501,27 @@ internal class VulkanDrawingView(
             val data = reusable ?: (early ?: prepareScene(s, budget, level, viewport)).also { prepared = it }
             android.util.Log.i("OpenCadCloudGpu", "level=$level staticBytes=" + data.sizes.withIndex().sumOf { if (it.index == data.streamId) 0L else it.value.toLong() })
             val createStart = android.os.SystemClock.elapsedRealtime()
-            handle =
-                VulkanNative.create(
-                    surface,
-                    data.buffers.toTypedArray(),
-                    data.sizes,
-                    data.records,
-                    data.models,
-                    data.pixels,
-                    data.images,
-                    budget,
-                    data.streamId,
-                    PipelineStore.read(context.cacheDir),
-                )
+            val pipeline = PipelineStore.read(context.cacheDir)
+            handle = lifetime.use(token) {
+                val device = preparedDevice
+                worker.removeCallbacks(expireDevice)
+                preparedDevice = 0L // begin takes ownership, including on error
+                VulkanNative.begin(device, surface, data.records, budget)
+            } ?: return
             check(handle != 0L) { "Vulkan initialization failed" }
+            uploadedPalette = null
+            syncLayers(s)
+            // Upload only touches renderer-owned resources. Surface teardown can retire
+            // the token immediately while this worker completes the transfer.
+            val overview = level == 0 && !s.volatileStorage && s.images.isEmpty() && data.residentLevels == 0..2
+            val mainLines = if (overview) data.buffers.indexOfFirst { it === s.vertices } else -1
+            pendingLines = VulkanNative.upload(handle, data.buffers.toTypedArray(), data.sizes, data.models,
+                data.pixels, data.images, data.streamId, mainLines, pipeline)
             val created = android.os.SystemClock.elapsedRealtime()
             streaming = data.streamId >= 0
             if (!s.volatileStorage) VulkanNative.pipelineCache(handle)?.let { PipelineStore.write(context.cacheDir, it) }
             s.releaseUploadedBlocks()
-            s.releaseUploadedPages()
+            if (!pendingLines) s.releaseUploadedPages()
             android.util.Log.i("OccUpload", "earlyPack=${early != null} packMs=${createStart - prepareStart} createMs=${created - createStart} releaseMs=${android.os.SystemClock.elapsedRealtime() - created}")
             hasWeightedPreview = VulkanNative.hasWeightedPreview(handle)
             loadedLevels = data.residentLevels
@@ -363,7 +531,14 @@ internal class VulkanDrawingView(
         }
         // Wait for a drawable image before scheduling tile work. Acquisition calls
         // draw again with the newest camera, so pre-acquire work would run twice.
+        if (draft != null) {
+            // Acquire only after checking surface and detail availability.
+            // A miss must never queue a speculative retry.
+            if (lifetime.use(token) { VulkanNative.acquire(handle) } != 1) return
+            imageReady = true
+        }
         if (!imageReady) return acquireImage()
+        syncLayers(s, draft)
         if (overlayVersion != 0L) VulkanNative.markup(handle, overlayBytes, overlayVersion)
         var displayLevel = level
         worker.removeCallbacks(pump)
@@ -396,6 +571,7 @@ internal class VulkanDrawingView(
         // Never promote an incomplete tile window or bypass the detail fence.
         if (moving && level == 2 && detailResident && VulkanNative.motionDetail(handle, frameMs))
             displayLevel = level
+        if (displayLevel != 0) completeLines(s)
         imageReady = false
         if (styleDirty) {
             val color = background ?: if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
@@ -413,7 +589,7 @@ internal class VulkanDrawingView(
             navigationSample(lastPresented, exact) else exact
         val renderScale = next.zoom / maxOf(1f, aspect)
         val grid = DrawingDotGrid.from(next, 19f * gridDensity)
-        val submitted =
+        val submitted = lifetime.use(token) {
             VulkanNative.draw(
                 handle,
                 renderScale,
@@ -421,25 +597,33 @@ internal class VulkanDrawingView(
                 next.panX,
                 next.panY,
                 displayLevel,
-                grid.x, grid.y, grid.step, .6f * gridDensity, gridInk, moving, hiddenSlot,
+                grid.x, grid.y, grid.step, .6f * gridDensity, gridInk, moving, hiddenSlot, draft != null,
             )
+        } ?: return
+        if (submitted == 3) return // Held until Apply, superseded or discarded.
         if (submitted == 0) {
             worker.removeCallbacks(retryFrame)
             worker.postDelayed(retryFrame, retryMs)
             return
         }
         lastPresented = next
+        if (moving) {
+            val now = android.os.SystemClock.uptimeMillis()
+            cadence.observe(now - lastAcquireMs, frameMs)
+            cadence.submitted(now, frameMs)
+        }
         smoothNext = false
         interpolated = next != exact
         if (interpolated) {
             // No more input? Present the exact endpoint on the next frame.
-            gesturePending = true
-            worker.postAtTime(gestureTick, lastAcquireMs + (frameMs * .86f).toLong())
+            scheduleGesture()
         }
         needsRefinement = displayLevel != level || submitted == 2
         if (moving && needsRefinement) scheduleRefine()
         if (traceFrames) android.util.Log.v("OccFrame", "level=$displayLevel target=$level t=" + android.os.SystemClock.elapsedRealtimeNanos())
         val notify = first
+        val layerFrame = layerFramePending
+        layerFramePending = false
         first = false
         post {
             if (!dead && !broken && generation == revision) {
@@ -448,17 +632,41 @@ internal class VulkanDrawingView(
                     onCameraChanged?.invoke()
                 }
                 if (notify) firstFrame(s)
+                if (layerFrame) {
+                    android.util.Log.i("LayerFrame", "{\"vulkan\":true,\"exact\":${s.gpuLayers?.ordered != false}}")
+                }
             }
+        }
+        if (pendingLines) enqueue {
+            if (source === s && loaded === s) completeLines(s)
         }
     }
 
-    fun scene(data: RenderScene, reset: Boolean, restore: Triple<Double, Double, Float>?, early: VulkanScene? = null) {
+    private fun completeLines(scene: RenderScene) {
+        if (!pendingLines) return
+        VulkanNative.completeLines(handle, scene.vertices)
+        pendingLines = false
+        scene.releaseUploadedPages()
+    }
+
+    private fun restoreCamera(view: Triple<Double, Double, Float>) {
+        val (x, y, zoom) = view
+        val sx = zoom / maxOf(1f, widthPx.toFloat() / heightPx)
+        camera.set(zoom, (-x * sx).toFloat(), (-y * sx * widthPx / heightPx).toFloat())
+    }
+
+    fun scene(data: RenderScene, reset: Boolean, restore: Triple<Double, Double, Float>?,
+              early: VulkanScene? = null, key: PreviewSource? = null) {
         val generation = ++revision
         visibility = VISIBLE
         enqueue {
             sceneRevision = generation
+            sceneSource = key
+            layerFramePending = false
+            uploadedPalette = null
             broken = false
             useWindow = false
+            editedHandle = null
             if (hiddenSlot != 0) {
                 hiddenSlot = 0
                 overlayBytes = null
@@ -468,14 +676,14 @@ internal class VulkanDrawingView(
             initial = early?.takeIf { generation == revision && !paused && it.scene === data }
             prepared = null
             first = true
+            openingCamera = restore
             if (restore != null) {
                 focus = null
-                val (x, y, z) = restore
-                val sx = z / maxOf(1f, widthPx.toFloat() / heightPx)
-                camera.set(z, (-x * sx).toFloat(), (-y * sx * widthPx / heightPx).toFloat())
+                restoreCamera(restore)
             } else if (reset) {
                 focus = null
                 camera.fit()
+                openingCamera = Triple(0.0, 0.0, camera.zoom)
             }
             requestRender()
         }
@@ -494,6 +702,10 @@ internal class VulkanDrawingView(
     fun clear(keepFrame: Boolean = false) {
         revision++
         enqueue {
+            discardDevice()
+            if (keepFrame) suspendTab() else discardInactive()
+            sceneSource = null
+            openingCamera = null
             broken = false
             initial = null
             source = null
@@ -527,6 +739,7 @@ internal class VulkanDrawingView(
 
     fun fit() {
         enqueue {
+            openingCamera = null
             focus = null
             smoothNext = false
             camera.fit()
@@ -548,29 +761,21 @@ internal class VulkanDrawingView(
     private fun transformGesture(dx: Float, dy: Float, factor: Double, px: Float, py: Float, twoFinger: Boolean, direct: Boolean = false) {
         val inputTime = System.nanoTime()
         enqueue {
+            openingCamera = null
             focus = null
             motion()
-            smoothNext = direct
+            smoothNext = direct && cadence.smooth(dx, dy)
             camera.scale(factor.pow(1.5), px * 2 / widthPx - 1, 1 - py * 2 / heightPx)
             val gain = if (twoFinger) 1.5 else 1.0
             camera.pan(dx * gain * 2 / widthPx, -dy * gain * 2 / heightPx)
             // Apply every delta. Only coalesce draws when pointer events
             // repeatedly arrive faster than the display can present them.
             if (cadence.paced(inputTime, frameMs)) {
-                if (!gesturePending) {
-                    // The swapchain already waits for presentation. A second
-                    // vsync wait here can miss an entire refresh on batched input.
-                    val deadline = cadence.deadline(lastAcquireMs, frameMs)
-                    if (deadline <= android.os.SystemClock.uptimeMillis()) {
-                        requestRender()
-                    } else {
-                        worker.postAtTime(gestureTick, deadline)
-                        gesturePending = true
-                    }
-                }
+                scheduleGesture()
             } else {
                 cancelTick()
-                requestRender()
+                // Acquisition already requests a draw using the newest camera.
+                if (pending == null) requestRender()
             }
         }
     }
@@ -589,6 +794,7 @@ internal class VulkanDrawingView(
 
     fun markupCamera(center: MeasurePoint, x: Float, y: Float, pixelsPerUnit: Float) {
         enqueue {
+            openingCamera = null
             focus = Focus(center, x, y, pixelsPerUnit)
             applyFocus()
             requestRender()
@@ -613,6 +819,8 @@ internal class VulkanDrawingView(
         enqueue {
             initial = null
             paused = true
+            discardDevice()
+            discardInactive()
             destroyNative()
         }
     }
@@ -624,14 +832,30 @@ internal class VulkanDrawingView(
         }
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {}
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        holderToken = lifetime.begin()
+    }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        val token = holderToken ?: return
+        val change = Any()
+        lastResize = change
+        val surface = holder.surface
+        val hz = display?.refreshRate ?: 60f
+        if (android.os.Build.VERSION.SDK_INT >= 30 && surface.isValid) {
+            runCatching { surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+        }
         enqueue {
+            // Android can send a full inset animation while the worker is
+            // uploading. Only the final queued extent still has a surface.
+            if (change !== lastResize || width <= 0 || height <= 0) return@enqueue
+            updateRefresh(hz)
+            if (renderToken === token && format == surfaceFormat &&
+                width == widthPx && height == heightPx && nativeSurface === surface) return@enqueue
             val old = DrawingTransform(widthPx, heightPx, camera.zoom, camera.x, camera.y)
             val anchor = old.screen(MeasurePoint(0.0, 0.0))
             val retained =
-                if (widthPx > 1 && heightPx > 1 && focus == null)
+                if (!first && openingCamera == null && widthPx > 1 && heightPx > 1 && focus == null)
                     Focus(
                         MeasurePoint(0.0, 0.0),
                         anchor.x.toFloat(),
@@ -640,20 +864,16 @@ internal class VulkanDrawingView(
                     )
                 else null
             joinAcquisition()
-            if (handle != 0L && !VulkanNative.resize(handle)) destroyNative()
-            val hz = display?.refreshRate ?: 60f
+            val resized = lifetime.use(token) { handle == 0L || VulkanNative.resize(handle, surface) } ?: return@enqueue
+            if (!resized) destroyNative()
             // Allow one missed input vsync without briefly switching to full
             // detail. Finger-up still requests the final detail immediately.
-            val refresh = hz.coerceIn(30f, 240f)
-            frameMs = 1000f / refresh
-            settleMs = ceil(3000.0 / refresh).toLong().coerceAtLeast(32L)
-            retryMs = (125f / refresh).toLong().coerceAtLeast(1)
-            if (android.os.Build.VERSION.SDK_INT >= 30 && holder.surface.isValid) {
-                runCatching { holder.surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
-            }
-            nativeSurface = holder.surface
+            surfaceFormat = format
+            renderToken = token
+            nativeSurface = surface
             widthPx = width
             heightPx = height
+            if (focus == null) openingCamera?.let(::restoreCamera)
             if (retained != null) focus = retained
             applyFocus()
             if (retained != null) focus = null
@@ -662,23 +882,23 @@ internal class VulkanDrawingView(
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        // Android owns the surface after this callback; release its swapchain first.
-        val done = CountDownLatch(1)
-        if (
-            worker.post {
-                try {
-                    nativeSurface = null
-                    destroyNative()
-                } finally {
-                    done.countDown()
-                }
-            }
-        ) {
-            done.await()
+        lastResize = null
+        // Wait only for a window call already in flight. A retired token can
+        // never acquire or present again. The native renderer owns its own
+        // ANativeWindow reference until its queue is drained on the worker.
+        lifetime.end()
+        holderToken = null
+        worker.postAtFrontOfQueue {
+            renderToken = null
+            nativeSurface = null
+            discardInactive()
+            destroyNative()
         }
     }
 
     private fun trimCache(critical: Boolean) {
+        discardDevice()
+        discardInactive()
         initial = null
         prepared = null
         if (paused || nativeSurface == null) {
@@ -713,16 +933,45 @@ internal class VulkanDrawingView(
         }
     }
 
+    private fun updateRefresh(hz: Float) {
+        val refresh = hz.coerceIn(30f, 240f)
+        if (frameMs == 1000f / refresh) return
+        frameMs = 1000f / refresh
+        settleMs = ceil(3000.0 / refresh).toLong().coerceAtLeast(32L)
+        retryMs = (125f / refresh).toLong().coerceAtLeast(1)
+        cadence.reset()
+        if (gesturePending) {
+            cancelTick()
+            requestRender()
+        }
+    }
+
+    private val displays = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+    private val refreshListener = object : android.hardware.display.DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) = Unit
+        override fun onDisplayRemoved(id: Int) = Unit
+        override fun onDisplayChanged(id: Int) {
+            val current = display ?: return
+            if (current.displayId != id) return
+            val hz = current.refreshRate
+            enqueue { updateRefresh(hz) }
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        displays?.registerDisplayListener(refreshListener, handler)
         context.applicationContext.registerComponentCallbacks(memoryCallbacks)
     }
 
     override fun onDetachedFromWindow() {
+        displays?.unregisterDisplayListener(refreshListener)
         context.applicationContext.unregisterComponentCallbacks(memoryCallbacks)
         super.onDetachedFromWindow()
         worker.post {
             dead = true
+            discardDevice()
+            discardInactive()
             destroyNative()
             prepared = null
             initial = null
@@ -734,6 +983,7 @@ internal class VulkanDrawingView(
 
     private var x = 0f
     private var y = 0f
+    private var singlePan = false
     private val pinchStart = PinchStart(max(1f, ViewConfiguration.get(context).scaledTouchSlop / 3f))
     private var startingPair = false
     private val initialScale = { dx: Float, dy: Float, ratio: Double, px: Float, py: Float ->
@@ -774,6 +1024,7 @@ internal class VulkanDrawingView(
             },
         ).apply { isQuickScaleEnabled = false }
     var onTableDoubleTap: ((Float, Float) -> Unit)? = null
+    var onPhotoTap: ((Float, Float) -> Boolean)? = null
     var onPinTap: ((Float, Float) -> Unit)? = null
     var onMarkupHold: ((Float, Float) -> Unit)? = null
     private val taps =
@@ -789,6 +1040,7 @@ internal class VulkanDrawingView(
                 }
 
                 override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    if (onPhotoTap?.invoke(e.x, e.y) == true) return true
                     val tap = onPinTap ?: return false
                     tap(e.x, e.y)
                     return true
@@ -803,6 +1055,7 @@ internal class VulkanDrawingView(
 
     private fun scaleAt(factor: Float, x: Float, y: Float) {
         enqueue {
+            openingCamera = null
             focus = null
             motion()
             camera.scale(factor, x * 2 / widthPx - 1, 1 - y * 2 / heightPx)
@@ -846,8 +1099,14 @@ internal class VulkanDrawingView(
         pinch.onTouchEvent(e)
         startingPair = false
         if (pinch.isInProgress) pinchStart.reset()
-        if (e.actionMasked == MotionEvent.ACTION_MOVE && !pinch.isInProgress && e.pointerCount == 1)
-            transformGesture(e.x - x, e.y - y, 1.0, e.x, e.y, false, direct = true)
+        val movingPointer = e.actionMasked == MotionEvent.ACTION_MOVE
+        // UP may be newer than the last MOVE. Consume the final delta only for
+        // a pan, never for a tap, cancellation or the end of a pinch.
+        val endingPan = e.actionMasked == MotionEvent.ACTION_UP && singlePan
+        singlePan = movingPointer && !pinch.isInProgress && e.pointerCount == 1
+        if ((singlePan || endingPan) && (e.x != x || e.y != y)) {
+            transformGesture(e.x - x, e.y - y, 1.0, e.x, e.y, false, direct = !endingPan)
+        }
         val at = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP && e.actionIndex == 0) 1 else 0
         x = e.getX(at)
         y = e.getY(at)

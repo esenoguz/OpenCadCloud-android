@@ -10,6 +10,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -23,7 +25,7 @@ internal fun SyncFlowPage(client: GatewayClient?) {
     }
     val requested = remember { mutableStateListOf<String>() }
     var acting by remember { mutableStateOf<String?>(null) }
-    var entries by remember { mutableStateOf(emptyList<SyncFlowEntry>()) }
+    var entries by remember(client) { mutableStateOf(emptyList<SyncFlowEntry>()) }
     var wifiOnly by remember { mutableStateOf(false) }
     var allowed by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf("") }
@@ -41,9 +43,17 @@ internal fun SyncFlowPage(client: GatewayClient?) {
             }
         }
     }
-    LaunchedEffect(context, acting) {
-        if (acting != null) return@LaunchedEffect
-        while (true) {
+    LaunchedEffect(context) {
+        SyncNetworkPolicy.observe(context).collect { network ->
+            wifiOnly = network.first
+            allowed = network.second
+        }
+    }
+    LaunchedEffect(context, acting, client) {
+        if (acting != null || client == null) return@LaunchedEffect
+        combine(DrawingSync.linkChanges, DrawingSync.transferChanges, CloudSessionStore.changes) {
+            _, _, _ -> Unit
+        }.conflate().collect {
             val result = withContext(Dispatchers.IO) { runCatching { sync.flow() } }
             result
                 .onSuccess {
@@ -54,9 +64,8 @@ internal fun SyncFlowPage(client: GatewayClient?) {
                     entries = emptyList()
                     failure = ui("Eşitleme kayıtları okunamadı.")
                 }
-            wifiOnly = SyncNetworkPolicy.wifiOnly(context)
-            allowed = SyncNetworkPolicy.allows(context)
-            delay(1000)
+            // Coalesce rapid percentage changes without rereading idle sessions or links.
+            if (entries.any { it.state == "uploading" }) delay(200)
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -90,11 +99,7 @@ internal fun SyncFlowPage(client: GatewayClient?) {
                             if (item.synced) {
                                 Box(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
                                     DockLabel("cloud",
-                                        when (AppLanguage.code) {
-                                            "tr" -> "Eşitlendi"
-                                            "en" -> "Synced"
-                                            else -> ui("Güncel")
-                                        },
+                                        ui("Eşitlendi"),
                                         MaterialTheme.colorScheme.primary)
                                 }
                             } else TextButton(

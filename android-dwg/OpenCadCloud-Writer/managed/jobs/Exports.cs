@@ -93,4 +93,15 @@ internal static class Exports
     }
     [UnmanagedCallersOnly(EntryPoint="cg_markup_free")]
     public static void Free(IntPtr message) => Marshal.FreeCoTaskMem(message);
+
+    [UnmanagedCallersOnly(EntryPoint="cg_markup_repack_batch")]
+    public static IntPtr SaveBatch(IntPtr input, IntPtr donor, IntPtr output, ulong next, int count, int width)
+    {
+        try {
+            if(count is <2 or >256 || width is not (1 or 6)) throw new ArgumentException("Invalid batch dimensions");
+            ContainerWriter.Save(Marshal.PtrToStringUTF8(input), Marshal.PtrToStringUTF8(donor),
+                Marshal.PtrToStringUTF8(output), next, 3, 0, count, width);
+            return IntPtr.Zero;
+        } catch(Exception error) { return Marshal.StringToCoTaskMemUTF8(error.Message); }
+    }
 }

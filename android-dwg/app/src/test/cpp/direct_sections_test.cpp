@@ -2,6 +2,45 @@
 #include <cassert>
 #include <iterator>
 
+// Compare material filtering against a fresh pack after crossing the 4096
+// vertex flush threshold. The upper bucket is deliberately filled first.
+static std::array<std::vector<unsigned>,3> visibleOrder(const std::string& path, bool emitHidden) {
+  DirectSections sections(path,0,0,1,true);
+  sections.useStableOrder();
+  sections.line(-.8,0,.2,0,1);
+  if (emitHidden) {
+    for(int i=0; i<2050; ++i) sections.line(-.2,0,.8,0,4);
+  }
+  sections.line(-.2,0,.8,0,2);
+  sections.line(-.2,0,.8,0,3);
+  // A repeat above a different foreground color must remain on top.
+  sections.line(.8,0,-.2,0,2);
+  // Wide inks must never share a packet with thin lines or each other.
+  sections.line(-.2,0,.8,0,(12u<<27)|6);
+  sections.line(-.2,0,.8,0,(11u<<27)|5);
+  sections.line(-.2,0,.8,0,(12u<<27)|6);
+  sections.finish(0,0,1);
+  std::array<std::vector<unsigned>,3> result;
+  std::ifstream index(path+".tileindex",std::ios::binary);
+  std::ifstream lines(path+".tiles",std::ios::binary);
+  int32_t tile[7];
+  while(index.read(reinterpret_cast<char*>(tile),sizeof tile)) {
+    lines.seekg(32 + tile[1]*12);
+    for(int i=0; i<tile[2]; i+=2) {
+      uint32_t edge[6];
+      lines.read(reinterpret_cast<char*>(edge),sizeof edge);
+      assert(lines && edge[2]==edge[5]);
+      const auto id = (edge[2] >> 16) & 255;
+      if(id==5 || id==6) assert(tile[2]==2 || (tile[0]==2 && id==6 && tile[2]==4));
+      if(id!=4) result.at(tile[0]).push_back(id);
+    }
+  }
+  index.close();
+  lines.close();
+  for(auto suffix:{".tiles",".fill",".tileindex",".fillorder"}) std::remove((path+suffix).c_str());
+  return result;
+}
+
 static void writeScene(const char *base,bool parallel) {
   DirectSections sections(base,0,0,1,parallel);
   // Reversed segments, equal rounded endpoints, distinct colors, signed zero,
@@ -82,6 +121,36 @@ static void checkIndependentRounding() {
 }
 
 int main() {
+  auto order = visibleOrder("ordered",true);
+  assert(order == visibleOrder("filtered",false));
+  assert(order[0] == std::vector<unsigned>({1,3,2,5,6}));
+  assert(order[1] == order[0]);
+  assert(order[2] == std::vector<unsigned>({1,2,3,2,5,6,6}));
+  {
+    DirectSections scene("runs",0,0,1,false);
+    for(int i=0;i<132;i++){
+      if(i==130)scene.instance(8);
+      double p[]={double(i),1,2,3,4,5};
+      scene.triangle(p,0x123456);
+    }
+    scene.finish(0,0,1);
+    std::ifstream data("runs.fill",std::ios::binary);
+    int count=0;
+    data.read(reinterpret_cast<char*>(&count),4);
+    assert(count==396);
+    for(int i=0;i<132;i++){
+      float x;
+      data.read(reinterpret_cast<char*>(&x),4);
+      assert(data && x==float(i));
+      data.seekg(32,std::ios::cur);
+    }
+    std::ifstream order("runs.fillorder",std::ios::binary);
+    for(int vertices:{384,6,0,6}){
+      int32_t command[7];
+      order.read(reinterpret_cast<char*>(command),sizeof command);
+      assert(order && command[2]==vertices && command[0]==(vertices ? -1 : 8));
+    }
+  }
   checkIndependentRounding();
   checkColors();
   // A regular file cannot be used as a directory. Fail before processing

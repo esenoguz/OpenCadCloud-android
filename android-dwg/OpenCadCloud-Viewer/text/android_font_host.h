@@ -4,8 +4,37 @@
 #include <algorithm>
 #include <stdexcept>
 #include "engine_host.h"
+#include "text/outline_cache.h"
+#include <unordered_map>
 namespace {
 class AndroidHost final : public CadEngineHost {
+ OutlineCache outlines;
+ bool cacheEnabled = false;
+ bool readOutlines = false;
+ std::unordered_map<std::string, std::string> fontFiles;
+
+ // The outer cache is bound to verified DWG and glyph bytes. Distinguish
+ // handle-based overrides, the registered style and exact placement inputs.
+ std::string outlineKey(const std::string& text, const std::string& style, const char* encoding,
+                        bool unicode, const char* handle, double wrap, double height) const {
+  std::string key;
+  auto field = [&](const std::string& value) {
+   const uint64_t size = value.size();
+   key.append(reinterpret_cast<const char*>(&size), sizeof(size));
+   key.append(value);
+  };
+  field(text);
+  field(style);
+  field(encoding);
+  field(handle);
+  const auto registered = fontFiles.find(style);
+  key.push_back(registered != fontFiles.end());
+  if (registered != fontFiles.end()) field(registered->second);
+  key.push_back(unicode);
+  key.append(reinterpret_cast<const char*>(&wrap), sizeof(wrap));
+  key.append(reinterpret_cast<const char*>(&height), sizeof(height));
+  return key;
+ }
  JNIEnv* env;
  jclass textClass=nullptr;
  jmethodID decodeMethod=nullptr,registerMethod=nullptr,clipMethod=nullptr,outlineMethod=nullptr;
@@ -16,6 +45,13 @@ class AndroidHost final : public CadEngineHost {
   env->DeleteLocalRef(bytes);env->DeleteLocalRef(codepage);env->DeleteLocalRef(id);return result;
  }
  public:
+ unsigned outlineHits = 0;
+ void openOutlines(const char* input, const char* output, bool read) {
+  cacheEnabled = true;
+  readOutlines = read;
+  outlines.open(input, output);
+ }
+ void finishOutlines() { outlines.finish(); }
  explicit AndroidHost(JNIEnv* e):env(e){
   auto local=env->FindClass("com/opencadcloud/bench/NativeText");
   if(local){textClass=(jclass)env->NewGlobalRef(local);env->DeleteLocalRef(local);}
@@ -41,6 +77,7 @@ class AndroidHost final : public CadEngineHost {
   auto n=decode(name,"UTF-8",true,""),f=decode(filename,"UTF-8",true,"");
   env->CallStaticVoidMethod(textClass,registerMethod,n,f);env->DeleteLocalRef(n);env->DeleteLocalRef(f);
   if(env->ExceptionCheck()){env->ExceptionClear();throw std::runtime_error("Android CAD font registration failed");}
+  if (cacheEnabled) fontFiles[name] = filename;
  }
  std::vector<double> clip(const std::string& handle) override {
   auto str=env->NewStringUTF(handle.c_str());
@@ -50,11 +87,27 @@ class AndroidHost final : public CadEngineHost {
  }
  std::vector<float> outline(const std::string& text,const std::string& style,const char* encoding,
    bool unicode,const char* handle,double wrap,double height) override {
+  std::string key;
+  if (cacheEnabled) {
+   key = outlineKey(text, style, encoding, unicode, handle, wrap, height);
+   std::vector<float> cached;
+   if (readOutlines && outlines.lookup(key, cached)) {
+    ++outlineHits;
+    return cached;
+   }
+  }
   auto str=decode(text,encoding,unicode,handle),font=decode(style,encoding,unicode,"");
   auto data=(jfloatArray)env->CallStaticObjectMethod(textClass,outlineMethod,str,wrap,font,height);
   env->DeleteLocalRef(font);env->DeleteLocalRef(str);
   if(env->ExceptionCheck()){env->ExceptionClear();if(data)env->DeleteLocalRef(data);throw std::runtime_error("Android text outline failed");}
-  std::vector<float> result;if(data){result.resize(env->GetArrayLength(data));env->GetFloatArrayRegion(data,0,result.size(),result.data());env->DeleteLocalRef(data);}return result;
+  std::vector<float> result;
+  if (data) {
+   result.resize(env->GetArrayLength(data));
+   env->GetFloatArrayRegion(data, 0, result.size(), result.data());
+   env->DeleteLocalRef(data);
+   if (cacheEnabled && !env->ExceptionCheck()) outlines.remember(key, result);
+  }
+  return result;
  }
 };
 }

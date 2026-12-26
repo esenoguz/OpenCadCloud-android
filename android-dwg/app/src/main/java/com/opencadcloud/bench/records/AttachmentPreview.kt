@@ -4,7 +4,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +33,7 @@ internal fun AttachmentPreview(
     onRemove: ((String) -> Unit)? = null,
     previews: List<Pair<String, String>>? = null,
     onView: ((String) -> Unit)? = null,
+    downloads: Map<String, () -> Unit> = emptyMap(),
 ) {
     val context = LocalContext.current
     var viewing by remember(uris) { mutableStateOf<String?>(null) }
@@ -71,143 +72,113 @@ internal fun AttachmentPreview(
     val lastPage = ((images.size - 1) / 3).coerceAtLeast(0)
     val current = page.coerceIn(0, lastPage)
     LaunchedEffect(lastPage) { page = page.coerceAtMost(lastPage) }
-    Column(Modifier.fillMaxWidth().padding(top = 20.dp)) {
-        if (images.isNotEmpty()) {
-            Row(
-                Modifier.widthIn(max = 660.dp).fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                repeat(3) { slot ->
-                    val entry = images.getOrNull(current * 3 + slot)
-                    if (entry == null) Spacer(Modifier.weight(1f))
-                    else
-                        key(slot, entry.second) {
-                            Column(Modifier.weight(1f)) {
-                                val bitmap by
-                                    produceState<Bitmap?>(null, entry.second) {
-                                        value =
-                                            withContext(Dispatchers.IO) {
-                                                runCatching {
-                                                        readPhoto(context, entry.second, 512)
-                                                    }
-                                                    .getOrNull()
-                                            }
-                                    }
-                                Box(
-                                    Modifier.fillMaxWidth()
-                                        .aspectRatio(1.18f)
-                                        .clickable {
-                                            when {
-                                                onEdit != null -> onEdit(entry.second)
-                                                onView != null -> onView(entry.second)
-                                                else -> viewing = entry.second
-                                            }
-                                        }
-                                        .border(
-                                            1.dp,
-                                            MaterialTheme.colorScheme.outlineVariant,
-                                            RoundedCornerShape(12.dp),
-                                        )
-                                        .padding(3.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    bitmap?.let {
-                                        Image(
-                                            it.asImageBitmap(),
-                                            entry.first,
-                                            Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop,
-                                        )
-                                    } ?: Glyph("photo")
-                                    if (onEdit != null) {
-                                        Box(
-                                            Modifier.align(Alignment.TopEnd)
-                                                .padding(6.dp)
-                                                .background(
-                                                    androidx.compose.ui.graphics.Color.Black.copy(
-                                                        alpha = .58f
-                                                    ),
-                                                    RoundedCornerShape(10.dp),
-                                                )
-                                                .padding(6.dp)
-                                        ) {
-                                            Glyph("edit", androidx.compose.ui.graphics.Color.White)
-                                        }
-                                    }
+    val visible = images.drop(current * 3).take(3)
+    val documents = if (photos == null) emptyList() else entries.filterNot { it in images }
+    val cards = visible + documents
+    if (cards.isEmpty()) return
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        val columns = if (maxWidth >= 620.dp) 2 else 1
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            cards.chunked(columns).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    row.forEach { entry ->
+                        val (name, uri) = entry
+                        val photo = entry in visible
+                        val action: (() -> Unit)? = if (photo) {
+                            {
+                                when {
+                                    onEdit != null -> onEdit(uri)
+                                    onView != null -> onView(uri)
+                                    else -> viewing = uri
                                 }
-                                if (onRemove != null)
-                                    TextButton(
-                                        onClick = { onRemove(entry.second) },
-                                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                                    ) {
-                                        Glyph("close")
-                                        Text(ui("Kaldır"), fontSize = 10.sp)
-                                    }
-                                Text(
-                                    entry.first,
-                                    fontSize = 10.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(top = 4.dp),
-                                )
                             }
-                        }
+                        } else downloads[uri]
+                        AttachmentCard(
+                            name, Modifier.weight(1f), if (photo) uri else null,
+                            action, editing = photo && onEdit != null,
+                            remove = onRemove?.let { callback -> { callback(uri) } },
+                        )
+                    }
+                    if (row.size < columns) Spacer(Modifier.weight(1f))
                 }
             }
-            if (images.size > 3)
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    TextButton(onClick = { page = current - 1 }, enabled = current > 0) {
-                        Text("‹", fontSize = 22.sp)
-                        Text(ui(" Önceki"), fontSize = 11.sp)
-                    }
-                    Text("${current+1} / ${lastPage+1}", fontSize = 11.sp)
-                    TextButton(onClick = { page = current + 1 }, enabled = current < lastPage) {
-                        Text(ui("Sonraki"), fontSize = 11.sp)
-                        Text("›", fontSize = 22.sp)
-                    }
+            if (images.size > 3) {
+                Row(Modifier.fillMaxWidth(), Arrangement.Center, Alignment.CenterVertically) {
+                    TextButton({ page = current - 1 }, enabled = current > 0) { Text(ui(" Önceki")) }
+                    Text("${current + 1} / ${lastPage + 1}")
+                    TextButton({ page = current + 1 }, enabled = current < lastPage) { Text(ui("Sonraki")) }
                 }
+            }
         }
-        if (photos != null)
-            entries
-                .filter { it !in images }
-                .forEach { entry ->
-                    Surface(
-                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                    ) {
-                        Row(
-                            Modifier.padding(start = 16.dp, end = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Glyph("file")
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                entry.first,
-                                modifier = Modifier.weight(1f),
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (onRemove != null)
-                                IconButton(onClick = { onRemove(entry.second) }) {
-                                    Box(
-                                        Modifier.semantics {
-                                            contentDescription = ui("{{p0}} kaldır", entry.first)
-                                        }
-                                    ) {
-                                        Glyph("close")
-                                    }
-                                }
-                        }
-                    }
+    }
+}
+
+internal fun attachmentTitle(name: String): String {
+    val number = name.removePrefix("Foto-").removeSuffix(".jpg")
+    if (name.startsWith("Foto-") && name.endsWith(".jpg") &&
+        number.length >= 12 && number.all { it.isDigit() }
+    ) return "Foto · " + number.takeLast(6)
+    return name
+}
+
+@Composable
+internal fun AttachmentCard(
+    name: String,
+    modifier: Modifier = Modifier,
+    photo: String? = null,
+    open: (() -> Unit)? = null,
+    editing: Boolean = false,
+    remove: (() -> Unit)? = null,
+    showType: Boolean = true,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(modifier, shape = RoundedCornerShape(16.dp), color = colors.surfaceVariant) {
+        val action = if (open == null) Modifier else Modifier.clickable(onClick = open)
+        Row(
+            Modifier.fillMaxWidth().then(action).padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                Modifier.size(80.dp, 64.dp).clip(RoundedCornerShape(10.dp))
+                    .background(colors.primary.copy(alpha = .09f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (photo == null) Glyph("file", colors.primary)
+                else AttachmentImage(photo, name, 512)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    if (photo == null) name else attachmentTitle(name),
+                    fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                val type = name.substringAfterLast('.', "").takeIf { it.length in 1..8 }
+                if (showType) Text(type?.uppercase(java.util.Locale.ROOT) ?: ui("Dosya"),
+                    fontSize = 12.sp, color = colors.onSurfaceVariant)
+            }
+            if (editing) Glyph("edit", colors.primary)
+            else if (open != null && photo == null) Glyph("download", colors.primary)
+            if (remove != null) {
+                IconButton(remove, Modifier.semantics { contentDescription = ui("{{p0}} kaldır", name) }) {
+                    Glyph("close")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AttachmentImage(path: String, description: String, limit: Int) {
+    val context = LocalContext.current
+    key(path, limit) {
+        val bitmap by produceState<Bitmap?>(null) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { readPhoto(context, path, limit) }.getOrNull()
+            }
+        }
+        val image = bitmap
+        if (image == null) Glyph("photo", MaterialTheme.colorScheme.primary)
+        else Image(image.asImageBitmap(), description, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
     }
 }

@@ -5,15 +5,62 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.hypot
 
-data class SnapHit(val point: MeasurePoint, val kind: Int, val z: Double? = null)
+data class SnapHit(
+    val point: MeasurePoint, val kind: Int, val z: Double? = null,
+    internal val layerVersion: Long? = null,
+)
+
+internal object SnapGridValidation {
+    private val native by lazy {
+        try {
+            System.loadLibrary("cgretained")
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+    }
+
+    private external fun checkMapped(ids: java.nio.IntBuffer, count: Int): Boolean
+
+    fun valid(ids: java.nio.IntBuffer): Boolean {
+        val count = ids.limit()
+        // Grid IDs were written by DataOutputStream. Keep the JVM path for
+        // tests, non-mapped data and buffers with another byte order.
+        if (ids.isDirect && ids.order() == ByteOrder.BIG_ENDIAN && native)
+            return checkMapped(ids, count)
+        val seen = java.util.BitSet(count)
+        for (index in 0 until count) {
+            val id = ids[index]
+            if (id !in 0 until count || seen.get(id)) return false
+            seen.set(id)
+        }
+        return true
+    }
+}
 
 /** Sorted native entity features, not artificial arc tessellation vertices. */
-class SnapIndex private constructor(private val data: ByteBuffer, private val stride: Int, packed: ByteBuffer?) {
+class SnapIndex private constructor(
+    private val data: ByteBuffer, private val stride: Int, packed: ByteBuffer?,
+    private val materialPoints: Boolean = false,
+) {
     constructor(data: ByteBuffer, stride: Int = 12) : this(data, stride, null)
 
     internal val gridHit: Boolean
+    private var curves: CurveSnaps? = null
     private var segments: SegmentSpatialIndex? = null
     private var current: RenderScene? = null
+    private val layerVersion get() = current?.gpuLayers?.version
+
+    // XYZ3 stores (material + 1) above the three feature bits. A zero prefix
+    // is independent of the palette. Older files store the full kind directly.
+    private fun pointKind(offset: Int): Int {
+        val packed = data.getInt(offset + 8)
+        if (!materialPoints) return packed
+        val material = packed ushr 3
+        if (material != 0 && current?.gpuLayers?.visible(material - 1) == false) return -1
+        return packed and 7
+    }
+
     var geometry: RenderScene?
         get() = current
         set(value) {
@@ -38,7 +85,7 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
     }
 
     internal fun writeTree(out: java.io.DataOutputStream): Boolean {
-        val bytes = 24L + 4L * (offsets.size + order.size)
+        val bytes = 24L + 4L * (offsets.size + count)
         if (bytes > SegmentSpatialIndex.MAX_BYTES) return false
         out.writeInt(GRID_MAGIC)
         out.writeInt(count)
@@ -48,21 +95,22 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
         out.writeFloat(height)
         val scratch = ByteBuffer.allocate(64 * 1024)
         val ints = scratch.asIntBuffer()
-        for (array in arrayOf(offsets, order)) {
-            var first = 0
-            while (first < array.size) {
-                val n = minOf(ints.capacity(), array.size - first)
+        for (source in arrayOf(java.nio.IntBuffer.wrap(offsets), order.duplicate())) {
+            while (source.hasRemaining()) {
+                val n = minOf(ints.capacity(), source.remaining())
+                val end = source.limit()
+                source.limit(source.position() + n)
                 ints.clear()
-                ints.put(array, first, n)
+                ints.put(source)
+                source.limit(end)
                 out.write(scratch.array(), 0, n * 4)
-                first += n
             }
         }
         return segments?.write(out, SegmentSpatialIndex.MAX_BYTES - bytes) == true
     }
 
     private fun restoreGrid(input: ByteBuffer): Boolean {
-        val bytes = 24L + 4L * (offsets.size + order.size)
+        val bytes = 24L + 4L * (offsets.size + count)
         if (input.remaining() < bytes || input.int != GRID_MAGIC || input.int != count) return false
         val x = input.float
         val y = input.float
@@ -70,15 +118,20 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
         val h = input.float
         if (!x.isFinite() || !y.isFinite() || !w.isFinite() || !h.isFinite() || w <= 0 || h <= 0)
             return false
-        input.asIntBuffer().get(offsets).get(order)
+        val values = input.asIntBuffer()
+        values.get(offsets)
+        val regionOrder = values.slice()
+        regionOrder.limit(count)
         if (offsets.first() != 0 || offsets.last() != count ||
             (1 until offsets.size).any { offsets[it] < offsets[it - 1] }) return false
-        val seen = java.util.BitSet(count)
-        for (i in order) {
-            if (i !in 0 until count || seen.get(i)) return false
-            seen.set(i)
+        if (!SnapGridValidation.valid(regionOrder)) return false
+        // Keep only the cell table on heap. The verified, read-only BVH mapping
+        // supplies the requested region's point IDs without a second full copy.
+        order = if (input.isReadOnly) regionOrder else java.nio.IntBuffer.allocate(count).also {
+            it.put(regionOrder)
+            it.flip()
         }
-        input.position(input.position() + (offsets.size + order.size) * 4)
+        input.position(input.position() + (offsets.size + count) * 4)
         minX = x
         minY = y
         width = w
@@ -89,7 +142,8 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
     private val count = data.limit() / stride
     private val grid = 128
     private val offsets = IntArray(grid * grid + 1)
-    private val order = IntArray(count)
+    private lateinit var order: java.nio.IntBuffer
+    internal val mappedOrder get() = order.isDirect && order.isReadOnly
     private var minX = Float.POSITIVE_INFINITY
     private var minY = Float.POSITIVE_INFINITY
     private var width = 1f
@@ -102,6 +156,7 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
     init {
         gridHit = packed != null && restoreGrid(packed)
         if (!gridHit) {
+            order = java.nio.IntBuffer.allocate(count)
             offsets.fill(0)
             buildGrid()
         }
@@ -137,7 +192,7 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
             val cell =
                 cellY(data.getFloat(i * stride + 4).toDouble()) * grid +
                     cellX(data.getFloat(i * stride).toDouble())
-            order[cursor[cell]++] = i
+            order.put(cursor[cell]++, i)
         }
     }
 
@@ -150,18 +205,28 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
         if (count == 0) return null
         var best = radius * radius
         var selected = -1
+        var selectedKind = -1
+        var ambiguousHeight = false
         for (y in cellY(p.y - radius)..cellY(p.y + radius)) for (x in
             cellX(p.x - radius)..cellX(p.x + radius)) {
             val cell = y * grid + x
             for (j in offsets[cell] until offsets[cell + 1]) {
                 val i = order[j]
-                if (!options.accepts(data.getInt(i * stride + 8))) continue
+                val kind = pointKind(i * stride)
+                if (!options.accepts(kind)) continue
                 val dx = data.getFloat(i * stride) - p.x
                 val dy = data.getFloat(i * stride + 4) - p.y
                 val distance = dx * dx + dy * dy
+                if (stride == 20 && selected >= 0 && distance == best &&
+                    data.getFloat(i * stride) == data.getFloat(selected * stride) &&
+                    data.getFloat(i * stride + 4) == data.getFloat(selected * stride + 4) &&
+                    data.getDouble(i * stride + 12) != data.getDouble(selected * stride + 12)
+                ) ambiguousHeight = true
                 if (distance < best || (distance == best && i > selected)) {
+                    if (distance < best) ambiguousHeight = false
                     best = distance
                     selected = i
+                    selectedKind = kind
                 }
             }
         }
@@ -172,8 +237,10 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
                     data.getFloat(selected * stride).toDouble(),
                     data.getFloat(selected * stride + 4).toDouble(),
                 ),
-                data.getInt(selected * stride + 8),
-                if (stride == 20) data.getDouble(selected * stride + 12).takeIf { it.isFinite() } else null,
+                selectedKind,
+                if (stride == 20 && !ambiguousHeight)
+                    data.getDouble(selected * stride + 12).takeIf { it.isFinite() } else null,
+                layerVersion,
             )
     }
 
@@ -189,7 +256,8 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
         val crossing = if (intersections) intersection(p, radius) else null
         if (crossing != null) return crossing
         return held?.takeIf {
-            ((it.kind == 4 && intersections) || (it.kind == 0 && endpoints)) &&
+            it.layerVersion == layerVersion &&
+                ((it.kind == 4 && intersections) || (it.kind == 0 && endpoints)) &&
                 hypot(it.point.x - p.x, it.point.y - p.y) <= radius * 1.15
         } ?: if (endpoints) nearest(p, radius) else null
     }
@@ -208,12 +276,14 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
         fun modelSegments(): List<DoubleArray> =
             modelCandidates ?: localSegments(p, radius, true).also { modelCandidates = it }
         if (SnapMode.INTERSECTION in options || SnapMode.APPARENT_INTERSECTION in options)
-            intersection(p, radius)?.let {
+            intersection(p, radius, options)?.let {
                 return it
             }
         nearest(p, radius, options)?.let {
             return it
         }
+        val curve = curves?.pick(p, radius, options, anchor, current?.gpuLayers)
+        if (curve != null && curve.kind != 5) return curve
         var parallelHit: SnapHit? = null
         var parallelDistance = radius * radius
         if (anchor != null && (SnapMode.PERPENDICULAR in options || SnapMode.PARALLEL in options)) {
@@ -228,17 +298,17 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
                 val dy = segment[3] - segment[1]
                 val length = dx * dx + dy * dy
                 if (length <= 1e-24) continue
-                fun offer(q: MeasurePoint, kind: Int) {
+                fun offer(q: MeasurePoint, fraction: Double) {
                     val distance = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)
                     if (distance < best && hypot(q.x - anchor.x, q.y - anchor.y) > 1e-12) {
                         best = distance
-                        hit = SnapHit(q, kind)
+                        hit = SnapHit(q, 8, segmentHeight(segment, fraction), layerVersion)
                     }
                 }
                 if (SnapMode.PERPENDICULAR in options) {
                     val t = ((anchor.x - segment[0]) * dx + (anchor.y - segment[1]) * dy) / length
                     if (t in 0.0..1.0)
-                        offer(MeasurePoint(segment[0] + t * dx, segment[1] + t * dy), 8)
+                        offer(MeasurePoint(segment[0] + t * dx, segment[1] + t * dy), t)
                 }
                 if (SnapMode.PARALLEL in options) {
                     val t = ((p.x - anchor.x) * dx + (p.y - anchor.y) * dy) / length
@@ -248,7 +318,7 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
                         distance < parallelDistance && hypot(q.x - anchor.x, q.y - anchor.y) > 1e-12
                     ) {
                         parallelDistance = distance
-                        parallelHit = SnapHit(q, 9)
+                        parallelHit = SnapHit(q, 9, layerVersion = layerVersion)
                     }
                 }
             }
@@ -256,17 +326,21 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
                 return it
             }
         }
-        if (SnapMode.NEAREST in options)
-            nearestGeometry(p, radius, modelSegments())?.let {
-                return it
-            }
+        if (SnapMode.NEAREST in options) {
+            val line = nearestGeometry(p, radius, modelSegments())
+            if (curve != null && (line == null ||
+                    hypot(curve.point.x - p.x, curve.point.y - p.y) <=
+                    hypot(line.point.x - p.x, line.point.y - p.y) + radius * .001)) return curve
+            if (line != null) return line
+        }
         // A projected parallel guide is not a point on the drawing. Never let it
         // hide an actual segment or a valid perpendicular foot in the aperture.
         parallelHit?.let {
             return it
         }
         return held?.takeIf {
-            options.accepts(it.kind) && hypot(it.point.x - p.x, it.point.y - p.y) <= radius * 1.15
+            it.layerVersion == layerVersion && options.accepts(it.kind) &&
+                hypot(it.point.x - p.x, it.point.y - p.y) <= radius * 1.15
         }
     }
 
@@ -282,7 +356,7 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
         return nearestGeometry(p, radius, localSegments(p, radius, true))
     }
 
-    private fun nearestGeometry(
+    internal fun nearestGeometry(
         p: MeasurePoint,
         radius: Double,
         candidates: List<DoubleArray>,
@@ -300,14 +374,68 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
             val d = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)
             if (d < best) {
                 best = d
-                hit = SnapHit(q, 5)
+                hit = SnapHit(q, 5, segmentHeight(s, t), layerVersion)
+            } else if (d == best && hit?.point == q && hit.z != null && hit.z != segmentHeight(s, t)) {
+                hit = hit.copy(z = null)
             }
         }
         return hit
     }
 
-    private fun intersection(p: MeasurePoint, r: Double): SnapHit? {
-        val segments = localSegments(p, r)
+    private fun intersection(p: MeasurePoint, r: Double, options: SnapOptions? = null): SnapHit? {
+        val local = localSegments(p, r)
+        val initial = crossing(p, r, local, options)
+        // A truncated list of parallel lines may hide the first transverse edge.
+        if (initial != null || local.size < 96) return initial
+        val wider = segments?.query(p, r, limit = 256) ?: return null
+        return crossing(p, r, wider, options)
+    }
+
+    private fun endpointHeight(x: Double, y: Double): Double? {
+        if (stride != 20 || count == 0) return null
+        val tolerance = 4.0 * maxOf(Math.ulp(x.toFloat()), Math.ulp(y.toFloat()), 1e-10f)
+        var height: Double? = null
+        // Rendering stores XY as floats. If several 3D endpoints collapse into
+        // the same precision window, their order cannot identify the segment.
+        for (row in cellY(y - tolerance)..cellY(y + tolerance)) {
+            for (column in cellX(x - tolerance)..cellX(x + tolerance)) {
+                val cell = row * grid + column
+                for (j in offsets[cell] until offsets[cell + 1]) {
+                    val offset = order[j] * stride
+                    if (pointKind(offset) != 0) continue
+                    val dx = data.getFloat(offset) - x
+                    val dy = data.getFloat(offset + 4) - y
+                    if (dx * dx + dy * dy > tolerance * tolerance) continue
+                    val value = data.getDouble(offset + 12)
+                    if (!value.isFinite() || (height != null && height != value)) return null
+                    height = value
+                }
+            }
+        }
+        return height
+    }
+
+    private fun segmentHeight(segment: DoubleArray, fraction: Double): Double? {
+        val start = endpointHeight(segment[0], segment[1]) ?: return null
+        val end = endpointHeight(segment[2], segment[3]) ?: return null
+        return (start + fraction * (end - start)).takeIf { it.isFinite() }
+    }
+
+    internal fun crossing(
+        p: MeasurePoint, r: Double, segments: List<DoubleArray>, options: SnapOptions?,
+    ): SnapHit? {
+        val apparent = options == null || SnapMode.APPARENT_INTERSECTION in options
+        val real = options != null && SnapMode.INTERSECTION in options
+        val heights = arrayOfNulls<Pair<Double, Double>>(segments.size)
+        fun elevation(index: Int, fraction: Double): Double? {
+            val s = segments[index]
+            val ends = heights[index] ?: run {
+                val start = endpointHeight(s[0], s[1]) ?: Double.NaN
+                val end = endpointHeight(s[2], s[3]) ?: Double.NaN
+                (start to end).also { heights[index] = it }
+            }
+            return (ends.first + (ends.second - ends.first) * fraction).takeIf { it.isFinite() }
+        }
         var best = r * r
         var hit: SnapHit? = null
         for (i in segments.indices) for (j in i + 1 until segments.size) {
@@ -329,8 +457,14 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
             val y = a[1] + t * dy
             val d = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y)
             if (d < best) {
+                val za = if (real) elevation(i, t) else null
+                val zb = if (real) elevation(j, u) else null
+                val z = if (za != null && zb != null && kotlin.math.abs(za - zb) <= 1e-8)
+                    (za + zb) * .5 else null
+                if (z == null && !apparent) continue
                 best = d
-                hit = SnapHit(MeasurePoint(x, y), 4)
+                val kind = if (z != null || options == null) 4 else 11
+                hit = SnapHit(MeasurePoint(x, y), kind, z, layerVersion)
             }
         }
         return hit
@@ -375,7 +509,31 @@ class SnapIndex private constructor(private val data: ByteBuffer, private val st
                     if (f.length() == 0L) return SnapIndex(ByteBuffer.allocate(0), 12, packed)
                     require(f.length() <= 48000000)
                     val bytes = f.channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, f.length())
-                    val xyz = bytes.limit() >= 4 && bytes.getInt(0) == 0x58595a31 // XYZ1
+                    val magic = if (bytes.limit() >= 4) bytes.getInt(0) else 0
+                    val materials = magic == 0x58595a33 // XYZ3
+                    if (magic == 0x58595a32 || materials) { // XYZ2 or XYZ3
+                        require(bytes.limit() >= 12)
+                        bytes.order(ByteOrder.LITTLE_ENDIAN)
+                        val points = bytes.getInt(4)
+                        val curves = bytes.getInt(8)
+                        val curveBytes = if (materials) 92L else 88L
+                        require(points >= 0 && curves >= 0 &&
+                            12L + points * 20L + curves * curveBytes == bytes.limit().toLong())
+                        val end = 12 + points * 20
+                        bytes.position(12)
+                        val xyz = bytes.slice().order(ByteOrder.LITTLE_ENDIAN)
+                        xyz.limit(points * 20)
+                        bytes.position(end)
+                        return SnapIndex(xyz, 20, packed, materials).also {
+                            if (curves > 0) {
+                                val ellipses = bytes.slice().order(ByteOrder.LITTLE_ENDIAN)
+                                ellipses.limit(curves * 88)
+                                bytes.position(end + curves * 88)
+                                it.curves = CurveSnaps(ellipses, if (materials) bytes.asIntBuffer() else null)
+                            }
+                        }
+                    }
+                    val xyz = magic == 0x58595a31 // XYZ1
                     val stride = if (xyz) 20 else 12
                     if (xyz) bytes.position(4)
                     require(bytes.remaining() % stride == 0)

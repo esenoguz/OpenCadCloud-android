@@ -20,9 +20,16 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal data class CloudDestination(val project: String, val folder: String = "root")
+internal data class CloudDestination(
+    val project: String,
+    val folder: String = "root",
+    val owner: String? = null,
+    val newName: String? = null,
+    val approved: CloudDrawing? = null,
+)
 
 /** Destination navigation is independent of the cloud browser. */
 @Composable
@@ -46,6 +53,10 @@ internal fun CloudDestinationPicker(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    val parent = path.lastOrNull()?.id ?: "root"
+    var checking by remember(client, project, parent, filename) { mutableStateOf(false) }
+    var existing by remember(client, project, parent, filename) { mutableStateOf<CloudDrawing?>(null) }
     LaunchedEffect(client, project, retry) {
         loading = true
         error = null
@@ -72,6 +83,16 @@ internal fun CloudDestinationPicker(
         }
         loading = false
     }
+    val destination = project?.let { CloudDestination(it.id, parent, client?.accountId) }
+    if (existing != null && destination != null) {
+        RevisionDialog(
+            filename, existing, linked = false, working = false, error = "",
+            onDismiss = onDismiss,
+            onApprove = { onSelect(destination.copy(approved = existing)) },
+            onRename = { onSelect(destination.copy(newName = it)) },
+        )
+        return
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         modifier = Modifier.widthIn(max = LocalAppLayout.current.dialogWidth).fillMaxWidth(0.94f),
@@ -80,7 +101,10 @@ internal fun CloudDestinationPicker(
         shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
         title = {
             Column {
-                Text(ui("Buluta kaydet"), style = MaterialTheme.typography.titleLarge)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(ui("Buluta kaydet"), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    if (offline) OfflineBadge()
+                }
                 Text(
                     filename,
                     style = MaterialTheme.typography.bodySmall,
@@ -94,7 +118,7 @@ internal fun CloudDestinationPicker(
                 Box {
                     OutlinedButton(
                         onClick = { expanded = true },
-                        enabled = projects.isNotEmpty(),
+                        enabled = projects.isNotEmpty() && !checking,
                         contentPadding = PaddingValues(horizontal = selectorInset, vertical = 8.dp),
                         modifier =
                             Modifier.fillMaxWidth().onSizeChanged {
@@ -167,7 +191,7 @@ internal fun CloudDestinationPicker(
                         }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { path = emptyList() }) { Text(ui("Ana dizin")) }
+                    TextButton(enabled = !checking, onClick = { path = emptyList() }) { Text(ui("Ana dizin")) }
                     if (path.isNotEmpty()) {
                         Text(" / ")
                         Text(
@@ -176,11 +200,10 @@ internal fun CloudDestinationPicker(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        TextButton(onClick = { path = path.dropLast(1) }) { Text(ui("Üst klasör")) }
+                        TextButton(enabled = !checking, onClick = { path = path.dropLast(1) }) { Text(ui("Üst klasör")) }
                     }
                 }
                 HorizontalDivider()
-                val parent = path.lastOrNull()?.id ?: "root"
                 val children =
                     folders
                         .filter {
@@ -190,14 +213,14 @@ internal fun CloudDestinationPicker(
                         }
                         .sortedBy { it.name.lowercase() }
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
-                    if (loading)
+                    if (loading || checking)
                         item {
                             LinearProgressIndicator(
                                 Modifier.fillMaxWidth().padding(vertical = 16.dp)
                             )
                         }
                     else if (offline)
-                        item { Text(ui("Çevrimdışı") + " · " + ui("Senkronizasyon bekleniyor")) }
+                        item { Text(ui("Senkronizasyon bekleniyor")) }
                     else if (error != null)
                         item {
                             Column {
@@ -233,10 +256,29 @@ internal fun CloudDestinationPicker(
         dismissButton = { TextButton(onClick = onDismiss) { Text(ui("Vazgeç")) } },
         confirmButton = {
             Button(
-                enabled = !loading && error == null && project != null,
+                enabled = !loading && !checking && error == null && destination != null,
                 onClick = {
-                    project?.let {
-                        onSelect(CloudDestination(it.id, path.lastOrNull()?.id ?: "root"))
+                    if (destination != null && client != null) {
+                        if (offline) onSelect(destination)
+                        else scope.launch {
+                            checking = true
+                            try {
+                                val files = withContext(Dispatchers.IO) {
+                                    client.drawings(destination.project, destination.folder)
+                                }
+                                existing = matchingDrawing(files, filename)
+                                if (existing == null) onSelect(destination)
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (_: java.io.IOException) {
+                                // Still queue a creation. The server rejects a collision with 409.
+                                onSelect(destination)
+                            } catch (problem: Exception) {
+                                error = problem.message ?: ui("Klasörler alınamadı.")
+                            } finally {
+                                checking = false
+                            }
+                        }
                     }
                 },
             ) {

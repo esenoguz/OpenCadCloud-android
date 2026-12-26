@@ -23,27 +23,25 @@ internal fun rememberRecordAttachments(
     identity: String,
     page: String,
     draftKind: String,
-    draftFor: (String) -> MutableMap<String, String>,
+    recordDraft: MutableMap<String, String>,
     attachmentCount: Int,
     attachmentLimit: Int,
     onMessage: (String) -> Unit,
 ): RecordAttachmentActions {
     val context = androidx.compose.ui.platform.LocalContext.current
     val currentIdentity by rememberUpdatedState(identity)
-    val recordDraft = draftFor(draftKind)
     var attachmentMenu by remember { mutableStateOf(false) }
     var cameraOpen by remember { mutableStateOf(false) }
     var editPhoto by remember { mutableStateOf<String?>(null) }
     var attachmentIdentity by rememberSaveable { mutableStateOf("") }
     var attachmentKind by rememberSaveable { mutableStateOf("Issue") }
-    // A document picker can finish after a tab switch. Keep its original draft and verify the
-    // account and drawing before writing.
+    // A picker can finish after navigation. Only update the form that opened it.
     fun addAttachment(name: String, uri: String) {
-        if (attachmentIdentity != currentIdentity) {
+        if (attachmentIdentity != currentIdentity || attachmentKind != draftKind || page != "new") {
             onMessage(ui("Oturum veya çizim değişti. Eki yeniden seçin."))
             return
         }
-        val draft = draftFor(attachmentKind)
+        val draft = recordDraft
         draft["Ekler"] =
             listOfNotNull(draft["Ekler"]?.takeIf { it.isNotEmpty() }, name).joinToString("\n")
         draft["_attachmentUris"] =
@@ -123,7 +121,7 @@ internal fun rememberRecordAttachments(
                             null,
                         )
                         ?.use { c -> if (c.moveToFirst()) c.getString(0) else ui("Ek") } ?: ui("Ek")
-                addAttachment(name, uri.toString())
+                addAttachment(name.ifBlank { ui("Ek") }, uri.toString())
             }
         }
     if (attachmentMenu)

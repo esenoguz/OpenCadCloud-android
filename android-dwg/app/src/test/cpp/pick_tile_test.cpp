@@ -95,4 +95,24 @@ int main(){
  assert(collect(data,64,identity,rows,1,0,0,6,1e-12,false,heap,0)<0);
  float invalid=NAN;std::memcpy(data,&invalid,4);data[11]=255;
  assert(build(data,2,matrix,rows)<0);
+
+ // A full heap of closer hidden lines must not displace a visible candidate.
+ // Check both endpoints, including an out-of-range ID and an unsigned low byte.
+ uint8_t mask[0x181]{};
+ mask[0x180]=1;
+ const Visibility visibility{mask,sizeof(mask)};
+ constexpr int count=(limit+3)*2;
+ for(int i=0;i<count;++i){
+  auto v=data+i*12;
+  float xy[]={i%2 ? 1.f : -1.f, i>=count-2 ? .5f : 0.f};
+  std::memcpy(v,xy,8);
+  const int id=(i<limit*2 || i==limit*2+1) ? 0 : (i==limit*2+3 ? 0x181 : 0x180);
+  v[8]=uint8_t(id>>16);v[9]=uint8_t(id>>8);v[10]=uint8_t(id);v[11]=0x40;
+ }
+ assert(scan(data+limit*24,6,identity,0,0,1,false,rows,visibility)==1 && rows[0]==.25);
+ int chunks=build(data,count,identity,rows);
+ assert(chunks==4);
+ assert(collect(data,count,identity,rows,chunks,0,0,1,1e-12,false,heap,0,visibility)==1);
+ assert(heap[0].v[0]==.25 && heap[0].v[5]==0);
+ assert(collect(data,count,identity,rows,chunks,0,0,1,1e-12,false,heap,0)==limit);
 }

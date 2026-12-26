@@ -90,7 +90,9 @@ internal class VulkanScene(
     private var values = FloatArray(8192)
     private var used = 0
 
-    private fun matrix(a: Float, b: Float, c: Float, d: Float, x: Float, y: Float) {
+    private fun matrix(
+        a: Float, b: Float, c: Float, d: Float, x: Float, y: Float, screenMarker: Boolean = false,
+    ) {
         check(used + 8 <= 8 * 1024 * 1024) { "Prototype transform budget exceeded" }
         if (used + 8 > values.size) values = values.copyOf(values.size * 2)
         values[used++] = a
@@ -99,7 +101,7 @@ internal class VulkanScene(
         values[used++] = d
         values[used++] = x
         values[used++] = y
-        values[used++] = 0f
+        values[used++] = if (screenMarker) 1f else 0f
         values[used++] = 0f
     }
 
@@ -120,13 +122,14 @@ internal class VulkanScene(
         val full = FrameCoverage(-1e20f, -1e20f, 1e20f, 1e20f)
         val scale = kotlin.math.abs(scene.rootMatrix[0]).coerceAtLeast(1e-20f)
         val resolutions = floatArrayOf(256f, 2048f, 8192f)
-        fun packets(level: Int) = prepared.visible(full, resolutions[level] / scale).asSequence()
+        val upload = prepared.uploadPackets(full)
+        fun packets(level: Int) = upload(resolutions[level] / scale)
         val levels = if (!streaming && residentLevels == 0..2) {
-            resolutions.indices.map { packets(it).toList() }
+            resolutions.indices.map { packets(it) }
         } else {
             // The file interleaves detail levels. Slice only active tiles without heap copies.
             val active = residentLevels.associateWith { level ->
-                val all = packets(level).toList()
+                val all = packets(level)
                 // Preserve fill/image order. Keep one offscreen packet for native
                 // validation when the viewport is entirely outside the drawing.
                 val visible = if (coverage == null) all else all.filter {
@@ -189,6 +192,7 @@ internal class VulkanScene(
                                 data.getFloat(at + 12),
                                 data.getFloat(at + 16),
                                 data.getFloat(at + 20),
+                                p.screenMarker,
                             )
                         }
                 base = start + p.instanceOffset / 24
@@ -209,6 +213,9 @@ internal class VulkanScene(
                             )
                         }
             }
+            // A center outside the viewport can still leave part of a symbol
+            // visible. Keep the model bounds exact and clip that draw on GPU.
+            val bounds = if (p.screenMarker) full else p.bounds
             records
                 .putInt(source(p.data))
                 .putInt(p.first)
@@ -218,10 +225,10 @@ internal class VulkanScene(
                 .putInt(base)
                 .putInt(mode)
                 .putInt(if (mode == 2) p.instances else 1)
-                .putFloat(p.bounds.left)
-                .putFloat(p.bounds.bottom)
-                .putFloat(p.bounds.right)
-                .putFloat(p.bounds.top)
+                .putFloat(bounds.left)
+                .putFloat(bounds.bottom)
+                .putFloat(bounds.right)
+                .putFloat(bounds.top)
                 .putInt(level)
                 .putInt(if (mode == 2) p.instances else (p.palette?.size ?: 9) / 9)
                 .putInt(0)
@@ -247,38 +254,47 @@ internal class VulkanScene(
 }
 
 internal object VulkanNative {
+    external fun layers(handle: Long, palette: IntArray)
     init {
         System.loadLibrary("cgretained")
     }
 
-    external fun create(
-        surface: android.view.Surface,
+    external fun prepareDevice(): Long
+    external fun begin(device: Long, surface: android.view.Surface, records: ByteBuffer, budget: Long): Long
+    external fun upload(
+        handle: Long,
         buffers: Array<ByteBuffer>,
         sizes: IntArray,
-        records: ByteBuffer,
         models: ByteBuffer,
         pixels: Array<ByteBuffer>,
         images: IntArray,
-        budget: Long,
         streamId: Int,
+        mainLines: Int,
         cache: ByteArray?,
-    ): Long
+    ): Boolean
+
+    external fun completeLines(handle: Long, lines: ByteBuffer)
 
     external fun pipelineCache(handle: Long): ByteArray?
+    external fun detachTab(handle: Long, limit: Long): Long
+    external fun attachTab(handle: Long, surface: android.view.Surface, limit: Long): Boolean
     // -1 requires a smaller window, 0 reschedules, 1 is a hit, 2 completed a copy.
     external fun stream(handle: Long, vertices: ByteBuffer, sx: Float, sy: Float, x: Float, y: Float, trim: Boolean, residentOnly: Boolean = false): Int
 
     external fun motionDetail(handle: Long, frameMs: Float): Boolean
     external fun acquire(handle: Long): Int
+    external fun waitForSlot(handle: Long): Boolean
     external fun pickBatch(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray,
         rows: DoubleArray, x: Double, y: Double, radius: Double, guard: Double,
-        modelOnly: Boolean, state: DoubleArray, size: Int): Int
+        modelOnly: Boolean, state: DoubleArray, size: Int, visibility: ByteBuffer?): Int
     external fun pickChunk(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray,
-        x: Double, y: Double, max2: Double, modelOnly: Boolean, rows: DoubleArray): Int
+        x: Double, y: Double, max2: Double, modelOnly: Boolean, rows: DoubleArray,
+        visibility: ByteBuffer?): Int
     external fun pickTile(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray, rows: DoubleArray): Int
     // 0 retries, 1 submitted the requested level, 2 may contain simplified blocks.
     external fun draw(handle: Long, sx: Float, sy: Float, px: Float, py: Float, level: Int,
-        gridX: Float, gridY: Float, step: Float, radius: Float, ink: Int, moving: Boolean, hiddenSlot: Int): Int
+        gridX: Float, gridY: Float, step: Float, radius: Float, ink: Int, moving: Boolean, hiddenSlot: Int,
+        stageOnly: Boolean = false): Int
 
     external fun markup(handle: Long, data: ByteArray?, version: Long)
     external fun hasWeightedPreview(handle: Long): Boolean
@@ -288,6 +304,6 @@ internal object VulkanNative {
 
     external fun stats(handle: Long): String
 
-    external fun resize(handle: Long): Boolean
+    external fun resize(handle: Long, surface: android.view.Surface?): Boolean
     external fun destroy(handle: Long)
 }

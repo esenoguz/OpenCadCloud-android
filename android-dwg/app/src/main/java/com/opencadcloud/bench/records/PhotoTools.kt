@@ -31,10 +31,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal fun photoLabel(tr: String, en: String) = if (AppLanguage.code == "tr") tr else en
-
-internal fun photoFile(context: Context): File =
-    File.createTempFile("Foto-", ".jpg", File(context.filesDir, "attachments").apply { mkdirs() })
+internal fun photoFile(context: Context, temporary: Boolean = false): File {
+    val folder = if (temporary) context.cacheDir else File(context.filesDir, "attachments")
+    return File.createTempFile("Foto-", ".jpg", folder.apply { mkdirs() })
+}
 
 internal fun photoUri(context: Context, file: File) =
     FileProvider.getUriForFile(context, "${context.packageName}.files", file).toString()
@@ -79,6 +79,7 @@ internal fun PhotoViewer(
     close: () -> Unit,
     replace: ((String) -> Unit)? = null,
     remove: (() -> Unit)? = null,
+    temporary: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -101,7 +102,9 @@ internal fun PhotoViewer(
     Dialog({ if (!busy) close() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = Color(0xff10151c), contentColor = Color.White) {
             Column(
-                Modifier.fillMaxSize().safeDrawingPadding().padding(8.dp),
+                Modifier.fillMaxSize().safeDrawingPadding()
+                    .padding(top = if (LocalAppLayout.current.window == WindowLayout.Compact) 0.dp else 32.dp)
+                    .padding(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -112,7 +115,7 @@ internal fun PhotoViewer(
                     }
                     if (replace != null)
                         Text(
-                            photoLabel("Fotoğrafı düzenle", "Edit photo"),
+                            ui("Fotoğrafı düzenle"),
                             style = MaterialTheme.typography.titleSmall,
                         )
                     Spacer(Modifier.weight(1f))
@@ -148,7 +151,7 @@ internal fun PhotoViewer(
                                                     canvas!!.drawLine(a.x, a.y, b.x, b.y, paint)
                                                 }
                                             }
-                                            val file = photoFile(context)
+                                            val file = photoFile(context, temporary)
                                             try {
                                                 file.outputStream().use {
                                                     check(
@@ -159,7 +162,7 @@ internal fun PhotoViewer(
                                                         )
                                                     )
                                                 }
-                                                photoUri(context, file)
+                                                if (temporary) file.absolutePath else photoUri(context, file)
                                             } catch (e: Exception) {
                                                 file.delete()
                                                 throw e
@@ -186,7 +189,7 @@ internal fun PhotoViewer(
                         }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (failed) Text(photoLabel("Fotoğraf işlenemedi", "Could not process photo"))
+                if (failed) Text(ui("Fotoğraf işlenemedi"))
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     val src = bitmap
                     if (src == null && !failed) CircularProgressIndicator()
@@ -260,12 +263,9 @@ internal fun PhotoViewer(
                 if (src != null && replace != null && !busy) {
                     Text(
                         if (crop)
-                            photoLabel("Kalacak alanı sürükleyerek seçin", "Drag to select an area")
+                            ui("Kalacak alanı sürükleyerek seçin")
                         else
-                            photoLabel(
-                                "Kalemle veya parmağınızla çizin",
-                                "Draw with a pen or finger",
-                            ),
+                            ui("Kalemle veya parmağınızla çizin"),
                         style = MaterialTheme.typography.labelMedium,
                         color = Color(0xffb3c4cf),
                         modifier = Modifier.padding(vertical = 6.dp),
@@ -290,7 +290,7 @@ internal fun PhotoViewer(
                                     rect = null
                                 }
                                 rect?.let { (x, y, w, h) ->
-                                    tool(photoLabel("Uygula", "Apply"), "check") {
+                                    tool(ui("Uygula"), "check") {
                                         bitmap = Bitmap.createBitmap(src, x, y, w, h)
                                         lines.forEach { line ->
                                             line.points.replaceAll {
@@ -327,11 +327,11 @@ internal fun PhotoViewer(
                                 }
                             }
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                tool(photoLabel("Geri al", "Undo"), "undo") {
+                                tool(ui("Geri al"), "undo") {
                                     if (lines.isNotEmpty()) lines.removeAt(lines.lastIndex)
                                 }
-                                tool(photoLabel("Kırp", "Crop"), "crop") { crop = true }
-                                tool(photoLabel("Döndür", "Rotate"), "rotate") {
+                                tool(ui("Kırp"), "crop") { crop = true }
+                                tool(ui("Döndür"), "rotate") {
                                     bitmap =
                                         Bitmap.createBitmap(
                                             src,
@@ -357,10 +357,7 @@ internal fun PhotoViewer(
                     onDismissRequest = { confirm = false },
                     title = {
                         Text(
-                            photoLabel(
-                                "Fotoğraf eklerden kaldırılsın mı?",
-                                "Remove photo from attachments?",
-                            )
+                            ui("Fotoğraf eklerden kaldırılsın mı?")
                         )
                     },
                     confirmButton = {

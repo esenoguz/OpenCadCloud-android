@@ -27,6 +27,8 @@ data class CloudDrawing(
     val name: String,
     val size: Long,
     val number: Int? = null,
+    val created: Long? = null,
+    val folder: String? = null,
 )
 
 data class RecordPrincipal(val type: String, val id: String, val label: String)
@@ -70,6 +72,7 @@ class GatewayClient(
     private var expiresAt = Long.MAX_VALUE
     private var csrf = ""
     private var currentUserId = ""
+    private var displayName = ""
     val accountId: String
         get() = currentUserId
 
@@ -201,7 +204,8 @@ class GatewayClient(
         refreshCsrf()
         expiresAt = System.currentTimeMillis() + 15L * 24 * 60 * 60 * 1000
         currentUserId = user.optString("id")
-        return user.optString("name", username)
+        displayName = user.optString("name").ifBlank { username }
+        return displayName
     }
 
     fun sessionSnapshot(): String {
@@ -223,6 +227,7 @@ class GatewayClient(
             }
         return JSONObject()
             .put("account", accountId)
+            .put("displayName", displayName)
             .put("base", base)
             .put("expires", expiresAt)
             .put("csrf", csrf)
@@ -260,7 +265,9 @@ class GatewayClient(
                     401,
                     "Çevrimdışı kullanımdan önce bir kez çevrimiçi giriş yapın.",
                 )
-            return "Çevrimdışı"
+            // Old device sessions stored the account ID but no display name.
+            displayName = data.optString("displayName")
+            return displayName.ifBlank { ui("Hesabım") }
         }
         val user =
             JSONObject(text("/api/me")).optJSONObject("user")
@@ -270,7 +277,8 @@ class GatewayClient(
         currentUserId = user.getString("id")
         // Tenant CSRF can change after a server restart; refresh without extending the session.
         refreshCsrf()
-        return user.optString("name")
+        displayName = user.optString("name")
+        return displayName.ifBlank { ui("Hesabım") }
     }
 
     fun requestPasswordReset(email: String) {
@@ -365,6 +373,17 @@ class GatewayClient(
             }
         }
 
+    // Some servers return only an ID on the lightweight head endpoint. Supplement just the
+    // actual new version, never borrow the current head's date if another edit raced the pull.
+    internal fun versionDetails(project: String, drawing: CloudDrawing): CloudDrawing {
+        val folder = drawing.folder ?: return drawing
+        if (drawing.number != null && drawing.created != null) return drawing
+        val key = drawing.id to drawing.version
+        val version = runCatching { syncVersions(project, folder, setOf(key))[key] }
+            .getOrNull() ?: return drawing
+        return drawing.copy(number = version.number ?: drawing.number, created = version.created)
+    }
+
     internal fun markupVersions(project: String, file: String?, name: String): List<CloudDrawing> {
         val folder = if (file == null) "root" else {
             require(file.matches(Regex("[a-f0-9]{32}")))
@@ -395,6 +414,8 @@ class GatewayClient(
                     f.getString("name"),
                     v.optLong("size"),
                     v.optInt("number").takeIf { it > 0 },
+                    SyncVersion.fromServer(v)?.created,
+                    folder,
                 )
             }
     }
@@ -408,7 +429,7 @@ class GatewayClient(
     }
 
     fun recordChoices(project: String): RecordChoices {
-        require(project.isNotBlank()) { "Kayıt alanı seçilmedi." }
+        require(project.isNotBlank()) { "Proje seçin." }
         val settings = JSONObject(text("/api/project-options", project))
         val options = settings.getJSONObject("options")
         val fields =
@@ -449,7 +470,14 @@ class GatewayClient(
         return JSONObject(text("/api/versions/$version/cad", project))
     }
 
-    fun createRecord(kind: String, project: String, fields: Map<String, String>): JSONObject {
+    fun createRecord(
+        kind: String,
+        project: String,
+        fields: Map<String, String>,
+        allowed: () -> Boolean = { true },
+    ): JSONObject {
+        fun checkSession() = check(allowed()) { "Senkronizasyon bekleniyor" }
+        checkSession()
         val payload = recordPayload(fields)
         fields["_requestId"]?.let { payload.put("requestId", it) }
         val version = fields["_version"].orEmpty()
@@ -458,6 +486,7 @@ class GatewayClient(
             val mapping = drawingMapping(project, version)
             val pin = recordPin(fields, mapping).put("versionId", version)
             recordCamera(fields)?.let { pin.put("dwgView",it) }
+            checkSession()
             if (kind == "Görev")
                 return JSONObject(text("/api/tasks", project, payload.put("pin", pin)))
             pin.optJSONObject("dwgView")?.let { payload.put("dwgView",it) }
@@ -475,6 +504,7 @@ class GatewayClient(
                 .put("page", 1)
                 .put("fileVersion", fields["_fileVersion"])
                 .put("events", org.json.JSONArray())
+            checkSession()
             text(
                 path,
                 project,
@@ -483,8 +513,10 @@ class GatewayClient(
                     .put("issues", items.put(payload)),
                 "PUT",
             )
+            checkSession()
             return readRecord(kind, project, id, version)
         }
+        checkSession()
         return if (kind == "Görev") JSONObject(text("/api/tasks", project, payload))
         else JSONObject(text("/api/standalone-issues", project, payload)).getJSONObject("item")
     }
@@ -628,6 +660,9 @@ class GatewayClient(
             item.getString("version"),
             item.getString("name"),
             item.getLong("size"),
+            item.optInt("number").takeIf { it > 0 },
+            SyncVersion.fromServer(item)?.created,
+            item.optString("folder").takeIf { it.isNotBlank() },
         )
     }
 
@@ -652,6 +687,45 @@ class GatewayClient(
     fun attachmentLimit(project: String): Long =
         JSONObject(text("/api/project-options", project)).getLong("attachmentLimitMB") * 1024 * 1024
 
+    internal fun photoDirectory(project: String): List<PhotoRecipient> =
+        photoRecipients(JSONObject(text("/api/directory", project)), accountId)
+
+    internal fun photoTransport(): PhotoTransport =
+        GatewayPhotoTransport(
+            manifestText = { path, project -> text(path, project) },
+            request = { path, project, upload ->
+                val request = connection(path, project)
+                if (upload) {
+                    // connection() selects or switches the workspace before its token is read.
+                    val token = if (':' in project) {
+                        synchronized(workspaceClients) {
+                            workspaceClients.getValue(project.substringBefore(':')).csrf
+                        }
+                    } else csrf
+                    request.setRequestProperty("X-CSRF-Token", token)
+                }
+                request
+            },
+            checkResponse = ::check,
+        )
+
+    internal fun sendPhotos(project: String, peer: String, files: List<File>, allowed: () -> Boolean) {
+        require(peer.isNotBlank() && peer != accountId && files.isNotEmpty())
+        check(allowed())
+        val channel = JSONObject(text("/api/direct-channels", project, JSONObject().put("user", peer)))
+            .getString("id")
+        val attachments = org.json.JSONArray()
+        files.forEachIndexed { index, file ->
+            val metadata = uploadAttachment(
+                "channel", project, channel, "Foto-${index + 1}.jpg", file, "", allowed,
+            )
+            attachments.put(JSONObject().put("id", metadata.getString("id")))
+        }
+        check(allowed())
+        val message = JSONObject().put("channel", channel).put("attachments", attachments)
+        JSONObject(text("/api/messages", project, message)).get("id")
+    }
+
     fun uploadRecordAttachment(
         kind: String,
         project: String,
@@ -659,11 +733,26 @@ class GatewayClient(
         name: String,
         source: File,
         version: String = "",
+        allowed: () -> Boolean = { true },
+    ): JSONObject = uploadAttachment(
+        if (kind == "Görev") "task" else "issue", project, id, name, source, version, allowed,
+    )
+
+    private fun uploadAttachment(
+        scope: String,
+        project: String,
+        id: String,
+        name: String,
+        source: File,
+        version: String,
+        allowed: () -> Boolean,
     ): JSONObject {
+        fun checkTransfer() = check(allowed()) { "Senkronizasyon bekleniyor" }
+        checkTransfer()
         val body =
             JSONObject()
                 .put("kind", "attachment")
-                .put("scope", if (kind == "Görev") "task" else "issue")
+                .put("scope", scope)
                 .put("resource", id)
                 .put("version", version)
                 .put("name", name)
@@ -673,6 +762,7 @@ class GatewayClient(
             var ready = false
             repeat(60) {
                 if (!ready) {
+                    checkTransfer()
                     ready =
                         JSONObject(text("/api/upload-queue/$ticket", project))
                             .getString("status") == "ready"
@@ -680,6 +770,7 @@ class GatewayClient(
                 }
             }
             check(ready) { "Yükleme sırası bekleniyor." }
+            checkTransfer()
             val c = connection("/api/attachments/binary", project)
             try {
                 c.requestMethod = "POST"
@@ -692,12 +783,14 @@ class GatewayClient(
                 )
                 c.setRequestProperty("X-Upload-Ticket", ticket)
                 c.setFixedLengthStreamingMode(source.length())
+                checkTransfer()
                 c.outputStream.use { out ->
                     source.inputStream().use { input ->
                         val buffer = ByteArray(65536)
                         while (true) {
                             val count = input.read(buffer)
                             if (count < 0) break
+                            checkTransfer()
                             out.write(buffer, 0, count)
                         }
                     }
@@ -710,7 +803,7 @@ class GatewayClient(
                 c.disconnect()
             }
         } finally {
-            runCatching { text("/api/upload-queue/$ticket", project, JSONObject(), "DELETE") }
+            if (allowed()) runCatching { text("/api/upload-queue/$ticket", project, JSONObject(), "DELETE") }
         }
     }
 
@@ -748,6 +841,7 @@ class GatewayClient(
         project: String, source: File, body: JSONObject,
         checkCancelled: () -> Unit, progress: (Int) -> Unit,
     ): JSONObject {
+        checkCancelled()
         val admission = JSONObject(text("/api/upload-queue", project, body))
         val ticket = admission.getString("id")
         try {
@@ -762,6 +856,7 @@ class GatewayClient(
                 }
             }
             check(ready) { "Yükleme sırası bekleniyor." }
+            checkCancelled()
             val c = connection("/api/files/binary", project)
             try {
                 c.requestMethod = "POST"
@@ -962,7 +1057,7 @@ internal fun recordPayload(fields: Map<String, String>): JSONObject {
 
 internal fun recordPin(fields: Map<String, String>, mapping: JSONObject): JSONObject {
     val frame = fields.getValue("_frame").split(":").map(String::toDouble)
-    require(frame.size == 3 && frame.all { it.isFinite() } && frame[2] > 0) { "Çizim koordinatları doğrulanamadı." }
+    require(frame.size == 3 && frame.all { it.isFinite() } && frame[2] > 0) { "Çizim koordinat bilgisi geçersiz." }
     val worldX = frame[0] + fields.getValue("_pinX").toDouble() * frame[2]
     val worldY = frame[1] + fields.getValue("_pinY").toDouble() * frame[2]
     val x =

@@ -7,55 +7,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.*
 
 @Composable
-internal fun UnitSettings(
-    output: Int,
-    source: Int,
-    dwg: Int,
-    onOutput: (Int) -> Unit,
-    onSource: (Int) -> Unit,
-) {
-    Text(ui("Ölçü birimi"), fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
-    UnitChoice(output, true, onOutput)
-    if (dwg == 0) {
-        Text(
-            ui("Bu DWG’de birim tanımlı değil. Dönüşüm için çizimin kaynak birimini seç."),
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 8.dp),
-        )
-        Text(ui("Çizimin kaynak birimi"), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
-        UnitChoice(source, false, onSource)
+internal fun PrecisionSettings(precision: Int, onPrecision: (Int) -> Unit) {
+    val locale = java.util.Locale.forLanguageTag(AppLanguage.code)
+    val samples = (0..MeasurementUnits.MAX_PRECISION).map { digits ->
+        digits to String.format(locale, "%.${digits}f", 1.0)
     }
-}
-
-@Composable
-private fun UnitChoice(value: Int, output: Boolean, onChange: (Int) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val options =
-        listOf(
-            0 to if (output) ui("DWG birimi (otomatik)") else ui("Tanımlanmamış"),
-            4 to ui("Milimetre (mm)"),
-            5 to ui("Santimetre (cm)"),
-            6 to ui("Metre (m)"),
-            7 to ui("Kilometre (km)"),
-            1 to ui("İnç (in)"),
-            2 to ui("Feet (ft)"),
-        )
-    Box(Modifier.fillMaxWidth()) {
-        OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) {
-            Text(options.find { it.first == value }?.second ?: ui("DWG birimi"), Modifier.weight(1f))
-            Glyph("down")
-        }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            options.forEach { (id, label) ->
-                DropdownMenuItem(
-                    text = { Text(label) },
-                    onClick = {
-                        onChange(id)
-                        open = false
-                    },
-                    trailingIcon = { if (value == id) Glyph("check") },
-                )
+    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text(ui("Ondalık basamak"), Modifier.weight(1f), fontSize = 14.sp)
+        Box(Modifier.width(136.dp)) {
+            OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) {
+                Text(samples[precision].second, Modifier.weight(1f))
+                Glyph("down")
+            }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                samples.forEach { (id, label) ->
+                    DropdownMenuItem(
+                        text = { Text(label) },
+                        onClick = {
+                            onPrecision(id)
+                            open = false
+                        },
+                        trailingIcon = { if (precision == id) Glyph("check") },
+                    )
+                }
             }
         }
     }

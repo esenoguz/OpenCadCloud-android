@@ -3,7 +3,7 @@
 #include <cstdint>
 
 // A mask only erases primitives emitted before it, never foreground geometry.
-struct CadMask { CadClip clip; uint64_t order; };
+struct CadMask { CadClip clip; uint64_t order; uint32_t dependency = 0; };
 inline std::vector<Edge2> maskLine(Edge2 edge,uint64_t order,const std::vector<CadMask>& masks){
  std::vector<Edge2> parts{edge};
  for(const auto& mask:masks){
@@ -56,12 +56,18 @@ class CadMaskIndex {
  explicit CadMaskIndex(const std::vector<CadMask>& source):masks(source){for(size_t i=0;i<masks.size();i++)ids.push_back(i);if(!ids.empty())build(0,ids.size());}
  std::vector<size_t> candidates(double l,double b,double r,double t,uint64_t order)const{std::vector<size_t> found;if(!nodes.empty())query(0,l,b,r,t,order,found);std::sort(found.begin(),found.end());return found;}
  std::vector<Edge2> line(Edge2 edge,uint64_t order,ClipWorkBudget* budget=nullptr)const{
-  auto found=candidates(std::min(edge.x,edge.u),std::min(edge.y,edge.v),std::max(edge.x,edge.u),std::max(edge.y,edge.v),order);std::vector<Edge2> parts{edge};
+  return lineFor(edge,candidates(std::min(edge.x,edge.u),std::min(edge.y,edge.v),std::max(edge.x,edge.u),std::max(edge.y,edge.v),order),budget);
+ }
+ std::vector<Edge2> lineFor(Edge2 edge,const std::vector<size_t>& found,ClipWorkBudget* budget=nullptr)const{
+  std::vector<Edge2> parts{edge};
   for(auto id:found){std::vector<Edge2> next;for(auto p:parts){auto q=masks[id].clip.line(p,budget);next.insert(next.end(),q.begin(),q.end());}parts=std::move(next);if(parts.empty())break;}return parts;
  }
  std::vector<ClipPolygon> fill(ClipPolygon polygon,uint64_t order,ClipWorkBudget* budget=nullptr)const{
   if(polygon.empty())return {};double l=polygon[0].x,r=l,b=polygon[0].y,t=b;for(auto p:polygon){l=std::min(l,p.x);r=std::max(r,p.x);b=std::min(b,p.y);t=std::max(t,p.y);}
-  auto found=candidates(l,b,r,t,order);std::vector<ClipPolygon> parts{std::move(polygon)};
+  return fillFor(std::move(polygon),candidates(l,b,r,t,order),budget);
+ }
+ std::vector<ClipPolygon> fillFor(ClipPolygon polygon,const std::vector<size_t>& found,ClipWorkBudget* budget=nullptr)const{
+  std::vector<ClipPolygon> parts{std::move(polygon)};
   for(auto id:found){std::vector<ClipPolygon> next;for(auto& p:parts){auto q=masks[id].clip.fill(p,budget);for(auto& piece:q)next.push_back(std::move(piece));}parts=std::move(next);if(parts.empty())break;}return parts;
  }
  bool hides(ClipPoint point,uint64_t order)const{for(auto id:candidates(point.x,point.y,point.x,point.y,order))if(!masks[id].clip.contains(point))return true;return false;}

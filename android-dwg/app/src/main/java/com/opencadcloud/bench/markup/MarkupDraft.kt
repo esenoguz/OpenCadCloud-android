@@ -16,12 +16,15 @@ internal data class MarkupDraft(
             closed = true, color = color,
         )
         return listOf(command, frame).map {
-            MarkupWrite(doubleArrayOf(0.0, 0.0, 1.0, 1.0), it.payload(originX, originY, scale), color)
+            val payload = it.payload(originX, originY, scale) + if (it === frame) "TEXT_FRAME" else ""
+            MarkupWrite(doubleArrayOf(0.0, 0.0, 1.0, 1.0), payload, color)
         }
     }
 }
 
-internal data class MarkupWrite(val rect: DoubleArray, val note: String, val color: Int)
+internal data class MarkupWrite(
+    val rect: DoubleArray, val note: String, val color: Int, val erasePenHandle: Long = 0,
+)
 
 /** Remove only the submitted prefix; additions made during IO remain pending. */
 internal fun acknowledgeMarkupBatch(

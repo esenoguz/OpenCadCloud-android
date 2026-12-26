@@ -89,6 +89,7 @@ internal fun BoxScope.CoordinatePanel(
     remove: (Int) -> Unit, place: (Boolean) -> Unit,
     move: (Int, Int) -> Unit,
     snap: () -> Unit, close: () -> Unit, save: (CoordinateTable, (String?) -> Unit) -> Unit,
+    append: (List<MeasurePoint>) -> Unit,
 ) {
     var listing by remember { mutableStateOf<List<CoordinateTable>?>(null) }
     var confirm by remember { mutableStateOf(false) }
@@ -105,9 +106,9 @@ internal fun BoxScope.CoordinatePanel(
     val layout = LocalAppLayout.current
     if (confirm) AlertDialog(
         onDismissRequest = { confirm=false },
-        title = { Text(photoLabel("Tabloyu sil", "Delete table")) },
-        text = { Text(if (table == null) photoLabel("Listedeki noktalar temizlensin mi?", "Clear all draft points?")
-            else photoLabel("Bu tablo DWG’den silinsin mi?", "Delete this table from the DWG?")) },
+        title = { Text(ui("Tabloyu sil")) },
+        text = { Text(if (table == null) ui("Listedeki noktalar temizlensin mi?")
+            else ui("Bu tablo DWG’den silinsin mi?")) },
         dismissButton = { TextButton(onClick={confirm=false}) { Text(ui("İptal")) } },
         confirmButton = { TextButton(onClick={
             confirm=false
@@ -186,38 +187,43 @@ internal fun BoxScope.CoordinatePanel(
             .fillMaxHeight(.46f), shape=RoundedCornerShape(16.dp), shadowElevation=6.dp) {
             Column(Modifier.padding(horizontal=12.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
-                    Text(if(listing!=null) photoLabel("Tablolar", "Tables")
-                        else photoLabel("Koordinat", "Coordinates") + (table?.let { " #${it.handle.toString(16).uppercase()}" } ?: "") + " · ${rows.size}/255", Modifier.weight(1f),
+                    Text(if(listing!=null) ui("Tablolar")
+                        else ui("Koordinat") + (table?.let { " #${it.handle.toString(16).uppercase()}" } ?: "") + " · ${rows.size}/255", Modifier.weight(1f),
                         style=MaterialTheme.typography.titleMedium)
-                    if (listing == null) CoordinateExportMenu(rows, table?.handle, !saving && dragging < 0)
+                    if (listing == null) {
+                        if (frame != null) key(binding, points) {
+                            CoordinateImportButton(frame, points.size, !saving && dragging < 0, append)
+                        }
+                        CoordinateExportMenu(rows, table?.handle, !saving && dragging < 0)
+                    }
                     IconButton(onClick={if(listing!=null) listing=null else close()}) { Glyph("close") }
                 }
                 HorizontalDivider()
-                if(error.isNotBlank()) Text(error, color=MaterialTheme.colorScheme.error,fontSize=12.sp)
+                if(error.isNotBlank()) Text(uiMessage(error), color=MaterialTheme.colorScheme.error,fontSize=12.sp)
                 val tables = listing
                 if (tables != null) {
                     LazyColumn(Modifier.weight(1f)) {
-                        if (tables.isEmpty()) item { Text(photoLabel("Kayıtlı koordinat tablosu yok.", "No saved coordinate tables."), Modifier.padding(12.dp)) }
+                        if (tables.isEmpty()) item { Text(ui("Kayıtlı koordinat tablosu yok."), Modifier.padding(12.dp)) }
                         items(tables.size) { i ->
                             val entry = tables[i]
                             Row(Modifier.fillMaxWidth().clickable { listing=null;select(entry) }
                                 .padding(vertical=14.dp), verticalAlignment=Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text(photoLabel("Tablo", "Table")+" #"+entry.handle.toString(16).uppercase(),
+                                    Text(ui("Tablo")+" #"+entry.handle.toString(16).uppercase(),
                                         color=MaterialTheme.colorScheme.primary)
                                     if (frame != null) {
                                         val first = entry.rows.first().absoluteXY(frame)
                                         Text("X  ${xyValue(first.x)}    Y  ${xyValue(first.y)}",fontSize=11.sp)
                                     }
                                 }
-                                Text("${entry.rows.size} "+photoLabel("nokta", "points"))
+                                Text("${entry.rows.size} "+ui("nokta"))
                             }
                             HorizontalDivider()
                         }
                     }
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
                         TextButton(onClick={listing=null}) { Text(ui("Geri")) }
-                        TextButton(onClick={listing=null;select(null)}) { Text(photoLabel("Yeni tablo","New table")) }
+                        TextButton(onClick={listing=null;select(null)}) { Text(ui("Yeni tablo")) }
                     }
                 } else {
                 @Composable fun line(values: List<String>, index: Int, active: Boolean = false) {
@@ -228,10 +234,10 @@ internal fun BoxScope.CoordinatePanel(
                         if (index < 0) Spacer(Modifier.width(38.dp))
                         else Box(Modifier.width(38.dp).height(48.dp).semantics {
                             customActions = buildList {
-                                if (index > 0) add(CustomAccessibilityAction(photoLabel("Yukarı taşı","Move up")) {
+                                if (index > 0) add(CustomAccessibilityAction(ui("Yukarı taşı")) {
                                     move(index,index-1); true
                                 })
-                                if (index < rows.lastIndex) add(CustomAccessibilityAction(photoLabel("Aşağı taşı","Move down")) {
+                                if (index < rows.lastIndex) add(CustomAccessibilityAction(ui("Aşağı taşı")) {
                                     move(index,index+1); true
                                 })
                             }
@@ -263,8 +269,8 @@ internal fun BoxScope.CoordinatePanel(
                 Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
                     LazyColumn(Modifier.fillMaxSize(),state=state) {
                     if (rows.isEmpty()) item {
-                        Text(if(frame==null) photoLabel("Çizim koordinatları alınamadı.", "Drawing coordinates unavailable.")
-                            else photoLabel("Çizimde noktaları seçin.", "Select points in the drawing."),
+                        Text(if(frame==null) ui("Çizim koordinatları alınamadı.")
+                            else ui("Çizimde noktaları seçin."),
                             Modifier.padding(vertical=8.dp),fontSize=13.sp)
                     }
                         items(rows.size, key = { keys[it] }) { i ->
@@ -325,9 +331,9 @@ internal fun BoxScope.CoordinatePanel(
                             Text(text,fontSize=12.sp,color=if(danger && ready && enabled) MaterialTheme.colorScheme.error else LocalContentColor.current)
                         }
                     }
-                    action(photoLabel("Tablolar","Tables"),true) { catalog { listing = it } }
-                    action("Snap",true) { snap() }
-                    action(photoLabel("Tabloyu sil","Delete table"),table!=null || rows.isNotEmpty(),true) { confirm=true }
+                    action(ui("Tablolar"),true) { catalog { listing = it } }
+                    action(ui("Snap"),true) { snap() }
+                    action(ui("Tabloyu sil"),table!=null || rows.isNotEmpty(),true) { confirm=true }
                     Button(enabled=rows.isNotEmpty() && ready && !confirm,contentPadding=PaddingValues(horizontal=8.dp),
                         modifier=Modifier.weight(1f),onClick={ place(true) }) { Text(ui("Kaydet"),fontSize=12.sp) }
                 }
@@ -398,7 +404,7 @@ internal fun BoxScope.CoordinatePanel(
         shape=RoundedCornerShape(18.dp),shadowElevation=6.dp) {
         Column(Modifier.padding(8.dp),horizontalAlignment=Alignment.CenterHorizontally) {
             if(saving) LinearProgressIndicator()
-            Text(error.ifEmpty { photoLabel("Tabloyu sürükleyerek yerleştirin", "Drag the table into place") },fontSize=13.sp)
+            Text(uiMessage(error).ifEmpty { ui("Tabloyu sürükleyerek yerleştirin") },fontSize=13.sp)
             Row(verticalAlignment=Alignment.CenterVertically) {
                 TextButton(enabled=!saving,onClick={error="";place(false)}) { Text(ui("Geri")) }
                 IconButton(enabled=!saving && px>2,onClick={height/=1.2}) { Text("−",fontSize=20.sp) }
@@ -408,7 +414,7 @@ internal fun BoxScope.CoordinatePanel(
                     save(CoordinateTable(binding,origin,height,points,table?.handle ?: 0,hasZ=showZ)) { problem ->
                         if(problem==null) close() else error=problem
                     }
-                }) { Text(photoLabel("DWG’ye yaz","Save to DWG")) }
+                }) { Text(ui("DWG’ye yaz")) }
             }
         }
     }

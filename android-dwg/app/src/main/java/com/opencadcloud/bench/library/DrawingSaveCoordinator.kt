@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 
@@ -13,13 +14,102 @@ internal data class DrawingSaveRequest(
     val rect: DoubleArray, val note: String, val color: Int, val handle: Long,
     val delete: Boolean, val drawing: Boolean, val batch: List<MarkupWrite>,
     val binding: DraftBinding?, val submitted: List<MarkupDraft>,
+    val savedText: Boolean = false,
 )
 internal data class DrawingSaveResult(val target: Uri, val source: File, val hash: String, val message: String)
+
+internal enum class DraftMutation(val slot: String, val fields: List<String>) {
+    PEN("pen", listOf("strokes", "erasedPenHandles")),
+    TABLE("coordinates", listOf("points")),
+    COMMAND("edit", listOf("command")),
+    TEXT("mtext", emptyList()),
+    MARKUP("markup", listOf("points", "note", "editing"));
+
+    // Only the command editor persists the selected DWG handle in its draft.
+    fun consumedFields(handle: Long, draftHandle: Long?): List<String> = when {
+        this == COMMAND && handle != draftHandle -> emptyList()
+        handle != 0L && this != COMMAND -> emptyList()
+        else -> fields
+    }
+}
 
 /** Application-owned transaction. UI disposal cannot cancel verification or publication. */
 internal object DrawingSaveCoordinator {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+    private val draftSlots = listOf("measure", "area", "coordinates", "markup", "edit", "pen", "mtext")
+
+    private fun prepareDraftCommit(app: Context, request: DrawingSaveRequest, hash: String) {
+        val binding = request.binding ?: return
+        val mutation = when {
+            request.savedText || request.submitted.firstOrNull()?.mtext == true -> DraftMutation.TEXT
+            request.drawing && request.batch.isNotEmpty() -> DraftMutation.PEN
+            request.drawing && request.note.startsWith("7 ") -> DraftMutation.TABLE
+            request.drawing -> DraftMutation.COMMAND
+            else -> DraftMutation.MARKUP
+        }
+        val journal = DraftJournal(app, binding, mutation.slot)
+        if (request.submitted.isNotEmpty()) journal.prepareCommit(hash, request.submitted)
+        else journal.prepareCurrentCommit(hash, mutation, request.handle)
+        for (inactive in draftSlots - mutation.slot) {
+            DraftJournal(app, binding, inactive).prepareCommit(hash, emptyList())
+        }
+    }
+
+    private fun redirectDrafts(
+        app: Context, request: DrawingSaveRequest, target: Uri, secondary: SaveFollowUps,
+    ) {
+        secondary.attempt("Kayıt konumu hatırlanamadı.") {
+            val origins = app.getSharedPreferences("drawing-origins", Context.MODE_PRIVATE)
+            val aliases = origins.all.filterValues { it == request.target.toString() }.keys
+            val editor = origins.edit()
+            val redirects = aliases + listOf(request.opened.toString(), request.target.toString(),
+                Uri.fromFile(request.source).toString())
+            redirects.forEach { editor.putString(it, target.toString()) }
+            check(editor.commit())
+        }
+        val binding = request.binding ?: return
+        for (slot in draftSlots) {
+            secondary.attempt("Bazı taslaklar aktarılamadı.") {
+                DraftJournal(app, binding, slot).copyTo(target.toString())
+            }
+        }
+    }
+
+    private fun publishVerified(
+        app: Context, request: DrawingSaveRequest, output: File, sourceHash: String, hash: String,
+    ): DrawingSaveResult {
+        val (fallback, saveProblem) = DrawingSaveFallback.commitOrKeepLocal(
+            output, hash, request.name, DrawingSync(app).recoveryStore(request.target),
+        ) { MarkupCommit(app).replace(request.target, output, sourceHash, hash) }
+        // Publication is irrevocable. A failed follow-up must not result in duplicate edits.
+        val target = fallback?.let(Uri::fromFile) ?: request.target
+        val secondary = SaveFollowUps()
+        val local = target.path?.takeIf { target.scheme == "file" }?.let(::File)
+        if (local != null) secondary.attempt("Yazı tipi verileri güncellenemedi.") {
+            CadTextGlyphs.copySidecar(output, local)
+        }
+        var updated = local ?: output
+        if (fallback != null) {
+            // Never retry the original, even if it is also the resume file.
+            redirectDrafts(app, request, target, secondary)
+        } else {
+            secondary.attempt("Son dosyalar kopyası güncellenemedi.") {
+                if (request.source.canonicalFile != local?.canonicalFile) {
+                    // Never mutate a previous recovery job in place.
+                    check(request.source.parentFile?.parentFile != output.parentFile?.parentFile)
+                    MarkupCommit.replaceFile(request.source, output, sourceHash, hash)
+                    updated = local ?: request.source
+                    CadTextGlyphs.copySidecar(output, request.source)
+                }
+            }
+            secondary.attempt("Bulut eşitlemesi sıraya alınamadı.") {
+                DrawingSync(app).enqueue(target, request.name, output, linkedOnly = true)
+            }
+        }
+        return DrawingSaveResult(target, updated, hash, secondary.message(saveProblem))
+    }
+
     @Volatile var pending: CompletableFuture<DrawingSaveResult>? = null
         private set
 
@@ -31,8 +121,16 @@ internal object DrawingSaveCoordinator {
         io.execute {
             // Active preservation inputs/output must survive Android's low-storage cache eviction.
             val folder = File(app.noBackupFilesDir, "markup-jobs/${java.util.UUID.randomUUID()}")
+            var keepVerifiedCopy = false
             fun finish(result: DrawingSaveResult?, problem: Throwable?) {
-                folder.deleteRecursively()
+                runCatching {
+                    if (!keepVerifiedCopy) folder.deleteRecursively()
+                    else {
+                        val retained = setOf("verified.json", "output.dwg", "output.dwg.cad.json")
+                        folder.listFiles()?.filterNot { it.name in retained }?.forEach { it.deleteRecursively() }
+                    }
+                }
+                DrawingRecovery.finish(folder)
                 synchronized(this) { if (pending === future) pending = null }
                 if (problem != null) future.completeExceptionally(problem) else future.complete(result!!)
             }
@@ -47,9 +145,13 @@ internal object DrawingSaveCoordinator {
                     "Bu DWG sürümünde güvenli kayıt henüz desteklenmiyor. Orijinal dosya korundu."
                 }
                 val sourceHash = CadTextGlyphs.sha256(copy)
+                val packet = MarkupBatchPacket.encode(signature, request.drawing, request.batch)
+                check(request.binding?.revision == sourceHash) {
+                    "Dosya değişmiş. Yeniden açın."
+                }
                 val metadata = CadTextGlyphs.sidecar(request.source)
                     .takeIf { it.isFile && CadTextGlyphs.matches(it, sourceHash) }?.let(CadTextGlyphs::read)
-                val history = if (request.drawing) null else runCatching {
+                val history = if (request.drawing || request.savedText) null else runCatching {
                     MarkupHistory(app.noBackupFilesDir, request.target.toString(), markupOwner(app))
                 }.getOrNull()
                 val publish: (String?) -> Unit = { problem ->
@@ -63,63 +165,21 @@ internal object DrawingSaveCoordinator {
                                 it.put("sourceSha256", hash)
                                 CadTextGlyphs.sidecar(output).writeText(it.toString())
                             }
-                            request.binding?.let { binding ->
-                                val table = request.drawing && request.note.startsWith("7 ")
-                                val editingTable = table && request.handle != 0L
-                                val mtext = request.submitted.firstOrNull()?.mtext == true
-                                val pen = request.drawing && request.batch.isNotEmpty() && !mtext
-                                val slotName = when {
-                                    mtext -> "mtext"
-                                    pen -> "pen"
-                                    table -> "coordinates"
-                                    request.drawing -> "edit"
-                                    else -> "markup"
-                                }
-                                val journal = DraftJournal(app, binding, slotName)
-                                if (pen) journal.prepareCurrentCommit(hash, listOf("strokes"))
-                                else if (editingTable) journal.prepareCommit(hash, emptyList())
-                                else if (request.submitted.isNotEmpty()) journal.prepareCommit(hash, request.submitted)
-                                else journal.prepareCurrentCommit(hash, if (table) listOf("points") else if (request.drawing) listOf("command") else listOf("points", "note", "editing"))
-                                for (slot in listOf("measure", "area", "coordinates", "markup", "edit", "pen", "mtext") - slotName)
-                                    DraftJournal(app, binding, slot).prepareCommit(hash, emptyList())
+                            prepareDraftCommit(app, request, hash)
+                            // A process death after this point leaves a verified, independently
+                            // recoverable DWG. Unverified writer scratch is never offered.
+                            FileOutputStream(output, true).use { it.fd.sync() }
+                            check(DrawingSync(app).canAccessOriginal(request.target)) {
+                                "Bu çizimin hesabına yeniden giriş yapın."
                             }
-                            val (fallback, saveProblem) = DrawingSaveFallback.commitOrKeepLocal(
-                                output, hash, request.name, LocalDrawings(File(app.filesDir, "drawings")),
-                            ) { MarkupCommit(app).replace(request.target, output, sourceHash, hash) }
-                            val target = fallback?.let(Uri::fromFile) ?: request.target
-                            if (fallback != null) {
-                                val origins = app.getSharedPreferences("drawing-origins", Context.MODE_PRIVATE)
-                                val aliases = origins.all.filterValues { it == request.target.toString() }.keys
-                                val editor = origins.edit()
-                                (aliases + listOf(request.opened.toString(), request.target.toString(), Uri.fromFile(request.source).toString()))
-                                    .forEach { editor.putString(it, target.toString()) }
-                                check(editor.commit()) { "Dosya kaydedildi ancak kayıt konumu hatırlanamadı." }
-                                request.binding?.let { binding ->
-                                    for (slot in listOf("measure", "area", "coordinates", "edit", "markup", "pen", "mtext"))
-                                        DraftJournal(app, binding, slot).copyTo(target.toString())
-                                }
-                            }
-                            if (target.scheme == "file") CadTextGlyphs.copySidecar(output, File(target.path!!))
-                            // Also update the durable resume source, including single edits and provider destinations.
-                            if (request.source.canonicalFile != (if (target.scheme == "file") File(target.path!!).canonicalFile else null)) {
-                                MarkupCommit.replaceFile(request.source, output, sourceHash, hash)
-                                CadTextGlyphs.copySidecar(output, request.source)
-                            }
-                            val updated = if (target.scheme == "file") File(target.path!!) else request.source
-                            val syncProblem = runCatching {
-                                // Only a successfully committed original may advance its existing cloud version.
-                                if (fallback == null)
-                                    DrawingSync(app).enqueue(target, request.name, output, linkedOnly = true)
-                            }.exceptionOrNull()
-                            val message = when {
-                                syncProblem != null -> "DWG kaydedildi; bulut: ${syncProblem.message}"
-                                fallback != null -> "Değişiklikler Dosyalarım’a kaydedildi. $saveProblem"
-                                else -> ""
-                            }
-                            if (fallback == null) runCatching {
+                            DrawingRecovery.prepare(output, request.target, hash)
+                            keepVerifiedCopy = true
+                            val result = publishVerified(app, request, output, sourceHash, hash)
+                            keepVerifiedCopy = result.source == output
+                            if (result.target == request.target) runCatching {
                                 history?.archive(sourceHash, File(folder, "markups.json"))
                             }
-                            finish(DrawingSaveResult(target, updated, hash, message), null)
+                            finish(result, null)
                         } catch (e: Exception) { finish(null, e) }
                     }
                 }
@@ -134,16 +194,9 @@ internal object DrawingSaveCoordinator {
                 main.post {
                     try {
                     val writer = MarkupWriter(app)
-                    if (request.batch.isNotEmpty()) {
-                        MarkupBatchWriter(io) { step, item, callback ->
-                            main.post {
-                                try {
-                                    if (request.drawing) writer.drawing(step, item.note, item.color, callback)
-                                    else writer.run(step, item.rect, item.note, item.color, callback)
-                                } catch (e: Exception) { callback(e.message ?: "Toplu kayıt başlatılamadı.") }
-                            }
-                        }.run(folder, request.batch, complete)
-                    } else if (request.drawing)
+                    if (request.batch.isNotEmpty())
+                        writer.batch(folder, request.batch, request.drawing, packet, io, done = complete)
+                    else if (request.drawing)
                         writer.drawing(folder, request.note, request.color, complete, request.handle, request.delete)
                     else if (request.handle == 0L)
                         writer.run(folder, request.rect, request.note, request.color, complete)
@@ -153,5 +206,27 @@ internal object DrawingSaveCoordinator {
             } catch (e: Exception) { finish(null, e) }
         }
         return future
+    }
+}
+
+internal class SaveFollowUps {
+    private val warnings = linkedSetOf<String>()
+    val failed get() = warnings.isNotEmpty()
+
+    fun attempt(warning: String, action: () -> Unit) {
+        try {
+            action()
+        } catch (_: Exception) {
+            warnings.add(warning)
+        }
+    }
+
+    fun message(fallbackReason: String?): String {
+        val summary = when {
+            fallbackReason != null -> ui("Dosyalarım’a kaydedildi.") + " " + uiMessage(fallbackReason)
+            failed -> ui("DWG kaydedildi.")
+            else -> ""
+        }
+        return (listOf(summary) + warnings.map(::uiMessage)).joinToString(" ")
     }
 }

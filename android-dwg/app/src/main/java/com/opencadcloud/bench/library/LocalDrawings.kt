@@ -9,18 +9,21 @@ data class LocalDrawing(val file: File, val name: String, val bytes: Long)
 class LocalDrawings(private val root: File) {
     data class Saved(val drawing: LocalDrawing, val added: Boolean)
 
+    // DocumentsProvider allows external writes without updating our bookkeeping.
+    // The directory name identifies the initial import, never the current bytes.
+    private fun matchingCopy(directory: File, digest: String): File? =
+        directory.listFiles()?.firstOrNull { file ->
+            file.isFile && file.extension.equals("dwg", true) &&
+                CadTextGlyphs.sha256(file) == digest
+        }
+
     /** The caller has already copied and hashed this immutable private DWG. */
     @Synchronized
     fun saveVerified(name: String, source: File, sha256: String, reuse: Boolean = true): Saved {
         require(sha256.matches(Regex("[a-f0-9]{64}")) && source.isFile)
         root.mkdirs()
         val dir = File(root, sha256)
-        if (reuse) dir.listFiles()
-            ?.firstOrNull {
-                it.isFile &&
-                    it.name.endsWith(".dwg", true) &&
-                    (!File(it.path + ".edited").exists() || CadTextGlyphs.sha256(it) == sha256)
-            }
+        if (reuse) matchingCopy(dir, sha256)
             ?.let {
                 return Saved(LocalDrawing(it, it.name, it.length()), false)
             }
@@ -69,7 +72,7 @@ class LocalDrawings(private val root: File) {
             .sortedBy { it.name.lowercase() }
 
     @Synchronized
-    fun save(name: String, source: () -> InputStream): Saved {
+    fun save(name: String, reuse: Boolean = true, source: () -> InputStream): Saved {
         root.mkdirs()
         val temp = File.createTempFile("copy-", ".part", root)
         try {
@@ -97,12 +100,7 @@ class LocalDrawings(private val root: File) {
             require(signature.startsWith("AC10") || signature.startsWith("AC1.")) { "Geçersiz DWG" }
             val key = hash.digest().digestHex()
             val dir = File(root, key)
-            dir.listFiles()
-                ?.firstOrNull {
-                    it.isFile &&
-                        it.name.endsWith(".dwg", true) &&
-                        (!File(it.path + ".edited").exists() || CadTextGlyphs.sha256(it) == key)
-                }
+            if (reuse) matchingCopy(dir, key)
                 ?.let {
                     return Saved(LocalDrawing(it, it.name, it.length()), false)
                 }

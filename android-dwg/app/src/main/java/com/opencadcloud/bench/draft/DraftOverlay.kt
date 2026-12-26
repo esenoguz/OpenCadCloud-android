@@ -58,12 +58,14 @@ internal fun DraftOverlay(
     var editing by remember(binding?.uri, binding?.frame) {
         mutableStateOf(restored?.takeIf { it.handle > 0 }?.let { DraftEntry(it.handle, it) })
     }
-    SideEffect {
-        val snapshot = tool?.let {
+    val draft = remember(tool, points, editing, text, color) {
+        tool?.let {
             DraftCommand(it, points, editing?.command?.closed ?: false, text, color,
                 editing?.command?.textHeight, editing?.handle ?: 0)
         }
-        journal?.write(org.json.JSONObject().put("command", snapshot?.let(DraftSession::command)))
+    }
+    PersistOverlayDraft(journal, draft) {
+        org.json.JSONObject().put("command", it?.let(DraftSession::command))
     }
     LaunchedEffect(tool, initialTool) {
         if (initialTool != null && tool == null && !selecting) onClose()
@@ -80,7 +82,6 @@ internal fun DraftOverlay(
         editing = null
     }
     androidx.activity.compose.BackHandler(enabled = initialTool != null && tool != null) { leaveTool() }
-    var revision by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     var viewport by remember { mutableStateOf(IntSize(1, 1)) }
     var panelHeight by remember { mutableIntStateOf(0) }
@@ -92,33 +93,24 @@ internal fun DraftOverlay(
     DisposableEffect(lens) { onDispose { lens.hide() } }
     val radius = with(LocalDensity.current) { 16.dp.toPx() }
     val currentSaving by rememberUpdatedState(saving)
-    DisposableEffect(view) {
-        view.onCameraChanged = { revision++ }
-        onDispose { view.onCameraChanged = null }
-    }
-    val transform = remember(revision) { view.transform }
     val textPixels = with(density) { 16.sp.toPx() }
-    val visibleHeight = abs(transform.model(0f, 0f).x - transform.model(textPixels, 0f).x)
-    val command =
-        tool?.let {
-            DraftCommand(
-                it,
-                points,
-                editing?.command?.closed ?: false,
-                text,
-                color,
-                editing?.command?.textHeight
-                    ?: if (it == DraftTool.LINEAR || it == DraftTool.ALIGNED) visibleHeight
-                    else null,
-                editing?.handle ?: 0,
-            )
+    // Read the camera in the draw and save paths. Only a change in validity affects the dock.
+    val command = remember(draft, view, textPixels) {
+        derivedStateOf {
+            if (draft?.dimension == true && draft.textHeight == null && draft.points.size == 2)
+                draft.forCamera(view.transform, textPixels)
+            else draft
         }
+    }
+    val canSave by remember(command) {
+        derivedStateOf(structuralEqualityPolicy()) { command.value?.valid() == true }
+    }
     SideEffect {
         onPendingSave(
             if (points.isEmpty()) null
             else
                 { done ->
-                    val snapshot = command
+                    val snapshot = command.value
                     if (points.isEmpty()) done(null)
                     else if (snapshot?.valid() != true)
                         done(ui("Çizimi tamamlayın veya değişikliklerden vazgeçin."))
@@ -142,8 +134,9 @@ internal fun DraftOverlay(
         }
     }
     val labelArea =
-        if (command?.dimension == true && points.size == 2) {
-            val ends = command.dimensionEnds()
+        if (activePoint != null && lensFrame != null && draft?.dimension == true && draft.points.size == 2) {
+            val transform = view.transform
+            val ends = command.value!!.dimensionEnds()
             val a = transform.screen(ends.first)
             val b = transform.screen(ends.second)
             val mid = Offset(((a.x + b.x) / 2).toFloat(), ((a.y + b.y) / 2).toFloat())
@@ -425,14 +418,17 @@ internal fun DraftOverlay(
                     }
                 }
             ) {
+                if (draft?.points.isNullOrEmpty() && hit == null) return@Canvas
+                val transform = view.transform
+                val preview = command.value
                 fun screen(p: MeasurePoint): Offset {
                     val s = transform.screen(p)
                     return Offset(s.x.toFloat(), s.y.toFloat())
                 }
-                val p = points.map(::screen)
+                val p = preview?.points.orEmpty().map(::screen)
                 fun line(a: Offset, b: Offset) = drawLine(ink, a, b, 2.dp.toPx())
                 if (p.size >= 2)
-                    when (tool) {
+                    when (preview?.tool) {
                         DraftTool.CIRCLE ->
                             drawCircle(
                                 ink,
@@ -451,7 +447,7 @@ internal fun DraftOverlay(
                         }
                         DraftTool.LINEAR,
                         DraftTool.ALIGNED -> {
-                            val ends = command!!.dimensionEnds()
+                            val ends = preview.dimensionEnds()
                             val a = screen(ends.first)
                             val b = screen(ends.second)
                             drawLine(ink, p[0], a, 1.dp.toPx())
@@ -497,7 +493,7 @@ internal fun DraftOverlay(
                 hit?.let {
                     drawCircle(ink, 9.dp.toPx(), screen(it.point), style = Stroke(2.dp.toPx()))
                 }
-                if (tool == DraftTool.MTEXT && p.size == 2 && text.isNotEmpty()) {
+                if (preview?.tool == DraftTool.MTEXT && p.size == 2 && preview.text.isNotEmpty()) {
                     val a = p[0]
                     val b = p[1]
                     val left = min(a.x, b.x)
@@ -509,7 +505,7 @@ internal fun DraftOverlay(
                     val c = drawContext.canvas.nativeCanvas
                     c.save()
                     c.clipRect(left, top, left + width, top + height)
-                    text.lines().forEachIndexed { i, l ->
+                    preview.text.lines().forEachIndexed { i, l ->
                         c.drawText(l, left + width / 2, top + (i + 1) * paint.textSize, paint)
                     }
                     c.restore()
@@ -569,7 +565,7 @@ internal fun DraftOverlay(
                 } else {
                     Text(
                         if (editing != null) ui("{{p0}} · Noktaları sürükleyin", editing!!.label)
-                        else if (command?.dimension == true) {
+                        else if (draft?.dimension == true) {
                             val label = if (tool == DraftTool.LINEAR) ui("Linear") else ui("Aligned")
                             if (points.size == 2) ui("{{p0}} · Noktaları sürükleyin", label)
                             else "$label   " + points.size + " / 2"
@@ -618,9 +614,9 @@ internal fun DraftOverlay(
                                 DockLabel("undo", ui("Geri al"))
                             }
                             TextButton(
-                                enabled = !saving && command?.valid() == true,
+                                enabled = !saving && canSave,
                                 onClick = {
-                                    command?.let {
+                                    command.value?.let {
                                         onSave(it) { problem ->
                                             error = problem
                                             if (problem == null) {
@@ -638,9 +634,9 @@ internal fun DraftOverlay(
                                 DockLabel("cloud", ui("Buluta kaydet"))
                             }
                             TextButton(
-                                enabled = !saving && command?.valid() == true,
+                                enabled = !saving && canSave,
                                 onClick = {
-                                    command?.let {
+                                    command.value?.let {
                                         onSave(it) { problem ->
                                             error = problem
                                             if (problem == null) {

@@ -331,6 +331,9 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
         modelOnly: Boolean = false,
     ): List<DoubleArray> {
         if (limit <= 0) return emptyList()
+        // Cache bounds independently of layers. Both selectors use the same
+        // visibility snapshot for this query, before limiting the candidate heap.
+        val visibility = scene.gpuLayers?.takeUnless { it.allVisible }?.visibility
         class Candidate(var distance: Double, val segment: DoubleArray)
         val selected = PriorityQueue<Candidate> { a, b -> b.distance.compareTo(a.distance) }
         // Keep add-then-poll ordering for exact distance ties. Recycle only
@@ -357,6 +360,12 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
             selected.add(item)
             spare = if (selected.size > limit) selected.poll() else null
         }
+        fun visible(buffer: ByteBuffer, at: Int, mask: ByteBuffer): Boolean {
+            // RGB is stored in display order, independently of the XY float byte order.
+            val material = ((buffer.get(at + 8).toInt() and 255) shl 16) or
+                ((buffer.get(at + 9).toInt() and 255) shl 8) or (buffer.get(at + 10).toInt() and 255)
+            return material < mask.limit() && mask.get(material).toInt() != 0
+        }
         fun managed(buffer: ByteBuffer, stride: Int, entry: Entry, m: FloatArray) {
             for (v in entry.first until entry.end step 2) {
                 val a = v * stride
@@ -364,6 +373,7 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
                 val flags = buffer.get(a + 11).toInt() and 6
                 if (flags == 4 || (modelOnly && flags == 2))
                     continue
+                if (visibility != null && (!visible(buffer, a, visibility) || !visible(buffer, b, visibility))) continue
                 val px = buffer.getFloat(a).toDouble()
                 val py = buffer.getFloat(a + 4).toDouble()
                 val ux = buffer.getFloat(b).toDouble()
@@ -397,7 +407,7 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
                 try {
                     VulkanNative.pickChunk(buffer, entry.first, entry.end - entry.first, m, p.x, p.y,
                         if (selected.size == limit) selected.element().distance else radius * radius,
-                        modelOnly, scratch)
+                        modelOnly, scratch, visibility)
                 } catch (_: LinkageError) {
                     nativeAvailable = false
                     -1
@@ -426,7 +436,7 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
                 val values = state ?: DoubleArray(96 * 6).also { state = it }
                 val n = try {
                     VulkanNative.pickBatch(scene.vertices, tree.tile.first, tree.tile.count,
-                        scene.rootMatrix, tree.rows, p.x, p.y, radius, guard, modelOnly, values, used)
+                        scene.rootMatrix, tree.rows, p.x, p.y, radius, guard, modelOnly, values, used, visibility)
                 } catch (_: LinkageError) {
                     nativeAvailable = false
                     -1
