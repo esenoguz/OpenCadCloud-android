@@ -90,8 +90,8 @@ class MainActivity : ComponentActivity() {
     private var drawing: DrawingView? = null
     private val worker = Executors.newSingleThreadExecutor()
     private val verifier = Executors.newSingleThreadExecutor()
-    private var modelScale by mutableStateOf(1.0)
-    private var drawingUnit by mutableStateOf(0)
+    private var modelScale by mutableDoubleStateOf(1.0)
+    private var drawingUnit by mutableIntStateOf(0)
     private var scene: RenderScene? by mutableStateOf(null)
     private var snapIndex: SnapIndex? = null
     private val markupCatalog = MarkupCatalog()
@@ -272,7 +272,7 @@ class MainActivity : ComponentActivity() {
         if (!supportsVulkan) {
             android.app.AlertDialog.Builder(this)
                 .setTitle("OpenCadCloud · Vulkan 1.1+")
-                .setMessage(getString(R.string.vulkan_required))
+                .setMessage(ui("Çizimleri görüntülemek için cihazın Vulkan 1.1 veya üstünü desteklemesi gerekiyor."))
                 .setPositiveButton(ui("Kapat")) { _, _ -> finish() }
                 .setOnCancelListener { finish() }
                 .show()
@@ -327,7 +327,7 @@ class MainActivity : ComponentActivity() {
                         status = failure
                         localMessage = failure
                     } else {
-                        android.widget.Toast.makeText(this@MainActivity, failure, android.widget.Toast.LENGTH_LONG).show()
+                        android.widget.Toast.makeText(this@MainActivity, uiMessage(failure), android.widget.Toast.LENGTH_LONG).show()
                         // A resolution refusal leaves the original scene and URI intact.
                         if (scene == null || lastUri?.let(tabManager::documentKey) != previous.key) {
                             session = session.opening(previous.key, null)
@@ -616,25 +616,35 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     if (details) {
-                        // Pretty-print only when opened, after the first frame metrics arrive.
-                        val original = remember(displayedReport, busy) { displayedReport.toString(2) }
-                        val reportText by produceState(original, displayedReport, busy) {
-                            val current = snapIndex
-                            value = original
-                            if (!busy && current != null && displayedReport === lastReport) {
-                                val checksum = withContext(Dispatchers.Default) { current.decodedSnapChecksum() }
-                                if (checksum != null) value = JSONObject(original).put("decodedSnapChecksum", checksum).toString(2)
+                        val reportText = if (BuildConfig.PRODUCTION) null else {
+                            // Pretty-print only when opened, after the first frame metrics arrive.
+                            val original = remember(displayedReport, busy) { displayedReport.toString(2) }
+                            val text by produceState(original, displayedReport, busy) {
+                                val current = snapIndex
+                                value = original
+                                if (!busy && current != null && displayedReport === lastReport) {
+                                    val checksum = withContext(Dispatchers.Default) { current.decodedSnapChecksum() }
+                                    if (checksum != null) value = JSONObject(original)
+                                        .put("decodedSnapChecksum", checksum).toString(2)
+                                }
                             }
+                            text
                         }
-                        val reportName = (draftBinding ?: ramBinding())?.let {
-                            documentLabel(it.uri, filename, rememberDrawingTimeFormat())
-                        } ?: filename
+                        val shareReport: (() -> Unit)? = if (reportText == null) null else {
+                            val reportName = (draftBinding ?: ramBinding())?.let {
+                                documentLabel(it.uri, filename, rememberDrawingTimeFormat())
+                            } ?: filename
+                            val share: () -> Unit = {
+                                startActivity(drawingReportChooser(reportName, reportText))
+                            }
+                            share
+                        }
                         DrawingReportDialog(
                             accuracy = accuracy,
                             status = status,
                             reportText = reportText,
                             canDecode = !busy && !saving && lastUri != null,
-                            onShare = { startActivity(drawingReportChooser(reportName, reportText)) },
+                            onShare = shareReport,
                             onDecode = {
                                 details = false
                                 if (!saving && !busy) lastUri?.let { open(it, true) }
@@ -714,7 +724,11 @@ class MainActivity : ComponentActivity() {
         DrawingView(
                 this,
                 { error ->
-                    android.util.Log.e("OpenCadCloudRenderer", "Vulkan failure", error)
+                    if (BuildConfig.PRODUCTION) {
+                        android.util.Log.e("OpenCadCloudRenderer", "Vulkan failure")
+                    } else {
+                        android.util.Log.e("OpenCadCloudRenderer", "Vulkan failure", error)
+                    }
                     rendererFailed = true
                     busy = false
                     finishOpen()
@@ -723,22 +737,24 @@ class MainActivity : ComponentActivity() {
                     if (rendered !== scene) return@DrawingView
                     rendererFailed = false
                     if (lastReport.optBoolean("preview", false) || !requests.consumeFrame()) return@DrawingView
-                    val frameReceived = SystemClock.elapsedRealtime()
+                    val frameReceived = if (BuildConfig.PRODUCTION) 0L else SystemClock.elapsedRealtime()
                     documentReady()
                     layerScenes.warm()
                     busy = false
                     if (!quietReload) viewerRequest++
                     finishOpen()
                     status = "Çizim hazır"
-                    val elapsed = SystemClock.elapsedRealtime() - started
-                    lastReport.put("firstFrameTotalMs", elapsed)
-                    lastReport.put("readyCallbackMs", started + elapsed - frameReceived)
-                    if (BuildConfig.DEBUG && BuildConfig.READER_BENCH) {
-                        val fields = arrayOf("dwgReader", "cacheHit", "segments", "sourceBytes", "nativeCallWallMs",
-                            "copyHashMs", "firstFrameTotalMs", "geometryMs", "planMs", "decodeMs")
-                        android.util.Log.i("OccBench", JSONObject(lastReport, fields).toString())
+                    if (!BuildConfig.PRODUCTION) {
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        lastReport.put("firstFrameTotalMs", elapsed)
+                        lastReport.put("readyCallbackMs", started + elapsed - frameReceived)
+                        if (BuildConfig.DEBUG && BuildConfig.READER_BENCH) {
+                            val fields = arrayOf("dwgReader", "cacheHit", "segments", "sourceBytes", "nativeCallWallMs",
+                                "copyHashMs", "firstFrameTotalMs", "geometryMs", "planMs", "decodeMs")
+                            android.util.Log.i("OccBench", JSONObject(lastReport, fields).toString())
+                        }
+                        android.util.Log.i("OpenCadCloudBench", lastReport.toString())
                     }
-                    android.util.Log.i("OpenCadCloudBench", lastReport.toString())
                 },
             )
             .also {
@@ -1125,7 +1141,8 @@ class MainActivity : ComponentActivity() {
     private fun listMarkups(done: (Result<List<MarkupEntry>>) -> Unit) {
         if (!busy && !saving && currentOriginal != null) {
             markupCatalog.get(draftBinding)?.let {
-                if (BuildConfig.DEBUG && android.util.Log.isLoggable("OccCatalog", android.util.Log.DEBUG))
+                if (!BuildConfig.PRODUCTION && BuildConfig.DEBUG &&
+                    android.util.Log.isLoggable("OccCatalog", android.util.Log.DEBUG))
                     android.util.Log.d("OccCatalog", "cache hit")
                 done(Result.success(it))
                 return
@@ -1160,7 +1177,8 @@ class MainActivity : ComponentActivity() {
         }
         val indexedScene = usesIndexedWriter()
         val generation = serial
-        val trace = BuildConfig.DEBUG && android.util.Log.isLoggable("OccCatalog", android.util.Log.DEBUG)
+        val trace = !BuildConfig.PRODUCTION && BuildConfig.DEBUG &&
+            android.util.Log.isLoggable("OccCatalog", android.util.Log.DEBUG)
         val started = SystemClock.elapsedRealtime()
         val ox = lastReport.optDouble("modelOriginX", Double.NaN)
         val oy = lastReport.optDouble("modelOriginY", Double.NaN)
@@ -1199,7 +1217,7 @@ class MainActivity : ComponentActivity() {
                                 if (isDestroyed || generation != serial) return@catalogResult
                                 saving = false
                                 if (binding == draftBinding && source == currentOriginal) {
-                                    if (trace) android.util.Log.d("OccCatalog",
+                                    if (!BuildConfig.PRODUCTION && trace) android.util.Log.d("OccCatalog",
                                         "drawing=$drawings ok=" + result.isSuccess +
                                             " copyMs=" + (staged - started) + " listMs=" + (listed - staged) +
                                             " totalMs=" + (SystemClock.elapsedRealtime() - started))
@@ -1361,7 +1379,8 @@ class MainActivity : ComponentActivity() {
                 finishOpen()
                 return@launch
             }
-            openResolved(resolved.uri, force || (BuildConfig.DEBUG && BuildConfig.READER_BENCH),
+            val forceBenchDecode = !BuildConfig.PRODUCTION && BuildConfig.DEBUG && BuildConfig.READER_BENCH
+            openResolved(resolved.uri, force || forceBenchDecode,
                 sourceName, quiet, ramRetry, refreshCloud, resolved.fallback ?: fallback, layerRequest, saved)
         }
     }
@@ -1395,7 +1414,6 @@ class MainActivity : ComponentActivity() {
             layerRequest.specification.isEmpty() -> layerRequest.visibility.specification(modelFrame, keepFrame = true)
             else -> layerRequest.specification
         }
-        fun packetSpec(spec: String) = "ordered-xclip2-v${GpuLayers.FORMAT}/$spec"
         // Reopening a tab must not repack an independently switchable layer.
         // A fallback requested by the visibility worker needs the exact subset.
         val ramRetry = retry != null
@@ -1466,7 +1484,7 @@ class MainActivity : ComponentActivity() {
             if (!exhausted && cause?.isStorageFull() != true) return false
             main.removeCallbacks(timedOut)
             busy = false
-            android.util.Log.i("OccRam", "retryAfterStorageFailure=true")
+            if (!BuildConfig.PRODUCTION) android.util.Log.i("OccRam", "retryAfterStorageFailure=true")
             open(recovery.target, force, recovery.name, quiet, ramRetry = recovery,
                 fallback = fallback.takeIf { recovery.copy == null }, layerRequest = layerRequest, saved = saved)
             return true
@@ -1567,7 +1585,7 @@ class MainActivity : ComponentActivity() {
         }
         main.postDelayed(timedOut, 330000)
         worker.execute {
-            val skipEarly = java.util.concurrent.atomic.AtomicBoolean(false)
+            var lookup: SceneLookup? = null
             var owned: RamScene? = null
             var stagedInput: File? = null
             fun releaseInput() {
@@ -1615,31 +1633,19 @@ class MainActivity : ComponentActivity() {
                 val mayUseDefault = !ramRetry && (requestedSpec.isEmpty() || tryDefaultPacket)
                 val hint = if (!mayUseDefault) null else SceneCache.candidateKey(
                     File(filesDir, "recent-drawings"), source.aliases, source.sizeHint,
-                )?.let { layerCacheKey(it, packetSpec("")) }
+                )?.let { SceneLookup.cacheKey(it, "") }
                 if (id != serial) return@execute
                 // Keep the existing disk reclamation policy for non-default layer selections.
                 val protectedKey = hint.takeIf { requestedSpec.isEmpty() }
                 val ram = if (cacheManager.needsRam(source.sizeHint, protectedKey, quiet, ramRetry)) RamScene() else null
                 owned = ram
                 val (root, noRecords) = cacheManager.workspace(id, ram, source.sizeHint)
-                fun verify(dir: SceneDirectory, speculative: Boolean, expected: String) = verifier.submit<Pair<JSONObject?, Long>> {
-                    val begin = SystemClock.elapsedRealtime()
-                    val value = dir.read { id == serial && !(speculative && skipEarly.get()) }?.let { raw ->
-                        try {
-                            JSONObject(raw).takeIf { it.has("layers") && it.has("gpuMaterials") && it.has("gpuMasks") && it.optBoolean("orderedGpu") &&
-                                it.optInt("layerFormat") == GpuLayers.FORMAT && it.optString("layerSpec") == expected &&
-                                SceneCache.validReport(it::opt) }
-                        } catch (_: org.json.JSONException) {
-                            null
-                        }
-                    }
-                    value to (SystemClock.elapsedRealtime() - begin)
-                }
                 val candidate = if (force || ram != null || !mayUseDefault) null else hint
                     ?: SceneCache.candidateKey(
                         File(filesDir, "recent-drawings"), emptyList(), source.sizeHint, speculate = true,
-                    )?.let { layerCacheKey(it, packetSpec("")) }
-                val early = candidate?.let { verify(SceneDirectory(root, it), true, "") }
+                    )?.let { SceneLookup.cacheKey(it, "") }
+                val packets = SceneLookup(root, verifier, candidate) { id == serial }
+                lookup = packets
                 val input = if (ram != null) File(root, "input-$id.dwg")
                     else File.createTempFile("input-", ".dwg", root).also { stagedInput = it }
                 val ramSource = ram?.let { SceneInput(it::input) }
@@ -1658,35 +1664,10 @@ class MainActivity : ComponentActivity() {
                 val (originalHash, sourceKey, size) = staged
                 val selection = selectionFor(originalHash)
                 val layerSpec = if (layerRequest == null) selection.specification else requestedSpec
-                // Check against the staged content hash and this packet's own
-                // dependency proof. Never infer compatibility from a URI.
-                val defaultKey = layerCacheKey(sourceKey, packetSpec(""))
-                fun verifiedPacket(key: String, directory: SceneDirectory, expected: String) =
-                    SceneCache.verifiedTask(candidate, key, early.takeIf { expected.isEmpty() }) {
-                        skipEarly.set(true)
-                        verify(directory, false, expected)
-                    }
-                val reusable = if (tryDefaultPacket && layerSpec.isNotEmpty() && ram == null) {
-                    verifiedPacket(defaultKey, SceneDirectory(root, defaultKey), "").takeIf { task ->
-                        val report = task.get().first ?: return@takeIf false
-                        try {
-                            canReuseDefaultLayers(selection.visibility, GpuLayers.read(report), report.drawingLayers())
-                        } catch (_: org.json.JSONException) {
-                            false
-                        }
-                    }
-                } else null
-                val key = if (reusable != null || layerSpec.isEmpty()) defaultKey
-                    else layerCacheKey(sourceKey, packetSpec(layerSpec))
+                val packet = packets.resolve(sourceKey, layerSpec, selection.visibility,
+                    tryDefaultPacket && ram == null, force || ram != null, largeOpen && !warming, ::prepareDecoder)
+                val (key, directory, verification) = packet
                 val output = File(root, "$key.scene")
-                val directory = SceneDirectory(root, key)
-                if (largeOpen && !warming && reusable == null && !File(root, "$key.occ").exists()) prepareDecoder()
-                // Never accept a speculative result based on URI, size or name.
-                val verification = when {
-                    force || ram != null -> null
-                    reusable != null -> reusable
-                    else -> verifiedPacket(key, directory, layerSpec)
-                }
                 if (id != serial) throw java.util.concurrent.CancellationException()
                 val am = getSystemService(android.app.ActivityManager::class.java)
                 val renderer = RendererController(am, output, ram, ramSource, verifier) { id == serial }
@@ -1776,7 +1757,8 @@ class MainActivity : ComponentActivity() {
                         .put("device", Build.MANUFACTURER + " " + Build.MODEL)
                         .put("android", Build.VERSION.RELEASE)
                         .put("engine", json.optString("dwgReader", "Unknown"))
-                    if (BuildConfig.DEBUG && BuildConfig.READER_BENCH) json.put("cacheHit", cached)
+                    if (!BuildConfig.PRODUCTION && BuildConfig.DEBUG && BuildConfig.READER_BENCH)
+                        json.put("cacheHit", cached)
                     if (original != null && ram == null && id == serial) {
                         val value = TabScene(data,snaps,json.toString(),original,saveTarget.toString(),originalHash,early,key)
                         if (cached) retainScene(value) else pendingScene = value
@@ -1865,7 +1847,7 @@ class MainActivity : ComponentActivity() {
                                     directory.discardIncomplete()
                                     cacheManager.trim(root, key, OutlineCache.forDrawing(this@MainActivity, sourceKey))
                                 }
-                                android.util.Log.i("OccScene", "committed=$committed ms=" +
+                                if (!BuildConfig.PRODUCTION) android.util.Log.i("OccScene", "committed=$committed ms=" +
                                     (SystemClock.elapsedRealtime() - begin))
                             } catch (e: Exception) {
                                 main.post {
@@ -1924,7 +1906,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             } catch (e: Exception) {
-                skipEarly.set(true)
+                lookup?.cancelSpeculation()
                 releaseInput()
                 owned?.close()
                 main.post {

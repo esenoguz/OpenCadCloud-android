@@ -113,4 +113,6 @@ internal fun DrawingSettings(
             },
         )
     }
+    SupportEntry()
+    DeleteAccountEntry()
 }

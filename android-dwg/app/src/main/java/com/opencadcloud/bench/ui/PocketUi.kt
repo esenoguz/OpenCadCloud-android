@@ -854,7 +854,7 @@ internal fun PocketUi(
                     }
                 }
             if (route == "viewer" && loaded && tool.isEmpty())
-                viewer?.let { MarkupTextEdit(it, draftBinding, saving || busy, ::visibleMarkups, onMarkupChange) }
+                viewer?.let { markupTextEdit(it, draftBinding, saving || busy, ::visibleMarkups, onMarkupChange) }
             if (page == "viewer" && tool == "pen")
                 viewer?.let { view ->
                     // Saving publishes the hash before the new frame and pen handles are ready.
@@ -1482,7 +1482,7 @@ internal fun PocketUi(
                                     DockButton(
                                         "edit",
                                         ui("Çizim"),
-                                        tool == "drawMenu",
+                                        selected = tool == "drawMenu",
                                         modifier = Modifier.weight(1f),
                                         enabled = canDraw,
                                     ) {
@@ -1491,7 +1491,7 @@ internal fun PocketUi(
                                 DockButton(
                                     "settings",
                                     ui("İşlemler"),
-                                    tool == "fileActions",
+                                    selected = tool == "fileActions",
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     tool = if (tool == "fileActions") "" else "fileActions"
@@ -1503,7 +1503,7 @@ internal fun PocketUi(
                                 DockButton(
                                     "pin",
                                     ui("Takip"),
-                                    popup,
+                                    selected = popup,
                                     modifier = Modifier.weight(1f),
                                     enabled = loaded && !busy && !saving,
                                 ) {
@@ -1569,7 +1569,7 @@ internal fun PocketUi(
                                 DockButton(
                                     "menu",
                                     ui("Menü"),
-                                    dockPage == "hub",
+                                    selected = dockPage == "hub",
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     navigate("hub")

@@ -13,7 +13,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -50,13 +51,16 @@ internal fun DrawingPhotoList(
         )
         return
     }
-    val screen = LocalConfiguration.current
-    val twoColumns = screen.screenWidthDp > screen.screenHeightDp && photos.size > 1
+    val window = LocalWindowInfo.current.containerSize
+    val twoColumns = window.height > 0 && window.width > window.height && photos.size > 1
+    val maxHeight = with(LocalDensity.current) {
+        if (window.height > 0) window.height.toDp() * .92f else 480.dp
+    }
     val colors = MaterialTheme.colorScheme
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
             modifier = Modifier.widthIn(max = if (twoColumns) 920.dp else 540.dp)
-                .fillMaxWidth(.95f).heightIn(max = (screen.screenHeightDp * .92f).dp),
+                .fillMaxWidth(.95f).heightIn(max = maxHeight),
             shape = RoundedCornerShape(26.dp),
             color = colors.surface,
         ) {

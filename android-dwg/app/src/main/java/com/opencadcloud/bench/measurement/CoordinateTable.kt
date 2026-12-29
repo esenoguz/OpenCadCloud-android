@@ -156,7 +156,7 @@ internal fun BoxScope.CoordinatePanel(
     val rows = remember(points, frame, showZ, table) {
         if (frame == null) emptyList() else coordinateRows(points, frame, table, showZ)
     }
-    val labels = if (showZ) listOf("No", "X", "Y", "Z") else listOf("No", "X", "Y")
+    val labels = if (showZ) listOf("#", "X", "Y", "Z") else listOf("#", "X", "Y")
     val units = if (showZ) 66 else 46
     val layout = LocalAppLayout.current
     if (confirm) AlertDialog(

@@ -14,7 +14,7 @@ internal class VulkanDrawingView(
     context: Context,
     private val firstFrame: (RenderScene) -> Unit,
     private val failed: (Throwable) -> Unit,
-) : SurfaceView(context), SurfaceHolder.Callback {
+) : DrawingSurface(context), SurfaceHolder.Callback {
     private val thread = HandlerThread("CAD-Vulkan", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val worker = Handler(thread.looper)
     private val acquisition = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
@@ -139,8 +139,7 @@ internal class VulkanDrawingView(
     }
     private val retryFrame = Runnable { requestRender() }
     private var retryMs = 2L
-    @Volatile internal var benchmarkFrame: ((Boolean) -> Unit)? = null
-    private val traceFrames = android.util.Log.isLoggable("OccFrame", android.util.Log.VERBOSE)
+    private val traceFrames = !BuildConfig.PRODUCTION && android.util.Log.isLoggable("OccFrame", android.util.Log.VERBOSE)
     private var motionUntil = 0L
     private var frameMs = 1000f / 60f
     private var settleMs = 50L
@@ -254,7 +253,7 @@ internal class VulkanDrawingView(
         styleDirty = true
         scene.releaseUploadedBlocks()
         scene.releaseUploadedPages()
-        android.util.Log.i("OccUpload", "resumedTabBytes=${tab.bytes}")
+        if (!BuildConfig.PRODUCTION) android.util.Log.i("OccUpload", "resumedTabBytes=${tab.bytes}")
     }
     private var loadedLevels = IntRange.EMPTY
     private var loadedArea: FrameCoverage? = null
@@ -377,7 +376,7 @@ internal class VulkanDrawingView(
             if (info.lowMemory || am.isLowRamDevice) 0 else uploadBytes).toInt()
         if (required && limit < 48 * 1024 * 1024) throw SceneMemoryException()
         if (!required && (info.lowMemory || am.isLowRamDevice)) return 0
-        android.util.Log.i(
+        if (!BuildConfig.PRODUCTION) android.util.Log.i(
             "OpenCadCloudGpu",
             "budgetBytes=$limit availableBytes=${info.availMem} totalBytes=${info.totalMem}",
         )
@@ -513,7 +512,7 @@ internal class VulkanDrawingView(
                 discardInactive()
                 budget = memoryBudget(uploadBytes = staticBytes).toLong()
             }
-            android.util.Log.i("OpenCadCloudGpu", "level=$level staticBytes=$staticBytes")
+            if (!BuildConfig.PRODUCTION) android.util.Log.i("OpenCadCloudGpu", "level=$level staticBytes=$staticBytes")
             val createStart = android.os.SystemClock.elapsedRealtime()
             val pipeline = PipelineStore.read(context.cacheDir)
             handle = lifetime.use(token) {
@@ -537,7 +536,7 @@ internal class VulkanDrawingView(
             pendingPipeline = if (s.volatileStorage) 0L else handle
             s.releaseUploadedBlocks()
             if (!pendingLines) s.releaseUploadedPages()
-            android.util.Log.i("OccUpload", "earlyPack=${early != null} packMs=${createStart - prepareStart} createMs=${created - createStart} releaseMs=${android.os.SystemClock.elapsedRealtime() - created}")
+            if (!BuildConfig.PRODUCTION) android.util.Log.i("OccUpload", "earlyPack=${early != null} packMs=${createStart - prepareStart} createMs=${created - createStart} releaseMs=${android.os.SystemClock.elapsedRealtime() - created}")
             hasWeightedPreview = VulkanNative.hasWeightedPreview(handle)
             loadedLevels = data.residentLevels
             loadedArea = data.coverage
@@ -621,7 +620,7 @@ internal class VulkanDrawingView(
             worker.postDelayed(retryFrame, retryMs)
             return
         }
-        if (BuildConfig.READER_BENCH) benchmarkFrame?.invoke(displayLevel != level || submitted == 2)
+        if (BuildConfig.READER_BENCH) frameSubmitted(displayLevel != level || submitted == 2)
         lastPresented = next
         if (moving) {
             val now = android.os.SystemClock.uptimeMillis()
@@ -636,7 +635,7 @@ internal class VulkanDrawingView(
         }
         needsRefinement = displayLevel != level || submitted == 2
         if (moving && needsRefinement) scheduleRefine()
-        if (traceFrames) android.util.Log.v("OccFrame", "level=$displayLevel target=$level t=" + android.os.SystemClock.elapsedRealtimeNanos())
+        if (!BuildConfig.PRODUCTION && traceFrames) android.util.Log.v("OccFrame", "level=$displayLevel target=$level t=" + android.os.SystemClock.elapsedRealtimeNanos())
         val notify = first
         val layerFrame = layerFramePending
         layerFramePending = false
@@ -649,7 +648,7 @@ internal class VulkanDrawingView(
                 }
                 if (notify) firstFrame(s)
                 if (layerFrame) {
-                    android.util.Log.i("LayerFrame", "{\"vulkan\":true,\"exact\":${s.gpuLayers?.ordered != false}}")
+                    if (!BuildConfig.PRODUCTION) android.util.Log.i("LayerFrame", "{\"vulkan\":true,\"exact\":${s.gpuLayers?.ordered != false}}")
                 }
             }
         }
@@ -956,7 +955,7 @@ internal class VulkanDrawingView(
                 worker.postDelayed({ enqueue { if (loaded === s && streaming) trimCache(false) } }, retryMs)
             } else requestRender()
         }
-        android.util.Log.i("OccTiles", "trim critical=$critical streaming=$streaming")
+        if (!BuildConfig.PRODUCTION) android.util.Log.i("OccTiles", "trim critical=$critical streaming=$streaming")
     }
 
     private val memoryCallbacks = object : android.content.ComponentCallbacks2 {

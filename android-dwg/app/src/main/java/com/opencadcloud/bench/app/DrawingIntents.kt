@@ -23,7 +23,7 @@ internal fun drawingReportChooser(filename: String, reportText: String): Intent 
         Intent(Intent.ACTION_SEND)
             .setType("text/plain")
             .putExtra(Intent.EXTRA_TEXT, "$filename\n$reportText\nVulkan 1.1+"),
-        "Test raporu",
+        ui("Paylaş"),
     )
 
 internal fun drawingLinkChooser(name: String, link: String): Intent =
@@ -32,7 +32,7 @@ internal fun drawingLinkChooser(name: String, link: String): Intent =
             .setType("text/plain")
             .putExtra(Intent.EXTRA_TEXT, link)
             .putExtra(Intent.EXTRA_SUBJECT, name),
-        "Link paylaş",
+        ui("Link paylaş"),
     )
 
 // A RAM save grants file actions on the library copy only. It never grants
@@ -109,5 +109,5 @@ internal fun Context.drawingFileChooser(name: String, uri: Uri): Intent {
             .putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     send.clipData = android.content.ClipData.newUri(contentResolver, name, uri)
-    return Intent.createChooser(send, "DWG paylaş")
+    return Intent.createChooser(send, ui("DWG paylaş"))
 }

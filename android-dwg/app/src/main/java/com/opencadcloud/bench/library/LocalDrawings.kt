@@ -205,24 +205,33 @@ class LocalDrawings(private val root: File) {
         return file
     }
 
-    internal fun saveRecovery(name: String, source: File, sha256: String): Saved =
-        saveVerified(recoveryDrawingName(name), source, sha256, reuse = false)
+    // A writable provider entry must never share an inode with a live recovery job.
+    // The exact indexed name lets a restarted job find its own publication.
+    @Synchronized
+    internal fun saveRecovery(name: String, source: File, sha256: String, indexedName: String? = null): File {
+        val filename = indexedName ?: recoveryDrawingName(drawingStem(name))
+        val target = recoveryTarget(filename, sha256)
+        val dir = requireNotNull(target.parentFile)
+        check(dir.isDirectory || dir.mkdirs()) { "Kayıt klasörü oluşturulamadı." }
+        check(!target.exists() && !CadTextGlyphs.sidecar(target).exists()) { "Yeni kopya oluşturulamadı." }
+        publishDrawingCopy(source, target, sha256)
+        return target
+    }
 
     /** The caller has already copied and hashed this immutable private DWG. */
     @Synchronized
     fun saveVerified(
-        name: String, source: File, sha256: String, reuse: Boolean = true, exactName: Boolean = false,
+        name: String, source: File, sha256: String, reuse: Boolean = true,
     ): Saved {
         require(sha256.matches(Regex("[a-f0-9]{64}")) && source.isFile)
         root.mkdirs()
         val dir = File(root, sha256)
-        if (reuse && !exactName) matchingCopy(dir, sha256)
+        if (reuse) matchingCopy(dir, sha256)
             ?.let {
                 return Saved(LocalDrawing(it, it.name, it.length()), false)
             }
         check(dir.isDirectory || dir.mkdir()) { "Kayıt klasörü oluşturulamadı." }
         val target = localDrawingTarget(dir, name)
-        if (exactName) check(target.name == name) { "Yeni kopya oluşturulamadı." }
         // An independent directory entry survives cache eviction; no second 50 MB
         // hash/copy is needed on the same private filesystem. Other filesystems copy.
         try {

@@ -1,0 +1,12 @@
+allprojects { p ->
+    if (p.path == ':app') {
+        p.tasks.register('runtimeLicenseInputs') {
+            doLast {
+                def runtime = p.configurations.releaseRuntimeClasspath
+                runtime.resolvedConfiguration.resolvedArtifacts.sort { it.moduleVersion.id.toString() }.each {
+                    println([it.moduleVersion.id, it.file.absolutePath].join('|'))
+                }
+            }
+        }
+    }
+}

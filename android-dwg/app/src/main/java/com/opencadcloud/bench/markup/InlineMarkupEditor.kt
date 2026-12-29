@@ -71,8 +71,8 @@ internal fun InlineMarkupEditor(
     val transformation = remember { VisualTransformation(::markupTransform) }
     val layout = LocalAppLayout.current
     var available by remember { mutableStateOf(IntSize.Zero) }
-    var visibleHeight by remember { mutableStateOf(0) }
-    var footer by remember { mutableStateOf(0) }
+    var visibleHeight by remember { mutableIntStateOf(0) }
+    var footer by remember { mutableIntStateOf(0) }
     var dragged by remember { mutableStateOf(false) }
     if (!dragged) {
         // Android may keep its on-screen keyboard open with a physical keyboard attached.

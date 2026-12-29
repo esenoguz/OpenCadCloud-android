@@ -11,3 +11,10 @@ static inline int __android_log_print(int priority, const char* tag, const char*
  fputc('\n',stderr);return n;
 }
 #endif
+
+// Discard diagnostic arguments before evaluation, including per-frame counters.
+#ifdef OCC_PRODUCTION
+#define OCC_LAB_LOG(...) ((void)0)
+#else
+#define OCC_LAB_LOG(...) __android_log_print(__VA_ARGS__)
+#endif

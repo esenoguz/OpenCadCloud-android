@@ -86,7 +86,7 @@ internal fun tryExternalLine(
         5 -> " DELETE"
         else -> ""
     }
-    android.util.Log.i("OccWriter", "ACadRust preserved external LINE$suffix")
+    if (!BuildConfig.PRODUCTION) android.util.Log.i("OccWriter", "ACadRust preserved external LINE$suffix")
     return true
 }
 
@@ -111,7 +111,7 @@ private fun appendBlockCopy(
         }
     }
     check(broker.size(output) in range)
-    android.util.Log.i("OccWriter", "ACadRust verified block-view $kind copy")
+    if (!BuildConfig.PRODUCTION) android.util.Log.i("OccWriter", "ACadRust verified block-view $kind copy")
     return true
 }
 
@@ -170,7 +170,7 @@ internal fun tryExternalMarkup(
                 else -> ""
             }
     }
-    android.util.Log.i("OccWriter", "ACadRust preserved external $label")
+    if (!BuildConfig.PRODUCTION) android.util.Log.i("OccWriter", "ACadRust preserved external $label")
     return true
 }
 
@@ -198,7 +198,7 @@ private fun writeCatalog(output: String, catalog: ByteArray) {
 internal fun writePlanCatalog(input: String, key: String, operation: Int, output: String) {
     val bytes = checkNotNull(planBytes(input, key))
     writeCatalog(output, CadEngine.catalog(bytes, operation))
-    android.util.Log.i("OccCatalog", "reader=ACadRust operation=$operation")
+    if (!BuildConfig.PRODUCTION) android.util.Log.i("OccCatalog", "reader=ACadRust operation=$operation")
 }
 
 // Selection only. Unsupported inputs leave the catalog path untouched.
@@ -235,7 +235,7 @@ internal fun tryExternalCatalog(
         else -> CadEngine.externalPenCatalog(bytes)
     } ?: return false
     writeCatalog(output, catalog)
-    android.util.Log.i("OccCatalog", "reader=ACadRust operation=$operation external=$kind")
+    if (!BuildConfig.PRODUCTION) android.util.Log.i("OccCatalog", "reader=ACadRust operation=$operation external=$kind")
     return true
 }
 

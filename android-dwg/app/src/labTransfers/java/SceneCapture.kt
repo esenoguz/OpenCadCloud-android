@@ -37,7 +37,7 @@ internal fun captureScene(context: Context, scene: RenderScene, file: File): Byt
             acquired = VulkanNative.acquire(renderer)
         }
         check(acquired == 1)
-        VulkanNative.capture(renderer, file.path)
+        LabFrameCapture.capture(renderer, file.path)
         check(VulkanNative.draw(renderer, .9f * height / width, .9f, 0f, 0f, 2,
             0f, 0f, 0f, 0f, 0, false, 0) == 1)
         check(file.length() == 4L * width * height)
@@ -49,4 +49,8 @@ internal fun captureScene(context: Context, scene: RenderScene, file: File): Byt
         surface.release()
         texture.release()
     }
+}
+
+private object LabFrameCapture {
+    external fun capture(handle: Long, path: String)
 }

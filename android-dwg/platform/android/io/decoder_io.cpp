@@ -44,10 +44,17 @@ int result(JNIEnv* env, jint value) {
     if (value < 0) { errno = -value; return -1; }
     return value;
 }
+int pathAllocationFailed(JNIEnv* env) {
+    // The libc caller consumes errno and may continue on the same JNI thread.
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    errno = ENOMEM;
+    return -1;
+}
 int capabilityOpen(const char* path, int flags) {
     Environment scope;
     if (!scope.env) { errno = EIO; return -1; }
     auto name = scope.env->NewStringUTF(path);
+    if (!name) return pathAllocationFailed(scope.env);
     auto value = scope.env->CallStaticIntMethod(files, openMethod, name, flags);
     scope.env->DeleteLocalRef(name);
     return result(scope.env, value);
@@ -56,7 +63,12 @@ int capabilityAlter(const char* source, const char* destination) {
     Environment scope;
     if (!scope.env) { errno = EIO; return -1; }
     auto from = scope.env->NewStringUTF(source);
+    if (!from) return pathAllocationFailed(scope.env);
     auto to = destination ? scope.env->NewStringUTF(destination) : nullptr;
+    if (destination && !to) {
+        scope.env->DeleteLocalRef(from);
+        return pathAllocationFailed(scope.env);
+    }
     auto value = scope.env->CallStaticIntMethod(files, alterMethod, from, to);
     scope.env->DeleteLocalRef(from);
     if (to) scope.env->DeleteLocalRef(to);
@@ -67,14 +79,28 @@ extern "C" JNIEXPORT void JNICALL Java_com_opencadcloud_bench_NativeEngine_insta
 #ifdef OCC_TRACK_STORAGE
     storageFull.store(false, std::memory_order_relaxed);
 #endif
-    env->GetJavaVM(&vm);
+    if (files) return;
+    if (env->GetJavaVM(&vm) != JNI_OK) {
+        if (env->ExceptionCheck()) return;
+        if (auto error = env->FindClass("java/lang/IllegalStateException"))
+            env->ThrowNew(error, "Cannot initialize decoder file broker");
+        return;
+    }
     auto local = env->FindClass("com/opencadcloud/bench/DecodeFiles");
     if (!local) return;
+    // Publish the broker only after all lookups succeed. JNI releases the
+    // local class reference on return and propagates any lookup exception.
+    openMethod = env->GetStaticMethodID(local, "open", "(Ljava/lang/String;I)I");
+    if (!openMethod) return;
+    temporaryMethod = env->GetStaticMethodID(local, "temporary", "()I");
+    if (!temporaryMethod) return;
+    alterMethod = env->GetStaticMethodID(local, "alter", "(Ljava/lang/String;Ljava/lang/String;)I");
+    if (!alterMethod) return;
     files = static_cast<jclass>(env->NewGlobalRef(local));
-    env->DeleteLocalRef(local);
-    openMethod = env->GetStaticMethodID(files, "open", "(Ljava/lang/String;I)I");
-    temporaryMethod = env->GetStaticMethodID(files, "temporary", "()I");
-    alterMethod = env->GetStaticMethodID(files, "alter", "(Ljava/lang/String;Ljava/lang/String;)I");
+    if (!files && !env->ExceptionCheck()) {
+        if (auto error = env->FindClass("java/lang/OutOfMemoryError"))
+            env->ThrowNew(error, "Cannot retain decoder file broker");
+    }
 }
 extern "C" int __real_open(const char*, int, ...);
 extern "C" FILE* __real_fopen(const char*, const char*);

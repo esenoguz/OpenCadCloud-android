@@ -261,7 +261,7 @@ internal fun PenOverlay(
     val edits = history.current
     var error by remember(binding, hiddenLayers) { mutableStateOf<String?>(null) }
     val catalog = rememberPenCatalog(binding, hiddenLayers, saving, edits.erased, load) {
-        error = "Kayıtlı kalem çizgileri yüklenemedi."
+        error = ui("Kayıtlı kalem çizgileri yüklenemedi.")
     }
     if (edits.erased.isNotEmpty()) {
         if (catalog == null) {
@@ -408,11 +408,11 @@ internal fun PenOverlay(
                     TextButton(enabled=ready && history.canUndo, onClick={ update(history.undo()) },
                         modifier=Modifier.weight(1f)) { DockLabel("undo",ui("Geri al")) }
                     DockButton(
-                        "edit", ui("Sadece Kalem"), pen.penOnly,
+                        "edit", ui("Sadece Kalem"), selected = pen.penOnly,
                         modifier = Modifier.weight(1f), enabled = ready,
                     ) { pen.togglePenOnly() }
                     DockButton(
-                        "line", ui("Linear"), pen.straight,
+                        "line", ui("Linear"), selected = pen.straight,
                         modifier = Modifier.weight(1f), enabled = ready && !erase,
                     ) { pen.toggleStraight() }
                     TextButton(enabled=ready,onClick={

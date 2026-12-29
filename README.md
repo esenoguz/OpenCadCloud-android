@@ -1,9 +1,13 @@
-# OpenCadCloud ACadRust for Android
+# OpenCadCloud Android with ACadRust
 
-ARM64 lab release v1.1.0-lab.586 includes lossless geometry and snap cache compression, shared block data, and adaptive disk retention for up to ten drawings.
-Application ID com.opencadcloud.acadrust.lab, internal version 1.1.0 (2).
-The reference lab APK SHA-256 is 30E755E6159C872BD9BB8FBB5D6EA3C78DBB0A99F2B7DEA976FC820B383AA7FD.
-It is a standalone test package signed with a local development key. No private signing material is included.
+Private ARM64 pre-release v1.1.0-lab.587. The lab APK is for internal testing
+only. The Play candidate uses com.opencadcloud.dwgviewer 1.1.0 (10100).
+See [production build instructions](verification/SOURCE-README.md) for
+licensing and source distribution. Never upload the lab APK to Google Play.
+
+The companion lab package uses com.opencadcloud.acadrust.lab 1.1.0 (2).
+APK SHA-256 BDB1DF0B91C83DB1A085B54FDBC117CE747BF8E2CCD5B865F226414F11948F80.
+No signing keys are included.
 
 ## Build
 

@@ -69,7 +69,7 @@ internal class LayerScenes(context: Context) {
         val scene = ready[initial]?.data ?: return
         val bytes = scene.lineGpuBytes.toLong() + scene.fillGpuBytes
         pending.addAll(warmSelections(inventory, likely, bytes, scene.unusedLayers, ::canShow))
-        Log.i("LayerPrepare", "unused=${scene.unusedLayers.size} total=${inventory.size} queued=${pending.size}")
+        if (!BuildConfig.PRODUCTION) Log.i("LayerPrepare", "unused=${scene.unusedLayers.size} total=${inventory.size} queued=${pending.size}")
         warmNext()
     }
 
@@ -106,7 +106,7 @@ internal class LayerScenes(context: Context) {
                 return
             }
         }
-        Log.i("LayerPrepare", "ready=true hidden=${inventory.count { !it.visible }} variants=${ready.size}")
+        if (!BuildConfig.PRODUCTION) Log.i("LayerPrepare", "ready=true hidden=${inventory.count { !it.visible }} variants=${ready.size}")
     }
 
     fun preview(next: LayerVisibility, view: DrawingView?) {
@@ -170,7 +170,7 @@ internal class LayerScenes(context: Context) {
             running == key -> "inFlight"
             else -> "new"
         }
-        Log.i("LayerSelect", "mode=$mode")
+        if (!BuildConfig.PRODUCTION) Log.i("LayerSelect", "mode=$mode")
         // Both a cache hit and LayerPreparation's completion run on the main looper.
         // Reapply even the initial palette when coming back from a previous edit.
         fun display(packet: PreparedLayer?) {

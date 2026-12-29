@@ -136,6 +136,7 @@ class SnapIndex private constructor(
 
     // Compare decoded data to XYZ6/7 captures on demand, outside the opening path.
     internal fun decodedSnapChecksum(): Long? {
+        if (BuildConfig.PRODUCTION) return null
         val a = attributes ?: return null
         val crc = java.util.zip.CRC32()
         val batch = ByteBuffer.allocate(28 * 1024).order(ByteOrder.LITTLE_ENDIAN)

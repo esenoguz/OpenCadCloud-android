@@ -3,6 +3,16 @@ import java.util.zip.ZipFile
 import kotlin.math.abs
 
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id("org.jetbrains.kotlin.plugin.compose") }
+val production = providers.gradleProperty("playProduction").orNull == "true"
+if (production) {
+    val labOptions = listOf("labRelease", "labTransfers", "readerBench", "profileReader",
+        "rustDev", "sceneChecks", "snapReplay", "ramFirst", "parallelPrepare")
+    check(labOptions.none { providers.gradleProperty(it).isPresent }) {
+        "Build Play bundles without lab or profiling overrides"
+    }
+    layout.buildDirectory.set(layout.projectDirectory.dir("build/play"))
+    androidComponents.beforeVariants(androidComponents.selector().withBuildType("debug")) { it.enable = false }
+}
 val writerAbis = listOf("arm64-v8a")
 val writerLibraries = listOf("cgwriterio", "cgmarkup", "cgmarkupcontainer")
 android {
@@ -11,26 +21,28 @@ android {
  compileSdk = 36
  ndkVersion = "27.2.12479018"
  defaultConfig {
-  applicationId = "com.opencadcloud.acadrust.lab"
+  applicationId = if (production) "com.opencadcloud.dwgviewer" else "com.opencadcloud.acadrust.lab"
+  buildConfigField("boolean", "PRODUCTION", production.toString())
   testInstrumentationRunner = "com.opencadcloud.bench.DrawingDeviceChecks"
-  manifestPlaceholders["appLabel"] = "OpenCadCloud ACadRust"
+  manifestPlaceholders["appLabel"] = if (production) "OpenCadCloud" else "OpenCadCloud ACadRust"
   minSdk = 26
   targetSdk = 36
-  versionCode = 2
+  versionCode = if (production) 10100 else 2
   versionName = "1.1.0"
-  val readerBench = providers.gradleProperty("readerBench").orNull == "true"
+  val readerBench = !production && providers.gradleProperty("readerBench").orNull == "true"
   buildConfigField("boolean", "READER_BENCH", readerBench.toString())
   buildConfigField("boolean", "RAM_FIRST", providers.gradleProperty("ramFirst").orElse("true").get())
   buildConfigField("boolean", "PARALLEL_PREPARE", providers.gradleProperty("parallelPrepare").orElse("true").get())
 
   externalNativeBuild {
    cmake {
+    arguments += "-DOCC_PRODUCTION=" + (if (production) "ON" else "OFF")
     arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
    }
   }
  }
  // Dependencies must not introduce incomplete 32-bit ABIs into the App Bundle.
- packaging { jniLibs.excludes += setOf("**/armeabi-v7a/**", "**/x86/**") }
+ packaging { jniLibs.excludes += setOf("**/armeabi-v7a/**", "**/x86/**", "**/x86_64/**") }
  splits {
   abi {
    isEnable = true
@@ -42,12 +54,14 @@ android {
  buildFeatures { compose = true; buildConfig = true; aidl = true }
 
  sourceSets.getByName("main").java.srcDirs("../OpenCadCloud-Viewer/text/java", "../OpenCadCloud-Viewer/text/android")
+ sourceSets.getByName("main").java.srcDir(if (production) "src/play/java" else "src/lab/java")
  sourceSets.getByName("debug").jniLibs.setSrcDirs(emptyList<String>())
  externalNativeBuild { cmake { path = file("../OpenCadCloud-Viewer/CMakeLists.txt"); version = "3.22.1" } }
  buildTypes {
   getByName("release") {
    isDebuggable = providers.gradleProperty("profileReader").orNull == "true"
    isMinifyEnabled = false
+   if (production) ndk.debugSymbolLevel = "SYMBOL_TABLE"
    // Optional release-mode benchmark, signed only with the isolated lab key.
    if (providers.gradleProperty("labRelease").orNull == "true") {
     check(!isDebuggable)
@@ -60,7 +74,6 @@ android {
 }
 dependencies {
  implementation("androidx.camera:camera-camera2:1.4.2")
- implementation("androidx.camera:camera-lifecycle:1.4.2")
  implementation("androidx.camera:camera-view:1.4.2")
  implementation("androidx.exifinterface:exifinterface:1.3.7")
  implementation("androidx.graphics:graphics-path:1.0.1")
@@ -98,8 +111,10 @@ fun registerLabVerification(variant: String) {
     }
  }
 }
-registerLabVerification("Debug")
-registerLabVerification("Release")
+if (!production) {
+ registerLabVerification("Debug")
+ registerLabVerification("Release")
+}
 
 // Keep the canonical font JSON and notices in source. Ship the exact float
 // payload used by the renderer, without a second copy of the JSON in the APK.

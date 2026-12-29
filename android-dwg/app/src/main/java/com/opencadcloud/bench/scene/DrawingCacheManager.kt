@@ -54,7 +54,7 @@ internal class DrawingCacheManager(private val context: Context) {
             ram.inputBudget = (allowance.toLong() - 64L) * 1048576L
             if (info.lowMemory || ram.inputBudget < maxOf(1L, sizeHint))
                 throw SceneMemoryException()
-            android.util.Log.i("OccRam", "volatile=true freeBytes=${noBackupFilesDir.usableSpace}")
+            if (!BuildConfig.PRODUCTION) android.util.Log.i("OccRam", "volatile=true freeBytes=${noBackupFilesDir.usableSpace}")
             Workspace(File(noBackupFilesDir, "volatile-$id"), true)
         } else {
             val root = SceneCache.workspace(noBackupFilesDir, version)

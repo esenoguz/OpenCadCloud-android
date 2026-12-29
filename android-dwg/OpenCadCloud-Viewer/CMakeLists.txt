@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(opencadcloud LANGUAGES C CXX)
+option(OCC_PRODUCTION "Exclude lab capture and profiling code" OFF)
+if(OCC_PRODUCTION)
+  add_compile_definitions(OCC_PRODUCTION=1)
+endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 add_library(opencadcloud SHARED

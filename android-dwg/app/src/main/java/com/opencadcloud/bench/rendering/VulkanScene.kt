@@ -367,10 +367,6 @@ internal object VulkanNative {
     external fun hasWeightedPreview(handle: Long): Boolean
     external fun style(handle: Long, color: Int, light: Boolean, lineweights: Boolean)
 
-    external fun capture(handle: Long, path: String)
-
-    external fun stats(handle: Long): String
-
     external fun resize(handle: Long, surface: android.view.Surface?): Boolean
     external fun destroy(handle: Long)
 }

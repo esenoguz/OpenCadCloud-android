@@ -75,7 +75,7 @@ class DrawingDocumentsProvider : DocumentsProvider() {
                 key,
                 when (key) {
                     Document.COLUMN_DOCUMENT_ID -> id
-                    Document.COLUMN_DISPLAY_NAME -> if (id == "root") "Dosyalarım" else file.name
+                    Document.COLUMN_DISPLAY_NAME -> if (id == "root") AppLanguage.libraryTitle(requireNotNull(context)) else file.name
                     Document.COLUMN_MIME_TYPE ->
                         if (file.isDirectory) Document.MIME_TYPE_DIR else "image/vnd.dwg"
                     Document.COLUMN_FLAGS ->

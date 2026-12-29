@@ -9,6 +9,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
@@ -24,9 +26,16 @@ internal object AppLanguage {
         private set
     var choices: List<AppLocale> = emptyList()
         private set
+    private var loadedCode: String? = null
     @Volatile private var messages = UiMessages(emptyMap())
 
+    @Synchronized
     fun initialize(context: Context) {
+        if (choices.isNotEmpty()) {
+            // Re-resolve the device language on activity recreation.
+            applySelection(context, selected)
+            return
+        }
         val data = JSONArray(context.assets.open("locales/languages.json").bufferedReader().use { it.readText() })
         val nameOrder = java.text.Collator.getInstance(java.util.Locale.ENGLISH)
         choices = List(data.length()) { i -> data.getJSONObject(i).let {
@@ -39,19 +48,36 @@ internal object AppLanguage {
                 else -> nameOrder.compare(left.name, right.name)
             }
         }
-        select(context, context.getSharedPreferences("appearance", 0).getString("language", "") ?: "")
+        val saved = context.getSharedPreferences("appearance", 0).getString("language", "").orEmpty()
+        applySelection(context, saved)
     }
 
     fun select(context: Context, requested: String) {
-        selected = requested.takeIf { value -> choices.any { it.code == value } } ?: ""
-        val device = android.content.res.Resources.getSystem().configuration.locales
-        val tags = List(device.size()) { device[it].toLanguageTag() }
-        val resolved = if (selected.isNotEmpty()) selected else LocaleSelection.resolve(tags, choices.map { it.code }.toSet())
+        applySelection(context, requested)
+        context.getSharedPreferences("appearance", 0).edit().putString("language", selected).apply()
+    }
+
+    @Synchronized
+    private fun applySelection(context: Context, requested: String) {
+        val supported = choices.mapTo(mutableSetOf()) { it.code }
+        selected = requested.takeIf { it in supported }.orEmpty()
+        val resolved = selected.ifEmpty {
+            val device = android.content.res.Resources.getSystem().configuration.locales
+            LocaleSelection.resolve(device[0]?.toLanguageTag(), supported)
+        }
+        if (loadedCode == resolved) return
         val json = JSONObject(context.assets.open("locales/$resolved.json").bufferedReader().use { it.readText() })
         messages = UiMessages(json.keys().asSequence().associateWith { json.getString(it) })
         LocaleSelection.currentCode = resolved
         code = resolved
-        context.getSharedPreferences("appearance", 0).edit().putString("language", selected).apply()
+        loadedCode = resolved
+    }
+
+    // Android may start the document provider before opening the activity.
+    @Synchronized
+    fun libraryTitle(context: Context): String {
+        if (choices.isEmpty()) initialize(context)
+        return text("Dosyalarım")
     }
 
     fun text(source: String, vararg values: Any?): String {
@@ -75,10 +101,14 @@ internal fun LanguagePreference() {
     var open by remember { mutableStateOf(false) }
     val label = AppLanguage.choices.find { it.code == AppLanguage.selected }?.name ?: ui("Telefon dili")
     Entry(ui("Dil"), label, "settings") { open = true }
-    if (open) AlertDialog(
+    if (!open) return
+    val height = LocalWindowInfo.current.containerSize.height
+    val availableHeight = with(LocalDensity.current) {
+        if (height > 0) height.toDp() else 480.dp
+    }
+    AlertDialog(
         onDismissRequest = { open = false }, title = { Text(ui("Dil")) },
         text = {
-            val availableHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
             Column(Modifier.fillMaxWidth()) {
                 LanguageChoice(ui("Telefon dili"), AppLanguage.selected.isEmpty()) {
                     AppLanguage.select(context, ""); open = false

@@ -81,7 +81,7 @@ internal fun CloudMarkupOverlay(
     var start by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableStateOf(restoredPoints.getOrNull(0)) }
     var end by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableStateOf(restoredPoints.getOrNull(1)) }
     var dialog by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableStateOf(restoredPoints.size == 2) }
-    var color by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableStateOf(if (restoredPoints.isNotEmpty()) restored?.optInt("color", initialColor) ?: initialColor else initialColor) }
+    var color by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableIntStateOf(if (restoredPoints.isNotEmpty()) restored?.optInt("color", initialColor) ?: initialColor else initialColor) }
     val selectColor: (Int) -> Unit = {
         color = it
         onColorSelected(it)
@@ -126,7 +126,7 @@ internal fun CloudMarkupOverlay(
     if (!saving || writing) SideEffect { journal?.write(draftState) }
     var viewing by remember { mutableStateOf<MarkupEntry?>(null) }
     var visibleSize by remember { mutableStateOf(IntSize.Zero) }
-    var footer by remember { mutableStateOf(0) }
+    var footer by remember { mutableIntStateOf(0) }
     var deleting by remember { mutableStateOf<MarkupEntry?>(null) }
     SideEffect {
         onPendingSave(
@@ -238,7 +238,7 @@ internal fun CloudMarkupOverlay(
                 MarkupDraft(a, b, if (inline) note.ifEmpty { placeholder } else "", color, mtext)
             } }
         )
-        val hold = MarkupTextEdit(view, binding, saving || writing || editing != null,
+        val hold = markupTextEdit(view, binding, saving || writing || editing != null,
             onList, onChange, pending, overlays, mtext = mtext) { committed.clear() }
         val currentHold by rememberUpdatedState(hold)
         val stroke = with(LocalDensity.current) { 2.dp.toPx() }

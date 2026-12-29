@@ -16,13 +16,6 @@ internal fun validSharePath(path: String): Boolean =
 
 data class CloudProject(val id: String, val name: String)
 
-internal fun initialCloudProject(projects: List<CloudProject>, remembered: String?): CloudProject? {
-    val available = projects.filterNot { it.id.startsWith("demo:") }
-    return available.firstOrNull { it.id == remembered }
-        ?: available.firstOrNull { it.id == "main" }
-        ?: available.firstOrNull()
-}
-
 data class CloudFolder(val id: String, val parent: String, val name: String)
 
 data class CloudDrawing(
@@ -798,6 +791,16 @@ class GatewayClient(
         if (kind == "Görev") "task" else "issue", project, id, name, source, version, allowed, beforeCommit,
     )
 
+    private fun awaitUploadSlot(project: String, ticket: String, checkCancelled: () -> Unit) {
+        repeat(60) { attempt ->
+            checkCancelled()
+            val status = JSONObject(text("/api/upload-queue/$ticket", project)).getString("status")
+            if (status == "ready") return
+            if (attempt < 59) Thread.sleep(1000)
+        }
+        error("Yükleme sırası bekleniyor.")
+    }
+
     private fun uploadAttachment(
         scope: String,
         project: String,
@@ -820,17 +823,7 @@ class GatewayClient(
                 .put("size", source.length())
         val ticket = JSONObject(text("/api/upload-queue", project, body)).getString("id")
         try {
-            var ready = false
-            repeat(60) {
-                if (!ready) {
-                    checkTransfer()
-                    ready =
-                        JSONObject(text("/api/upload-queue/$ticket", project))
-                            .getString("status") == "ready"
-                    if (!ready) Thread.sleep(1000)
-                }
-            }
-            check(ready) { "Yükleme sırası bekleniyor." }
+            awaitUploadSlot(project, ticket, ::checkTransfer)
             checkTransfer()
             val c = connection("/api/attachments/binary", project)
             try {
@@ -915,17 +908,7 @@ class GatewayClient(
         val admission = JSONObject(text("/api/upload-queue", project, body))
         val ticket = admission.getString("id")
         try {
-            var ready = false
-            repeat(60) {
-                if (!ready) {
-                    checkCancelled()
-                    ready =
-                        JSONObject(text("/api/upload-queue/$ticket", project))
-                            .getString("status") == "ready"
-                    if (!ready) Thread.sleep(1000)
-                }
-            }
-            check(ready) { "Yükleme sırası bekleniyor." }
+            awaitUploadSlot(project, ticket, checkCancelled)
             checkCancelled()
             val c = connection("/api/files/binary", project)
             try {

@@ -57,7 +57,7 @@ internal fun MarkupDraft.hitsLabel(camera: DrawingTransform, x: Float, y: Float,
 private data class TextTarget(val draft: MarkupDraft, val entry: MarkupEntry?, val index: Int = -1)
 
 @Composable
-internal fun MarkupTextEdit(
+internal fun markupTextEdit(
     view: DrawingView,
     binding: DraftBinding?,
     saving: Boolean,
@@ -108,7 +108,7 @@ internal fun MarkupTextEdit(
         val started = if (trace) System.nanoTime() else 0L
         onList { result ->
             result.onSuccess { select(it) }
-            if (trace) android.util.Log.d("OccCatalog",
+            if (!BuildConfig.PRODUCTION && trace) android.util.Log.d("OccCatalog",
                 "hit=" + (target != null) + " ok=" + result.isSuccess +
                     " lookupUs=" + (System.nanoTime() - started) / 1000)
         }

@@ -94,7 +94,7 @@ internal fun CoordinateImportButton(
                             val (x,y) = row.point.absoluteXY(frame)
                             val no = (existing + i + 1).toString()
                             val id = row.sourceNo?.takeIf { it != no }?.let { "$it → $no" } ?: no
-                            Text("No  $id", Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.primary)
+                            Text("#  $id", Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.primary)
                             Text("X  ${xyValue(x)}   Y  ${xyValue(y)}   Z  ${row.point.z?.let(::xyValue) ?: "—"}",
                                 style = MaterialTheme.typography.bodySmall)
                             HorizontalDivider(Modifier.padding(top = 6.dp))

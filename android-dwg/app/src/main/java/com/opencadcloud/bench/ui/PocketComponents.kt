@@ -109,8 +109,8 @@ internal fun DockLabel(icon: String, label: String, color: Color = LocalContentC
 internal fun DockButton(
     icon: String,
     label: String,
-    selected: Boolean = false,
     modifier: Modifier = Modifier,
+    selected: Boolean = false,
     enabled: Boolean = true,
     action: () -> Unit,
 ) {

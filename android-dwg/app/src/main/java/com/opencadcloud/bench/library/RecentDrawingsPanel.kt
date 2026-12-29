@@ -17,6 +17,8 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -36,7 +38,8 @@ internal fun AppLogo(modifier: Modifier) {
 
 @Composable
 internal fun LibraryHeader(tab: LibraryTab, select: (LibraryTab) -> Unit) {
-    if (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp >= 500) {
+    val height = LocalWindowInfo.current.containerSize.height
+    if (with(LocalDensity.current) { height.toDp() >= 500.dp }) {
         AppLogo(Modifier.fillMaxWidth().height(64.dp))
         Spacer(Modifier.height(12.dp))
     }

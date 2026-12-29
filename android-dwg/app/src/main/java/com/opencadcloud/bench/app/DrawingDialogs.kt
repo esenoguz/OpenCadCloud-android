@@ -6,14 +6,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 
 @Composable
 internal fun RendererFailureDialog(canClose: Boolean, onRetry: () -> Unit, onClose: () -> Unit) {
     AlertDialog(
         onDismissRequest = {},
         title = { Text("Vulkan 1.1+") },
-        text = { Text(stringResource(R.string.vulkan_render_failed)) },
+        text = { Text(ui("Çizim görüntülenemedi. Yeniden deneyin veya çizimi kapatın.")) },
         confirmButton = { TextButton(onClick = onRetry) { Text(ui("Yeniden dene")) } },
         dismissButton = { TextButton(enabled = canClose, onClick = onClose) { Text(ui("Kapat")) } },
     )
@@ -23,9 +22,9 @@ internal fun RendererFailureDialog(canClose: Boolean, onRetry: () -> Unit, onClo
 internal fun DrawingReportDialog(
     accuracy: DrawingAccuracy,
     status: String,
-    reportText: String,
+    reportText: String?,
     canDecode: Boolean,
-    onShare: () -> Unit,
+    onShare: (() -> Unit)?,
     onDecode: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -47,13 +46,17 @@ internal fun DrawingReportDialog(
                     Text(ui("Eksik karakterler") + " ≥ " + accuracy.missingGlyphs)
                 if (accuracy.droppedSnaps > 0)
                     Text(ui("Eksik yakalama noktaları") + " · " + accuracy.droppedSnaps)
-                HorizontalDivider()
-                Text(ui("Motor ölçümleri"))
-                Text(reportText.ifEmpty { "Henüz ölçüm yok." })
-                Text("Vulkan 1.1+")
+                if (reportText != null) {
+                    HorizontalDivider()
+                    Text(ui("Motor ölçümleri"))
+                    Text(reportText.ifEmpty { ui("Henüz ölçüm yok.") })
+                    Text("Vulkan 1.1+")
+                }
             }
         },
-        confirmButton = { TextButton(onClick = onShare) { Text(ui("Paylaş")) } },
+        confirmButton = {
+            if (onShare != null) TextButton(onClick = onShare) { Text(ui("Paylaş")) }
+        },
         dismissButton = {
             Row {
                 TextButton(onClick = onDecode, enabled = canDecode) { Text(ui("Yeniden çözümle")) }

@@ -54,8 +54,7 @@ internal object DrawingSaveFallback {
             check(CadTextGlyphs.sha256(output) == hash) { "Yeni dosya doğrulanamadı." }
             // A failed indexed edit keeps its job-bound recovery identity. Do not
             // redirect the original URI or attach this copy to its cloud link.
-            val local = if (indexedName == null) store.saveRecovery(name, output, hash).drawing.file
-                else store.saveVerified(indexedName, output, hash, exactName = true).drawing.file
+            val local = store.saveRecovery(name, output, hash, indexedName)
             check(CadTextGlyphs.sha256(local) == hash) { "Yerel kayıt doğrulanamadı." }
             // The caller handles font metadata after establishing the durable DWG destination.
             DrawingPublication(local, reason(failure), failure is DrawingRevisionConflict, independent = indexedName != null)

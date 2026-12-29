@@ -82,7 +82,7 @@ open class DecodeService : Service() {
                 ramBytes = values.getOrElse(5) { 0L }
             }
             refreshMemory()
-            android.util.Log.i("OpenCadCloudSandbox", "isolated decoder uid=${Process.myUid()}")
+            if (!BuildConfig.PRODUCTION) android.util.Log.i("OpenCadCloudSandbox", "isolated decoder uid=${Process.myUid()}")
             fun usedBytes(): Long =
                 File("/proc/self/status").useLines { lines ->
                     lines
@@ -117,7 +117,7 @@ open class DecodeService : Service() {
                     )
                 )
             val initialBudget = budgetMb.get()
-            android.util.Log.i(
+            if (!BuildConfig.PRODUCTION) android.util.Log.i(
                 "OpenCadCloudMemory",
                 "adaptive initialMb=$initialBudget availableMb=${info.availMem/1048576} baselineMb=${baseline/1048576}",
             )
@@ -169,7 +169,7 @@ open class DecodeService : Service() {
                         )
                         if (ramBytes > 0) budgetMb.set(minOf(initialBudget, budgetMb.get()))
 
-                        if (++memorySample % 20 == 0)
+                        if (!BuildConfig.PRODUCTION && ++memorySample % 20 == 0)
                             android.util.Log.i(
                                 "OpenCadCloudMemory",
                                 "phase=$phase usedMb=${used/1048576} budgetMb=${budgetMb.get()} availableMb=${info.availMem/1048576} lowMemory=${info.lowMemory}",
@@ -336,7 +336,7 @@ open class DecodeService : Service() {
                 json.put("missingGlyphSamplesTruncated", NativeText.missingGlyphDiagnosticsTruncated)
                 json.put("memoryBudgetMb", budgetMb.get())
                 json.put("initialMemoryBudgetMb", initialBudget)
-                android.util.Log.i("OpenCadCloudMemory",
+                if (!BuildConfig.PRODUCTION) android.util.Log.i("OpenCadCloudMemory",
                     "sampledPeakMiB decode="+phasePeaks.get(0)/1048576+
                     " geometry="+phasePeaks.get(1)/1048576+" cache="+phasePeaks.get(2)/1048576)
                 json.put(
@@ -345,7 +345,7 @@ open class DecodeService : Service() {
                     else if (BuildConfig.RAM_FIRST) "ram-first-adaptive-no-spill"
                     else "adaptive-70-reserve-lowram45",
                 )
-                json.put(
+                if (!BuildConfig.PRODUCTION) json.put(
                     "nativePeakKb",
                     File("/proc/self/status")
                         .readLines()
@@ -359,7 +359,7 @@ open class DecodeService : Service() {
                     json.remove(key)?.let { layers.put(key, it) }
                 }
                 val unused = json.remove("unusedLayers")
-                android.util.Log.i("OpenCadCloudDecode", json.toString())
+                if (!BuildConfig.PRODUCTION) android.util.Log.i("OpenCadCloudDecode", json.toString())
                 if (unused != null) json.put("unusedLayers", unused)
                 // Background packets reuse the open inventory, but their material
                 // indices and blocked switches are specific to this traversal.

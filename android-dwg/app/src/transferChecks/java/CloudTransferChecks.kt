@@ -825,3 +825,18 @@ private class CloudTransferChecks(private val context: Context, private val phon
         fun json() = JSONObject(payload.toString("UTF-8"))
     }
 }
+
+/** Resolve only a complete, acyclic chain from the current authorized folder listing. */
+private fun cloudFolderPath(folders: List<CloudFolder>, leaf: String?): List<CloudFolder> {
+    val byId = folders.associateBy { it.id }
+    val seen = mutableSetOf<String>()
+    val path = mutableListOf<CloudFolder>()
+    var id = leaf ?: return emptyList()
+    while (id != "root") {
+        if (!seen.add(id)) return emptyList()
+        val folder = byId[id] ?: return emptyList()
+        path.add(0, folder)
+        id = folder.parent
+    }
+    return path
+}

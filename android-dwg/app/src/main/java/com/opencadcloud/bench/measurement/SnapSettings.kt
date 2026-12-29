@@ -8,9 +8,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
@@ -44,9 +44,9 @@ internal fun SnapSettings(
     measurementSettings: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    val configuration = LocalConfiguration.current
+    val window = LocalWindowInfo.current.containerSize
     val landscapeTablet = LocalAppLayout.current.window != WindowLayout.Compact &&
-        configuration.screenWidthDp > configuration.screenHeightDp
+        window.height > 0 && window.width > window.height
     val title = ui(if (measurementSettings == null) "Snap ayarları" else "Ayarlar")
     fun toggle(mode: SnapMode, enabled: Boolean) {
         context.getSharedPreferences("object-snap", 0).edit().putBoolean(mode.name, enabled).apply()

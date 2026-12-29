@@ -210,7 +210,7 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
                       const uint8_t* largeData, size_t largeSize) {
  SceneDrawing dwg={};std::string result;
  const std::string raw=std::string(out)+".raw",phase=std::string(out)+".phase",visible=std::string(out)+".visible",visibleFill=std::string(out)+".visiblefill";
- auto stage=[&](const char* name){std::ofstream p(phase);p<<name;__android_log_print(ANDROID_LOG_INFO,"OpenCadCloudStage","%s",name);};
+ auto stage=[&](const char* name){std::ofstream p(phase);p<<name;OCC_LAB_LOG(ANDROID_LOG_INFO,"OpenCadCloudStage","%s",name);};
  try{
   const auto selection = cad_layers::parse(layerOverrides);
   if (planBytes.empty() && !largeData) throw std::invalid_argument("ACadRust model packet required");
@@ -230,7 +230,7 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
     std::vector<uint8_t>().swap(planBytes);
     plan.prepare(dwg);
   }
-  __android_log_print(ANDROID_LOG_INFO,"OccReader","reader=ACadRust");
+  OCC_LAB_LOG(ANDROID_LOG_INFO,"OccReader","reader=ACadRust");
   auto decoded=Clock::now();
   getrusage(RUSAGE_THREAD,&readerEnd);
   auto cpuMicros=[](const rusage& r){return int64_t(r.ru_utime.tv_sec+r.ru_stime.tv_sec)*1000000+r.ru_utime.tv_usec+r.ru_stime.tv_usec;};
@@ -295,7 +295,7 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   else plan.draw(scene);
   const auto unusedLayers = cad_layers::unusedHandles(dwg, scene.consultedLayers);
   scene.consultedLayers.clear();
-  if (large) __android_log_print(ANDROID_LOG_INFO,"OccGeometry",
+  if (large) OCC_LAB_LOG(ANDROID_LOG_INFO,"OccGeometry",
       "sharedEndpoints=%llu queuedCurves=%zu beforeExportDroppedCurves=%llu",
       (unsigned long long)scene.sharedEndpoints, scene.curves.size(), (unsigned long long)scene.droppedCurves);
   CadMaskIndex maskIndex(scene.masks);
@@ -315,8 +315,8 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   scene.packedLines.onFrames={};
   early.close();
   auto traversed=Clock::now();
-  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","spoolBytes=%llu fillBytes=%llu",(unsigned long long)scene.packedLines.bytes(),(unsigned long long)scene.fills.bytes());
-  __android_log_print(ANDROID_LOG_INFO,"OpenCadCloudStage","rawLines=%zu rawFills=%zu visited=%u bounds=%g,%g,%g,%g",scene.segments,scene.directFillCount(),scene.visited,scene.minx,scene.miny,scene.maxx,scene.maxy);
+  OCC_LAB_LOG(ANDROID_LOG_INFO,"OccGeometry","spoolBytes=%llu fillBytes=%llu",(unsigned long long)scene.packedLines.bytes(),(unsigned long long)scene.fills.bytes());
+  OCC_LAB_LOG(ANDROID_LOG_INFO,"OpenCadCloudStage","rawLines=%zu rawFills=%zu visited=%u bounds=%g,%g,%g,%g",scene.segments,scene.directFillCount(),scene.visited,scene.minx,scene.miny,scene.maxx,scene.maxy);
   const bool noGeometry = scene.segments == 0 && scene.instances.empty() &&
                           scene.directFillCount() == 0 && scene.oleImages.empty();
   // A verified empty OCC1 model can start a drawing. Never treat an unsupported
@@ -550,7 +550,7 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
      if (used) sf.write(reinterpret_cast<const char*>(batch.data()), used);
      if (!sf) throw std::runtime_error("Block snap write failed");
      std::vector<Snap>().swap(scene.snaps);
-     __android_log_print(ANDROID_LOG_INFO, "OccGeometry",
+     OCC_LAB_LOG(ANDROID_LOG_INFO, "OccGeometry",
          "snapPoints=%u pointBytes=%zu primaryBudget=%zu", pointCount, pointBytes, scene.primaryBudget);
    } else {
      std::array<SnapRecord,1024> records;
@@ -629,7 +629,7 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
         pointsWritten = true;
       }
       prepareMs = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-      __android_log_print(ANDROID_LOG_INFO,"OccGeometry","preparedPoints=%zu prepareMs=%.1f",
+      OCC_LAB_LOG(ANDROID_LOG_INFO,"OccGeometry","preparedPoints=%zu prepareMs=%.1f",
                           sortedCount,prepareMs);
     });
   }
@@ -722,9 +722,9 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
 #endif
     }
 #ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_INFO,"OccGeometry","reclaimedBytes=%llu",(unsigned long long)reclaim.bytes());
+    OCC_LAB_LOG(ANDROID_LOG_INFO,"OccGeometry","reclaimedBytes=%llu",(unsigned long long)reclaim.bytes());
 #endif
-    __android_log_print(ANDROID_LOG_INFO,"OccGeometry","maskFreeRows=%zu",coveredRows);
+    OCC_LAB_LOG(ANDROID_LOG_INFO,"OccGeometry","maskFreeRows=%zu",coveredRows);
     visible.finish();
     producerWait=visible.waitMs();
   }
@@ -858,7 +858,7 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   while(next<fillInstances.size())emitInstance(fillInstances[next++]);
   flushPendingFills();
   auto filled=Clock::now();
-  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","maskFreeFaces=%llu",(unsigned long long)maskFreeFaces);
+  OCC_LAB_LOG(ANDROID_LOG_INFO,"OccGeometry","maskFreeFaces=%llu",(unsigned long long)maskFreeFaces);
   // Fill and line streams own disjoint buffers. Only resolve stroke order
   // after both producers have stopped changing the material palette.
   if(streamed){
@@ -905,8 +905,8 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
       ",\"hatchMs\":"+std::to_string(scene.hatchNs/1000000)+
       ",\"clippedFaces\":"+std::to_string(scene.clippedFaces)+
       ",\"directFaces\":"+std::to_string(scene.directFaces)+",\"fillTriangles\":"+std::to_string(fn/3)+",\"textOutlines\":"+std::to_string(scene.textCount)+",\"fontFallback\":"+(scene.textCount?std::string("true"):std::string("false"))+",\"blockTemplates\":"+std::to_string(templateCount)+",\"blockCacheHits\":"+std::to_string(templateHits)+",\"decodeMs\":"+std::to_string(ms(t,decoded))+",\"geometryMs\":"+std::to_string(ms(decoded,end))+",\"segments\":"+std::to_string(n/4)+",\"readerFlags\":0,\"traversalMs\":"+std::to_string(ms(decoded,traversed))+",\"releaseMs\":"+std::to_string(ms(traversed,released))+",\"normalizeMs\":"+std::to_string(ms(released,normalized))+",\"snapMs\":"+std::to_string(snapMs)+",\"fillMs\":"+std::to_string(ms(normalized,filled))+",\"tilesMs\":"+std::to_string(ms(joined,end))+",\"skipped\":{";
-  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","workerLimit=%u textFaces=%llu otherFaces=%llu",workers,(unsigned long long)textFaces,(unsigned long long)(fillCount-textFaces));
-  __android_log_print(ANDROID_LOG_INFO,"OccGeometry","pipeline=%d hatches=%zu hatchLines=%zu patternLines=%zu rawLines=%zu",int(pipeline),scene.hatchCount,scene.hatchLines,scene.patternLines,scene.segments);
+  OCC_LAB_LOG(ANDROID_LOG_INFO,"OccGeometry","workerLimit=%u textFaces=%llu otherFaces=%llu",workers,(unsigned long long)textFaces,(unsigned long long)(fillCount-textFaces));
+  OCC_LAB_LOG(ANDROID_LOG_INFO,"OccGeometry","pipeline=%d hatches=%zu hatchLines=%zu patternLines=%zu rawLines=%zu",int(pipeline),scene.hatchCount,scene.hatchLines,scene.patternLines,scene.segments);
   bool first=true;for(auto& p:scene.skipped){if(!first)result+=",";first=false;result+="\""+p.first+"\":"+std::to_string(p.second);}result+="},\"modelScale\":"+scaleText.str()+",\"insunits\":"+std::to_string(units)+"}";
   if(!scene.cloudSlots.empty() || !scene.penHandles.empty()){
    result.pop_back();

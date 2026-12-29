@@ -10,6 +10,54 @@ import org.junit.rules.TemporaryFolder
 class DrawingRecoveryTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun writableFallbackNeverMutatesThePrivateRecoveryOutput() {
+        val job = temporary.newFolder(java.util.UUID.randomUUID().toString())
+        val output = File(job, "output.dwg").apply { writeText("AC1032synthetic") }
+        val hash = CadTextGlyphs.sha256(output)
+        val store = LocalDrawings(temporary.newFolder())
+        val indexed = independentDrawingName("test.dwg", job.name)
+        for (name in listOf(null, indexed)) {
+            val result = DrawingSaveFallback.commitOrKeepLocal(output, hash, "test.dwg", store, name) {
+                throw java.io.FileNotFoundException()
+            }
+            val local = requireNotNull(result.local)
+            if (name != null) assertEquals(name, local.name)
+            assertEquals(hash, CadTextGlyphs.sha256(local))
+            assertFalse(java.nio.file.Files.isSameFile(output.toPath(), local.toPath()))
+            local.writeText("AC1032changed")
+            assertEquals(hash, CadTextGlyphs.sha256(output))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            store.saveRecovery("test.dwg", output, hash, indexed)
+        }
+        assertEquals("AC1032changed", store.recoveryTarget(indexed, hash).readText())
+    }
+
+    @Test fun failedFontPublicationLeavesTheIndexedCopyRepairable() {
+        val job = temporary.newFolder(java.util.UUID.randomUUID().toString())
+        val output = File(job, "output.dwg").apply { writeText("AC1032synthetic") }
+        val hash = CadTextGlyphs.sha256(output)
+        CadTextGlyphs.sidecar(output).writeText(JSONObject().put("sourceSha256", hash).toString())
+        val name = independentDrawingName("test.dwg", job.name)
+        val store = LocalDrawings(temporary.newFolder())
+        val local = store.saveRecovery("test.dwg", output, hash, name)
+        val recovery = DrawingRecovery(output, "content://synthetic/source", hash, false, name)
+        val blocked = CadTextGlyphs.sidecar(local)
+        assertTrue(blocked.mkdir())
+        val actions = SaveFollowUps()
+        actions.copyFonts(output, local)
+        assertTrue(actions.needsFontRecovery)
+        assertTrue(actions.failed)
+        assertTrue(blocked.delete())
+        assertEquals(hash, recovery.verify())
+        assertNull(recovery.publishedCopy(store))
+        assertEquals(local, recovery.publishedCopy(store, canRestoreFonts = true))
+        val retry = SaveFollowUps()
+        retry.copyFonts(output, local)
+        assertFalse(retry.needsFontRecovery)
+        assertEquals(local, recovery.publishedCopy(store))
+    }
+
     @Test fun publishedGlyphsKeepTheVerifiedRevisionAndReplaceOnlyCompleteFiles() {
         val source = temporary.newFile()
         val target = temporary.newFile()

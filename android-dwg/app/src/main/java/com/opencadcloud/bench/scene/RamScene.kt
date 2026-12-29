@@ -85,6 +85,6 @@ internal class RamScene : Closeable {
         (files.values + anonymous).forEach { runCatching { it.close() } }
         files.clear()
         anonymous.clear()
-        android.util.Log.i("OccRam", "closed opens=$opens peakBytes=$highWater")
+        if (!BuildConfig.PRODUCTION) android.util.Log.i("OccRam", "closed opens=$opens peakBytes=$highWater")
     }
 }

@@ -604,7 +604,7 @@ internal fun DraftOverlay(
                                             System.nanoTime() else 0L
                                         val hits = draftHits(entries, view.transform, change.position,
                                             radius * 1.5f, with(handleDensity) { 2.dp.toPx() }, hiddenLayerIds)
-                                        if (started != 0L) android.util.Log.d("OccCatalog",
+                                        if (!BuildConfig.PRODUCTION && started != 0L) android.util.Log.d("OccCatalog",
                                             "indexedPickUs=${(System.nanoTime() - started) / 1000} entries=${entries.size}")
                                         if (hits.size == 1) select(hits.single()) else candidates = hits
                                     } else if (dragged >= 0 && !multi) {

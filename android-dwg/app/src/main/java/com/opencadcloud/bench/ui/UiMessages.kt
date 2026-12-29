@@ -2,6 +2,9 @@ package com.opencadcloud.bench
 
 /** Immutable authored templates; substitutions are literal, never recursively translated. */
 internal class UiMessages(private val entries: Map<String, String>) {
+    // The isolated decoder sends a phase name inside this one error. Never
+    // translate arbitrary template arguments such as file or layer names.
+    private val memoryStop = Regex("""Cihazı korumak için (DWG okuma|geometri hazırlama|görüntü hazırlama|DWG işlemi) durduruldu \((\d+) MB adaptif bütçe\)\. Diğer uygulamaları kapatıp tekrar deneyin\.""")
     private val token = Regex("\\{\\{(\\w+)\\}\\}")
     private val templates = entries.entries.filter { "{{" in it.key }
         .sortedByDescending { it.key.length }.map { (source, target) ->
@@ -25,6 +28,13 @@ internal class UiMessages(private val entries: Map<String, String>) {
 
     fun message(source: String): String {
         entries[source]?.let { return it }
+        memoryStop.matchEntire(source)?.let { match ->
+            val phase = match.groupValues[1]
+            return text(
+                "Cihazı korumak için {{p0}} durduruldu ({{p1}} MB adaptif bütçe). Diğer uygulamaları kapatıp tekrar deneyin.",
+                entries[phase] ?: phase, match.groupValues[2],
+            )
+        }
         for ((pattern, target, keys) in templates) {
             val match = pattern.matchEntire(source) ?: continue
             return token.replace(target) { slot ->

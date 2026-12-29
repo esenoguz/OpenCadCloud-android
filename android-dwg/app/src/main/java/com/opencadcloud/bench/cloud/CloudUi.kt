@@ -1,7 +1,9 @@
 package com.opencadcloud.bench
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -45,8 +47,6 @@ class GatewayState(
     private val syncContext: android.content.Context? = null,
     internal val authClient: (String) -> GatewayClient = { GatewayClient(it) },
 ) {
-    private fun projectKey(c: GatewayClient) = "project:${c.base}:${c.accountId}"
-
     private fun rememberProjects(c: GatewayClient, list: List<CloudProject>) {
         val rows = org.json.JSONArray()
         list.forEach { rows.put(org.json.JSONObject().put("id", it.id).put("name", it.name)) }
@@ -94,7 +94,7 @@ class GatewayState(
         }
     }
 
-    private suspend fun selectProject(p: CloudProject, restoreFolder: Boolean = false) {
+    private suspend fun selectProject(p: CloudProject) {
         val c = client ?: error(ui("Önce giriş yapın."))
         offlineChanges.clear()
         folderChanges.clear()
@@ -103,24 +103,11 @@ class GatewayState(
         path = emptyList()
         folders = emptyList()
         drawings = emptyList()
-        val f = withContext(Dispatchers.IO) { loadFolders(c, p.id) }
-        val saved =
-            if (restoreFolder) preferences?.getString(listingKey(c, p.id, "path"), null) else null
-        val restored = cloudFolderPath(f, saved)
-        val d =
-            withContext(Dispatchers.IO) {
-                loadDrawings(c, p.id, restored.lastOrNull()?.id ?: "root")
-            }
-        path = restored
-        folders = f
-        drawings = d
-        preferences?.edit()?.putString(projectKey(c), p.id)?.apply()
-    }
-
-    private suspend fun selectInitialProject() {
-        val c = client ?: return
-        val selected = initialCloudProject(projects, preferences?.getString(projectKey(c), null))
-        if (selected != null) selectProject(selected, restoreFolder = true)
+        val listing = withContext(Dispatchers.IO) {
+            loadFolders(c, p.id) to loadDrawings(c, p.id, "root")
+        }
+        folders = listing.first
+        drawings = listing.second
     }
 
     fun ensureProject() {
@@ -277,7 +264,7 @@ class GatewayState(
     var error by mutableStateOf("")
         private set
 
-    var progress by mutableStateOf(-1)
+    var progress by mutableIntStateOf(-1)
         private set
 
     var projects by mutableStateOf(emptyList<CloudProject>())
@@ -540,18 +527,13 @@ class GatewayState(
     fun logout(onDone: () -> Unit) = run {
         val active = client
         sessions?.clear()
-        try {
-            withContext(Dispatchers.IO) { active?.logout() }
-        } finally {
-            clearAccountView()
-            onDone()
+        clearAccountView()
+        // Only the detached client owns the old cookies. A late response must
+        // never modify a subsequent login or keep the account UI busy.
+        if (active != null) scope.launch(Dispatchers.IO) {
+            runCatching { active.logout() }
         }
-    }
-
-    private fun rememberFolder() {
-        val c = client ?: return
-        val p = project ?: return
-        preferences?.edit()?.putString(listingKey(c, p.id, "path"), path.lastOrNull()?.id)?.apply()
+        onDone()
     }
 
     fun choose(p: CloudProject) = run { selectProject(p) }
@@ -559,7 +541,6 @@ class GatewayState(
     fun enter(folder: CloudFolder) = run {
         val d = withContext(Dispatchers.IO) { loadDrawings(client!!, project!!.id, folder.id) }
         path = path + folder
-        rememberFolder()
         drawings = d
     }
 
@@ -582,7 +563,6 @@ class GatewayState(
                     loadDrawings(client!!, project!!.id, next.lastOrNull()?.id ?: "root")
                 }
             path = next
-            rememberFolder()
             drawings = d
         }
         return true
@@ -666,7 +646,7 @@ fun GatewayLogin(state: GatewayState, showBrand: Boolean = true, onSuccess: () -
                 Text(if (accountDialog == "forgot") ui("Şifremi unuttum") else ui("Kayıt ol"))
             },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     if (accountDialog == "forgot") {
                         Text(ui("Şifre sıfırlama bağlantısı için e-posta adresinizi girin."))
                         OutlinedTextField(
@@ -679,12 +659,14 @@ fun GatewayLogin(state: GatewayState, showBrand: Boolean = true, onSuccess: () -
                         )
                         if (resetMessage.isNotEmpty())
                             Text(uiMessage(resetMessage), modifier = Modifier.padding(top = 12.dp))
-                    } else
+                    } else {
                         Text(
                             ui(
                                 "Hesap açmak için şirket yöneticinizden davet isteyin. Davet bağlantısından kaydınızı tamamlayıp burada giriş yapabilirsiniz."
                             )
                         )
+                        RegistrationLinks()
+                    }
                 }
             },
             confirmButton = {
@@ -849,6 +831,7 @@ fun GatewayLogin(state: GatewayState, showBrand: Boolean = true, onSuccess: () -
         }
     }
     GatewayStatus(state)
+    SupportEntry()
 }
 
 @Composable
@@ -1023,19 +1006,4 @@ fun ProjectPicker(state: GatewayState, onDismiss: () -> Unit) {
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(ui("Kapat")) } },
     )
-}
-
-/** Resolve only a complete, acyclic chain from the current authorized folder listing. */
-internal fun cloudFolderPath(folders: List<CloudFolder>, leaf: String?): List<CloudFolder> {
-    val byId = folders.associateBy { it.id }
-    val seen = mutableSetOf<String>()
-    val path = mutableListOf<CloudFolder>()
-    var id = leaf ?: return emptyList()
-    while (id != "root") {
-        if (!seen.add(id)) return emptyList()
-        val folder = byId[id] ?: return emptyList()
-        path.add(0, folder)
-        id = folder.parent
-    }
-    return path
 }

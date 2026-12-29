@@ -148,6 +148,7 @@ internal data class DrawingSaveResult(
     val target: Uri, val source: File, val hash: String, val message: String,
     val retainedOutput: Boolean,
     val indexedCopy: Boolean = false,
+    val keepRecoveryJob: Boolean = retainedOutput,
 ) {
     // Private recovery jobs are never valid tab sources or external open targets.
     val resumeUri: Uri get() = if (retainedOutput) target else Uri.fromFile(source)
@@ -280,7 +281,7 @@ internal object DrawingSaveCoordinator {
                 val signature = ByteArray(6)
                 input.read(signature) == 6 && String(signature, Charsets.US_ASCII) == "AC1032"
             })
-            val local = store.saveVerified(requireNotNull(indexedName), output, hash, exactName = true).drawing.file
+            val local = store.saveRecovery(request.name, output, hash, requireNotNull(indexedName))
             check(CadTextGlyphs.sha256(local) == hash) { "Yerel kayıt doğrulanamadı." }
             DrawingPublication(local, "DWG 2018 kopyası oluşturuldu. Orijinal dosya korundu.", independent = true)
         } else DrawingSaveFallback.commitOrKeepLocal(
@@ -298,9 +299,7 @@ internal object DrawingSaveCoordinator {
         val secondary = SaveFollowUps()
         val local = target.path?.takeIf { target.scheme == "file" }?.let(::File)
         val fontTarget = local ?: providerFile
-        if (fontTarget != null) secondary.attempt("Yazı tipi verileri güncellenemedi.") {
-            CadTextGlyphs.copySidecar(output, fontTarget)
-        }
+        if (fontTarget != null) secondary.copyFonts(output, fontTarget)
         var updated = local ?: output
         if (fallback != null) {
             // Never retry the original, even if it is also the resume file.
@@ -317,7 +316,7 @@ internal object DrawingSaveCoordinator {
                     check(request.source.parentFile?.parentFile != output.parentFile?.parentFile)
                     MarkupCommit(app).replaceLocal(request.source, output, sourceHash, hash)
                     updated = local ?: request.source
-                    CadTextGlyphs.copySidecar(output, request.source)
+                    secondary.copyFonts(output, request.source)
                 }
             }
             secondary.attempt("Bulut eşitlemesi sıraya alınamadı.") {
@@ -328,7 +327,7 @@ internal object DrawingSaveCoordinator {
             }
         }
         return DrawingSaveResult(target, updated, hash, secondary.message(saveProblem), updated == output,
-            indexedCopy = publication.independent)
+            indexedCopy = publication.independent, keepRecoveryJob = updated == output || secondary.needsFontRecovery)
     }
 
     @Volatile var pending: CompletableFuture<DrawingSaveResult>? = null
@@ -442,7 +441,7 @@ internal object DrawingSaveCoordinator {
                             if (result.indexedCopy) runCatching {
                                 IndexedSaveReceipt.record(app, request, result)
                             }
-                            keepVerifiedCopy = result.retainedOutput
+                            keepVerifiedCopy = result.keepRecoveryJob
                             if (historySession != null && (result.indexedCopy || (archiveMarkups && result.target == request.target))) runCatching {
                                 val history = historySession.history(app, result.target.toString())
                                 if (result.indexedCopy) history.inherit(historySession.history(app, request.target.toString()), hash)
@@ -484,7 +483,7 @@ internal object DrawingSaveCoordinator {
                         // Only the pre-serialization capacity signal can redirect a trusted
                         // edit. The isolated writer must reapply it to the unchanged input.
                         if (failure.message != "OCC_PLAN_ENTITY_CAPACITY") throw failure
-                        android.util.Log.i("OccWriter", "Plan capacity reached, using preservation writer")
+                        if (!BuildConfig.PRODUCTION) android.util.Log.i("OccWriter", "Plan capacity reached, using preservation writer")
                         null
                     } catch (failure: IllegalArgumentException) {
                         // The native rejection precedes staging and publication.
@@ -525,7 +524,7 @@ internal object DrawingSaveCoordinator {
                         request.handle > 0L -> "LINE EDIT"
                         else -> "LINE"
                     }
-                    android.util.Log.i("OccWriter", "ACadRust verified $kind")
+                    if (!BuildConfig.PRODUCTION) android.util.Log.i("OccWriter", "ACadRust verified $kind")
                     complete(null)
                 } else main.post {
                     try {
@@ -549,6 +548,18 @@ internal object DrawingSaveCoordinator {
 internal class SaveFollowUps {
     private val warnings = linkedSetOf<String>()
     val failed get() = warnings.isNotEmpty()
+    var needsFontRecovery = false
+        private set
+
+    // Keep the revision-bound metadata available even when the UI can use the published DWG.
+    fun copyFonts(output: File, destination: File) {
+        try {
+            CadTextGlyphs.copySidecar(output, destination)
+        } catch (_: Exception) {
+            warnings.add("Yazı tipi verileri güncellenemedi.")
+            if (CadTextGlyphs.sidecar(output).isFile) needsFontRecovery = true
+        }
+    }
 
     fun attempt(warning: String, action: () -> Unit) {
         try {

@@ -10,15 +10,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 
 @Composable
 private fun LayerRow(
-    label: String, checked: Boolean, mixed: Boolean = false,
-    modifier: Modifier = Modifier, detail: String? = null, change: (Boolean) -> Unit,
+    label: String, checked: Boolean, modifier: Modifier = Modifier,
+    mixed: Boolean = false, detail: String? = null, change: (Boolean) -> Unit,
 ) {
     val state = if (mixed) ToggleableState.Indeterminate else ToggleableState(checked)
     Row(modifier.fillMaxWidth().triStateToggleable(state) { change(!checked) }
@@ -87,8 +87,8 @@ internal fun LayerDialog(
     }
     val filtered = remember(layers, query) { layers.matchingLayers(query) }
     val count = remember(layers, value) { layers.count(value::visible) }
-    val screen = LocalConfiguration.current
-    val landscape = screen.screenWidthDp > screen.screenHeightDp
+    val window = LocalWindowInfo.current.containerSize
+    val landscape = window.height > 0 && window.width > window.height
     AlertDialog(
         onDismissRequest = dismiss,
         properties = DialogProperties(usePlatformDefaultWidth = !landscape, decorFitsSystemWindows = false),
@@ -112,7 +112,7 @@ internal fun LayerDialog(
                         singleLine = true,
                     )
                     LayerRow(
-                        ui("Tüm katmanlar"), count == layers.size, count > 0 && count < layers.size,
+                        ui("Tüm katmanlar"), count == layers.size, mixed = count > 0 && count < layers.size,
                         modifier = Modifier.weight(1f), detail = "DWG  $count/${layers.size}",
                     ) { preview(value.change(layers, it)) }
                 }
