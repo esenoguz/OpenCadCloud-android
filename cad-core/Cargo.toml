@@ -1,0 +1,23 @@
+[package]
+name = "cad_core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+lab-fixtures = []
+
+[dependencies]
+acadrust = {git = "https://github.com/hakanaktt/acadrust.git", rev = "855065a2b1edf520de254648a0af27902e5f1392", default-features = false, features=["arch"]}
+serde_json = "1"
+jni = "0.21"
+
+[dev-dependencies]
+# Match Android double parsing when replaying a catalog in host probes.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[profile.dev]
+debug = 0

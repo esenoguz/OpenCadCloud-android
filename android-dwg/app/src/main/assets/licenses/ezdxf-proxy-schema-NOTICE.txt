@@ -1,0 +1,14 @@
+ezdxf saved proxy text schema reference
+
+Source: https://github.com/mozman/ezdxf
+Inspection pin: v1.4.4, dd7f6cc34983fdbf0b2b910f2497e0720d06dd16
+File: src/ezdxf/proxygraphic.py
+Copyright (c) 2020-2023, Manfred Moitzi
+License: MIT. The full permission notice is retained in the adjacent
+ezdxf-acis-reference-MIT.txt file.
+
+The 2026-11-18 saved_proxy_text.h implementation uses the pinned ACadSharp
+writer as its primary field-layout reference. The above ezdxf schema was
+also inspected to corroborate extended text fields and radians for oblique
+angles. This notice does not claim that the Python library is linked into
+the app or assign a license to unrelated OpenCadCloud source.

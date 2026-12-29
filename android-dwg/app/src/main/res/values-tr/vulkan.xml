@@ -1,0 +1,4 @@
+<resources>
+    <string name="vulkan_required">Çizimleri görüntülemek için cihazın Vulkan 1.1 veya üstünü desteklemesi gerekiyor.</string>
+    <string name="vulkan_render_failed">Çizim görüntülenemedi. Yeniden deneyin veya çizimi kapatın.</string>
+</resources>

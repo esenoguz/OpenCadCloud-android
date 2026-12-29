@@ -1,0 +1,4 @@
+<resources>
+    <string name="vulkan_required">This device must support Vulkan 1.1 or later to display drawings.</string>
+    <string name="vulkan_render_failed">The drawing could not be displayed. Retry or close the drawing.</string>
+</resources>

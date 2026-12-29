@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(location=0) in vec2 point;
+layout(location=1) in uint color;
+layout(location=2) in float modelIndex;
+layout(location=0) flat out uint rawInk;
+#include "camera.glsl"
+#include "point_marker.glsl"
+#include "lineweight.glsl"
+#include "layer_palette.glsl"
+struct Transform { vec4 ab; vec4 t; };
+layout(std430,set=0,binding=1) readonly buffer Models { Transform models[]; };
+layout(push_constant) uniform Draw { uint base; uint mode; } draw;
+// A single copy represents one placement, without lineweight expansion.
+layout(constant_id=0) const bool singleCopy=false;
+void main() {
+ uint index=draw.base;
+ uint mode=draw.mode&3u;
+ uint instance=uint(gl_InstanceIndex);
+ uint copies=!singleCopy && view.lod.y>0. ? (draw.mode>>2u) : 1u;
+ uint copyIndex=copies>1u ? instance%copies : 0u;
+ if(mode==1u)index+=uint(modelIndex);
+ if(mode==2u)index+=copies>1u ? instance/copies : instance;
+ Transform m=models[index];
+ vec2 world=m.ab.xy*point.x+m.ab.zw*point.y+m.t.xy;
+ vec2 p=projectWorld(world);
+ if(m.t.z>0.)p=pointMarkerPosition(point,m.ab,view.style.yz,m.t.x);
+ gl_Position=vec4(p.x,-p.y,0.,1.);
+ // Only extra stroke copies need the resolved width before rasterization.
+ if (copyIndex != 0u) {
+   uint weight = (255u - (color >> 24)) >> 3;
+   if (weight == 30u) weight = 7u;
+   else if (weight == 31u) {
+     uvec3 rgb = unpackInk(color);
+     resolveLayer(rgb, uint(view.lod.w));
+     weight = rgb.b & 31u;
+   }
+   gl_Position = weightedPosition(gl_Position, weight, copyIndex, .5 * view.style.yz);
+ }
+ rawInk = color;
+}

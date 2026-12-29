@@ -1,0 +1,18 @@
+ezdxf ACIS schema and documentation reference
+
+The historical cad_sab.h source identifies ezdxf ACIS documentation and its
+MIT-licensed SAB schema as format references. This attribution and the adjacent
+ezdxf-acis-reference-MIT.txt retain the upstream copyright and permission notice.
+
+ezdxf: https://github.com/mozman/ezdxf
+Inspection reference: v1.4.4, commit dd7f6cc34983fdbf0b2b910f2497e0720d06dd16
+src/ezdxf/acis/sab.py: Copyright (c) 2022-2026, Manfred Moitzi
+src/ezdxf/acis/entities.py: Copyright (c) 2022-2024, Manfred Moitzi
+src/ezdxf/acis/const.py: Copyright (c) 2022-2024, Manfred Moitzi
+Root LICENSE: Copyright (c) 2020 Manfred Moitzi
+
+This pin records the reference inspected during the 2026-11-18 audit; the
+original reference revision used to create cad_sab.h is not established.
+This notice does not assign authorship or a license to OpenCadCloud's source,
+claim that the full ezdxf library is linked into the Android app, or resolve
+the remaining provenance review of the historical native implementation.

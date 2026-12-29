@@ -1,0 +1,21 @@
+Noto Emoji monochrome variable font
+Copyright 2013 Google LLC
+License: SIL Open Font License 1.1; complete original text in NotoEmoji-OFL.txt.
+
+Official distribution: https://github.com/google/fonts
+Pinned commit: 8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5
+Upstream path: ofl/notoemoji/NotoEmoji[wght].ttf
+Artifact URL:
+https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf
+License URL:
+https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl/notoemoji/OFL.txt
+
+Bundled filename: NotoEmoji-Variable.ttf (unchanged upstream bytes).
+Font SHA-256: de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551
+License SHA-256: 500bb1ccf43df7bbb522112f9133a52b16e1c35e809632f5d8609b179152de5b
+Retrieved: 2026-11-18
+
+Used only when Android recognizes a character but returns no vector contour.
+Genuine same-character monochrome outlines retain the original Android advance.
+This does not reproduce color emoji or certify complex-sequence shaping parity.
+The font is bundled with the application and is not sold separately.

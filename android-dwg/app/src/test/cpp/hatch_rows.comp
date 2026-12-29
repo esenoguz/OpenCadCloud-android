@@ -1,0 +1,53 @@
+#version 450
+// Axis-aligned loops in pattern space. One invocation per row, in CPU order.
+// Integer lattice only. The caller bounds all products and uses the exact
+// path on subpixel patterns, unsupported edges or a row exceeding capacity.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Geometry { ivec4 data[]; };
+layout(push_constant) uniform Pattern {
+ int rows, edges, first, spacing;
+ int along, dash, period, capacity;
+ float pixelsPerUnit;
+ int copies;
+} p;
+
+void main(){
+ int i=int(gl_GlobalInvocationID.x);
+ if(i>=p.rows*p.copies)return;
+ int base=(i/p.rows)*(p.edges+p.rows*(p.capacity+1));
+ i%=p.rows;
+ int row=p.first+i, y=row*p.spacing;
+ int head=base+p.edges+i*(p.capacity+1);
+ data[head]=ivec4(-1);
+ if(abs(float(p.spacing))*p.pixelsPerUnit<1.0 || p.edges>16)return;
+ int xs[16],count=0;
+ for(int k=0;k<p.edges;k++){
+  ivec4 e=data[base+k];
+  if(y<e.y || y>=e.w)continue;
+  int j=count;
+  while(j>0 && xs[j-1]>e.x){xs[j]=xs[j-1];--j;}
+  xs[j]=e.x;
+  count++;
+ }
+ if((count&1)!=0)return;
+ int written=0;
+ for(int j=1;j<count;j+=2){
+  int a=xs[j-1],b=xs[j];
+  if(p.period==0){
+   if(written>=p.capacity)return;
+   ++written;
+   data[head+written]=ivec4(a,y,b,y);
+  }else{
+   int delta=a-row*p.along;
+   int rem=abs(delta)%p.period;
+   if(delta<0 && rem!=0)rem=p.period-rem;
+   for(int x=a-rem;x<b;x+=p.period){
+    if(x+p.dash<=a)continue;
+    if(written>=p.capacity)return;
+    ++written;
+    data[head+written]=ivec4(max(a,x),y,min(x+p.dash,b),y);
+   }
+  }
+ }
+ data[head]=ivec4(written,0,0,0);
+}

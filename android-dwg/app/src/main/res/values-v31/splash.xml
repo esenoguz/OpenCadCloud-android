@@ -1,0 +1,1 @@
+<resources><style name="AppLaunchTheme" parent="android:style/Theme.Material.NoActionBar"><item name="android:windowSplashScreenBackground">#000000</item><item name="android:windowSplashScreenAnimatedIcon">@drawable/opencadcloud_mark</item><item name="android:windowSplashScreenIconBackgroundColor">#000000</item></style></resources>
