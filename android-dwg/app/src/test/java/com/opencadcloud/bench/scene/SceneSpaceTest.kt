@@ -6,6 +6,44 @@ import java.io.File
 import java.nio.file.Files
 
 class SceneSpaceTest {
+    @Test fun drawingQuotaIncludesActiveLayersAndSharedOutlines() {
+        val root = Files.createTempDirectory("occ-quota").toFile()
+        try {
+            val layers = File(root, "exact").apply { mkdir() }
+            val fonts = File(root, "fonts").apply { mkdir() }
+            fun key(i: Int) = i.toString(16).padStart(64, '0')
+            fun font(i: Int) = File(fonts, "v1-${key(i)}.outlines")
+            fun entry(folder: File, i: Int, drawing: Int = i): File {
+                File(folder, "${key(i)}.scene.tiles").writeBytes(ByteArray(80))
+                File(folder, "${key(i)}.owner-${key(drawing)}").createNewFile()
+                return File(folder, "${key(i)}.occ").apply {
+                    createNewFile()
+                    setLastModified(i * 10000L)
+                }
+            }
+            val scenes = (1..11).map { entry(root, it) }
+            val extra = entry(layers, 12, 11)
+            val keep = File(root, "${key(1)}.dwg").apply { writeText("untouched") }
+            font(2).writeBytes(ByteArray(20))
+            font(11).writeBytes(ByteArray(20))
+            val reserve = 512L shl 20
+            SceneQuota.trim(root, layers, fonts, root, key(1), font(1)) { reserve * 4 }
+            assertTrue(scenes.first().exists())
+            assertFalse(scenes[1].exists())
+            assertFalse(font(2).exists())
+            assertEquals(10, scenes.count { it.exists() })
+            assertTrue(extra.exists())
+            // 900 retained + 100 free above the reserve gives exactly 200 bytes.
+            SceneQuota.trim(root, layers, fonts, root, key(11), font(11)) { reserve + 100 }
+            assertEquals(1, scenes.count { it.exists() })
+            assertTrue(scenes.last().exists() && extra.exists() && font(11).exists())
+            SceneQuota.trim(root, layers, fonts, root, key(11), font(11)) { 0 }
+            assertFalse(scenes.last().exists() || extra.exists() || font(11).exists())
+            assertEquals("untouched", keep.readText())
+            assertEquals(2048L shl 20, SceneQuota.budget(Long.MAX_VALUE, 500))
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun pressureNeverDeletesUnknownFilesWithDigestNames() {
         val root = Files.createTempDirectory("occ-pressure").toFile()
         try {

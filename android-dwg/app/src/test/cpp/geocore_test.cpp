@@ -37,5 +37,11 @@ int main() {
         double x, y;
         assert(cadPolylineCenter(2, point, [sign](unsigned i) { return i ? 0. : sign; }, x, y));
         assert(x == 1e8 + 1 && std::abs(y - (1e8 - sign * 4 / (3*M_PI))) < 2e-8);
+
+        // A shallow segment approaches a parabolic cap. Its centroid lies
+        // two fifths of the sagitta from the chord, for either orientation.
+        const auto chord = [](unsigned i) { return geo::Point{2000000. * i, 0.}; };
+        assert(cadPolylineCenter(2, chord, [sign](unsigned i) { return i ? 0. : sign * 1e-7; }, x, y));
+        assert(std::abs(x - 1000000.) < 1e-8 && std::abs(y + sign * 0.04) < 1e-12);
     }
 }

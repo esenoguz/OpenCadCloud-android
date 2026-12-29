@@ -214,7 +214,8 @@ void Scene::text(Mat m, double x, double y,
       }
     }
   flush();
-  const auto &triangles = cached ? found->second.fills : prepared.fills;
+  auto &item = cached ? found->second : prepared;
+  const auto &triangles = item.retained ? *item.retained : item.fills;
   if (canShare) {
     // Layer dependencies and snap flags stay constant for this placement.
     // Reuse the material across adjacent edges and faces of the same color.
@@ -260,8 +261,40 @@ void Scene::text(Mat m, double x, double y,
       for (size_t i = 4; i + 5 < length; i += 6) {
         emitLine(t, p[i], p[i + 1], p[i + 2], p[i + 3], material((int)p[i + 4]) | lineFlags);
       }
-      for (const auto &f : triangles) {
-        emitTriangle(t, f.p[0], f.p[1], f.p[2], f.p[3], f.p[4], f.p[5], material(int32_t(f.ink)));
+      // Keep overflow glyphs on the direct path. Retain monochrome local
+      // triangles once and expand them at their exact original paint order.
+      bool deferred = false;
+      if (cached && !triangles.empty() && localFillBudget && localFills.size() < 65536) {
+        if (!item.checked) {
+          item.checked = true;
+          const size_t bytes = triangles.capacity() * sizeof(FilledTriangle);
+          if (localBytes + bytes <= localFillBudget &&
+              std::all_of(triangles.begin(),triangles.end(),[&](const auto& f) {
+                for (double x : f.p) {
+                  if (!std::isfinite(x)) return false;
+                  item.extent = std::max(item.extent, std::abs(x));
+                }
+                return f.ink == triangles.front().ink;
+              })) {
+            item.retained = std::make_shared<std::vector<FilledTriangle>>(std::move(item.fills));
+            localBytes += bytes;
+          }
+        }
+        // Leave extreme placements on emitTriangle's per-face validation
+        // path. The spare factor covers rounding in the affine transform.
+        auto safeAxis = [&](double a, double b, double c) {
+          return (std::abs(a)+std::abs(b))*item.extent + std::abs(c) < 5e14;
+        };
+        if (item.retained && safeAxis(t.a,t.c,t.x) && safeAxis(t.b,t.d,t.y)) {
+          localFills.push_back({item.retained,t,order+1,material(int32_t(item.retained->front().ink))});
+          order += item.retained->size();
+          deferred = true;
+          localFaces += item.retained->size();
+        }
+      }
+      if (!deferred) {
+        for (const auto &f : (item.retained ? *item.retained : item.fills))
+          emitTriangle(t, f.p[0], f.p[1], f.p[2], f.p[3], f.p[4], f.p[5], material(int32_t(f.ink)));
       }
     }
   } else if (!capture && depths.empty() && activeClips.size() == 1) {

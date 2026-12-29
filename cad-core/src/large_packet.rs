@@ -367,11 +367,26 @@ fn encode_blocks(
                                 .get(slot).copied().flatten()
                         })
                     });
-                    if let Some(bytes) = graphics {
+                    if Some(tag) == drawing.image_class {
+                        // Diagnostic data only. Never open a path supplied by the drawing.
+                        let mut image = record.clone();
+                        let raster = entities::read_raster_image(&mut image, version);
+                        let name = image.check_error().ok()
+                            .and_then(|_| image_basename(drawing, raster.definition_handle))
+                            .unwrap_or_default();
+                        let bytes = graphics.as_deref().unwrap_or_default();
+                        let size = 1 + name.len() + bytes.len();
+                        if 4 + size > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
+                        out.extend_from_slice(&(size as u32).to_le_bytes());
+                        out.push(name.len() as u8);
+                        out.extend_from_slice(name.as_bytes());
+                        out.extend_from_slice(bytes);
+                        45
+                    } else if let Some(bytes) = graphics {
                         if 4 + bytes.len() > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
                         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                         out.extend_from_slice(&bytes);
-                        if Some(tag) == drawing.image_class { 34 } else { 33 }
+                        33
                     } else { 0 }
                 }
                 tag if tag == OBJ_WIPEOUT || Some(tag) == drawing.wipeout_class => {
@@ -844,6 +859,24 @@ fn encode_blocks(
     if drawing.blocks[&drawing.model].members.is_empty() { out.extend_from_slice(b"EMP1"); }
     out[count_offset..count_offset + 4].copy_from_slice(&(blocks.len() as u32).to_le_bytes());
     Ok(out)
+}
+
+fn image_basename(drawing: &Drawing, handle: u64) -> Option<String> {
+    use acadrust::io::dwg::dwg_stream_readers::object_reader::objects;
+    let reader = &drawing.objects;
+    let (code, mut record) = reader.read_record_at(offset(drawing, handle).ok()?).ok()?;
+    if code != drawing.image_definition_class?
+        || reader.read_common_non_entity_data(&mut record, code).common.handle != handle {
+        return None;
+    }
+    let def = objects::read_image_definition(&mut record);
+    record.check_error().ok()?;
+    let name = def.file_name.rsplit(['/', '\\', ':']).next()?.trim();
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".."
+        || name.chars().any(|c| c.is_control() || matches!(c, '"' | '?' | '#' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        return None;
+    }
+    Some(name.to_owned())
 }
 
 fn read_label_style(drawing: &Drawing, id: u64) -> Result<Option<tables::TextStyleData>, String> {

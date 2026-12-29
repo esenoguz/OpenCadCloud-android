@@ -1,6 +1,7 @@
 #pragma once
 
 #include "draw_visibility.h"
+#include "../scene/shared_fill.h"
 #include <cassert>
 #include <cstring>
 #include <new>
@@ -107,7 +108,8 @@ public:
 
   // The caller has checked the byte ranges, layout and normalized transforms.
   // Scan a repeated mesh once, storing a separate envelope per placement.
-  uint32_t add(const uint8_t *src, uint32_t count, const float *models, uint32_t instances) {
+  uint32_t add(const uint8_t *src, uint32_t count, const float *models, uint32_t instances, bool compact = false,
+               const shared_fill::Reader* shared=nullptr, uint32_t first=0) {
     const uint32_t blocks = blocksFor(count);
     const uint64_t needed = uint64_t(blocks) * instances;
     const uint32_t base = uint32_t(boxes.size());
@@ -119,7 +121,11 @@ public:
     boxes.resize(base + needed);
     for (uint32_t j = 0; j < blocks; ++j) {
       const uint32_t start = j * blockVertices;
-      const Bounds b = localBounds(src + 12ull * start, std::min(count - start, blockVertices));
+      const auto n = std::min(count - start, blockVertices);
+      alignas(16) uint8_t scratch[blockVertices * 12];
+      if (shared) shared->expand(scratch,(first+start)/3,n/3);
+      else if (compact) compact_fill::expand(scratch, src + start / 3 * compact_fill::disk, n / 3);
+      const Bounds b = localBounds(compact ? scratch : src + 12ull * start, n);
       // Stay inside the existing sample-center error bound. Invalid input
       // cancels the entire draw's index, including any preceding blocks.
       if (!(b[0] >= -2 && b[1] >= -2 && b[2] <= 2 && b[3] <= 2)) {

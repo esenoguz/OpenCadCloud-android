@@ -121,8 +121,10 @@ void Scene::replay(const std::shared_ptr<BlockTemplate> &original, Mat m) {
     BlockInstance instance{mesh, m, order};
     const auto vertices = 2 * t.lines.size() + 3 * t.fills.size();
     // Accepted instances retain their meshes. Collisions simply recompute exact bounds.
-    if (replayBounds.empty()) replayBounds.resize(2048);
-    auto &bounds = replayBounds[(reinterpret_cast<uintptr_t>(mesh.get()) >> 4) % replayBounds.size()];
+    if (replayBounds.empty()) replayBounds.resize(extraTextBudget ? 16384 : 2048);
+    // Use high hash bits so allocator alignment does not concentrate meshes in a few slots.
+    const uint64_t hash = (reinterpret_cast<uintptr_t>(mesh.get()) >> 4) * 11400714819323198485ull;
+    auto &bounds = replayBounds[(hash >> 48) % replayBounds.size()];
     // Only translation may change. Keep the linear products in the original
     // order and never subtract a previous (possibly very large) translation.
     if (bounds.mesh == mesh.get() && bounds.a == m.a && bounds.b == m.b &&

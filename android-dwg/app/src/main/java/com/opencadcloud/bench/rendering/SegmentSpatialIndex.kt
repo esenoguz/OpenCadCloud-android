@@ -219,11 +219,11 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
     private fun flat(tile: RenderTile): Search? {
         if (tile.count !in 2..4096 || scene.stride != 12 || !scene.vertices.isDirect ||
             scene.vertices.order() != java.nio.ByteOrder.LITTLE_ENDIAN ||
-            tile.first < 0 || tile.first.toLong() + tile.count > scene.vertices.limit() / 12 ||
+            tile.first < 0 || tile.first.toLong() + tile.count > scene.lineVertexCount ||
             !nativeAvailable) return null
         val rows = DoubleArray(((tile.count + 63) / 64) * 5)
         val n = try {
-            VulkanNative.pickTile(scene.vertices, tile.first, tile.count, scene.rootMatrix, rows)
+            VulkanNative.pickTile(scene.vertices, tile.first, tile.count, scene.rootMatrix, rows, scene.compactLines)
         } catch (_: LinkageError) {
             nativeAvailable = false
             return null
@@ -351,11 +351,13 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
                     Double.NEGATIVE_INFINITY,
                 )
             for (v in start until stop) {
-                val at = v * stride
-                val flag = buffer.get(at + 11).toInt() and 6
+                val compact = scene.compactLines && buffer === scene.vertices
+                val pair = if (compact) scene.lineOffset(v, ink = true) else v * stride
+                val at = if (compact) scene.lineOffset(v) else pair
+                val flag = buffer.get(pair + 11).toInt() and 6
                 if (flag == 4) continue
                 val px = buffer.getFloat(at).toDouble()
-                val py = buffer.getFloat(at + 4).toDouble()
+                val py = buffer.getFloat(if (compact) scene.lineOffset(v, axis = 1) else at + 4).toDouble()
                 val x = if (matrix == null) px else matrix[0] * px + matrix[3] * py + matrix[6]
                 val y = if (matrix == null) py else matrix[1] * px + matrix[4] * py + matrix[7]
                 box[0] = min(box[0], x)
@@ -413,17 +415,19 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
         }
         fun managed(buffer: ByteBuffer, stride: Int, entry: Entry, m: FloatArray) {
             for (v in entry.first until entry.end step 2) {
-                val a = v * stride
-                val b = (v + 1) * stride
-                val alpha = buffer.get(a + 11).toInt() and 255
+                val compact = scene.compactLines && buffer === scene.vertices
+                val a = if (compact) scene.lineOffset(v) else v * stride
+                val b = if (compact) scene.lineOffset(v + 1) else a + stride
+                val material = if (compact) scene.lineOffset(v, ink = true) else a
+                val alpha = buffer.get(material + 11).toInt() and 255
                 val flags = alpha and 6
                 if (flags == 4 || (modelOnly && flags == 2))
                     continue
-                if (visibility != null && (!visible(buffer, a, visibility) || !visible(buffer, b, visibility))) continue
+                if (visibility != null && (!visible(buffer, material, visibility) || (!compact && !visible(buffer, b, visibility)))) continue
                 val px = buffer.getFloat(a).toDouble()
-                val py = buffer.getFloat(a + 4).toDouble()
+                val py = buffer.getFloat(if (compact) scene.lineOffset(v, axis = 1) else a + 4).toDouble()
                 val ux = buffer.getFloat(b).toDouble()
-                val uy = buffer.getFloat(b + 4).toDouble()
+                val uy = buffer.getFloat(if (compact) scene.lineOffset(v + 1, axis = 1) else b + 4).toDouble()
                 val x = m[0] * px + m[3] * py + m[6]
                 val y = m[1] * px + m[4] * py + m[7]
                 val u = m[0] * ux + m[3] * uy + m[6]
@@ -454,12 +458,13 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
             }
         }
         fun collect(buffer: ByteBuffer, stride: Int, entry: Entry, m: FloatArray) {
+            val compact = scene.compactLines && buffer === scene.vertices
             val count = if (nativeAvailable && stride == 12 && buffer.isDirect &&
-                buffer.order() == java.nio.ByteOrder.LITTLE_ENDIAN && entry.end <= buffer.limit() / 12) {
+                buffer.order() == java.nio.ByteOrder.LITTLE_ENDIAN && entry.end <= (if (compact) scene.lineVertexCount else buffer.limit() / 12)) {
                 try {
                     VulkanNative.pickChunk(buffer, entry.first, entry.end - entry.first, m, p.x, p.y,
                         if (selected.size == limit) selected.element().distance else radius * radius,
-                        modelOnly, scratch, visibility)
+                        modelOnly, scratch, visibility, compact)
                 } catch (_: LinkageError) {
                     nativeAvailable = false
                     -1
@@ -488,7 +493,7 @@ internal class SegmentSpatialIndex(private val scene: RenderScene, saved: ByteBu
                 val values = state ?: DoubleArray(96 * 6).also { state = it }
                 val n = try {
                     VulkanNative.pickBatch(scene.vertices, tree.tile.first, tree.tile.count,
-                        scene.rootMatrix, tree.rows, p.x, p.y, radius, guard, modelOnly, values, used, visibility)
+                        scene.rootMatrix, tree.rows, p.x, p.y, radius, guard, modelOnly, values, used, visibility, scene.compactLines)
                 } catch (_: LinkageError) {
                     nativeAvailable = false
                     -1

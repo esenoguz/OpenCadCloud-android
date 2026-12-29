@@ -234,6 +234,7 @@ internal class LayerPreparation(context: Context) {
             if (!staged.hash.equals(revision, ignoreCase = true) || !unchanged()) return null
             // staged.key includes the verified DWG digest and matching glyph sidecar.
             val key = layerCacheKey(staged.key, "$FORMAT/$spec")
+            val outlines = OutlineCache.forDrawing(app, staged.key)
             val verifier = executor("CAD-LayerIndex")
             try {
                 fun output(folder: File) = File(folder, "$key.scene")
@@ -261,6 +262,7 @@ internal class LayerPreparation(context: Context) {
                     if (!unchanged()) return null
                     if (hit != null) {
                         SceneCache.touch(cache, key)
+                        DrawingCacheManager(app).trim(cache, key, outlines)
                         return hit
                     }
                 }
@@ -269,7 +271,6 @@ internal class LayerPreparation(context: Context) {
                 if (!job.isActive || scratch.usableSpace < workspace) return null
                 // SceneDirectory checks the directory name as well as the section key.
                 val work = if (cache == null) root else File(root, cache.name).also { check(it.mkdir()) }
-                val outlines = OutlineCache.forDrawing(app, staged.key)
                 val packetReader = ModelPackets.reader(staged.hash)
                 val broker = DecodeFileBroker(app, input, output(work), outlineCache = outlines)
                 val report = try {
@@ -292,6 +293,7 @@ internal class LayerPreparation(context: Context) {
                     ready(scene)
                     if (job.isActive) {
                         retain(cache, key, directory, report, scene.snaps) { job.isActive }
+                        DrawingCacheManager(app).trim(cache, key, outlines)
                     }
                 }
                 return scene

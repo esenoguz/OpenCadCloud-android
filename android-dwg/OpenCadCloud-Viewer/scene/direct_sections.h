@@ -4,6 +4,8 @@
 #endif
 #include <fstream>
 #include "ordered_batch.h"
+#include "shared_fill.h"
+#include "compact_line.h"
 #include <vector>
 #include <array>
 #include <cmath>
@@ -14,7 +16,7 @@
 #include <cstring>
 #include <unordered_set>
 #include <unordered_map>
-#include "gpu_materials.h"
+
 
 // One pass from clipped primitives to final vertex sections. Coordinates use a
 // provisional frame; a small root transform fits the final visible bounds,
@@ -93,23 +95,15 @@ class DirectSections {
  std::array<uint32_t,48> peaks{};
  size_t uniformPackets=0, mixedPackets=0, pressureFlushes=0;
  std::vector<Tile> tiles;
- bool ordered = false;
+ bool ordered = false, compactLines = false;
  // Tile data stays contiguous on disk. Only the draw index is reordered.
- struct StrokeTile { Tile tile; uint32_t stroke; };
- std::vector<std::vector<StrokeTile>> spatialOrder;
- const cad_layers::GpuMaterials* palette = nullptr;
+ std::vector<std::vector<Tile>> spatialOrder;
  // Thick strokes are multiple Vulkan instances. A mixed packet paints
  // the outer rings over unrelated colors according to packet boundaries.
  // Isolate each wide ink and keep ordinary one-pixel lines in one run.
  static uint32_t strokeGroup(uint32_t color) {
   const unsigned weight = (255u - (color >> 24)) >> 3;
   return (weight >= 8 && weight <= 23) || weight == 31 ? color : 0;
- }
- uint32_t strokeOrder(uint32_t color) const {
-  if(!color) return 0;
-  const auto id = ((color & 255) << 16) | (color & 0xff00) | ((color >> 16) & 255);
-  const auto rgb = palette ? palette->originalInk(id) : id;
-  return (~color & 0xff000000u) | rgb;
  }
  std::vector<Vertex> scratch;
  struct Run { uint32_t stroke; size_t count, offset; };
@@ -137,6 +131,7 @@ class DirectSections {
     last = stroke;
    }
    runs[index].count += 2;
+   runs[index].offset = i;
   }
   if(runs.size() == 1) return v;
   if(extraStrokeRuns + runs.size() - 1 > 65536) {
@@ -145,6 +140,13 @@ class DirectSections {
   }
   extraStrokeRuns += runs.size() - 1;
   if(!regroup) return v;
+  // Preserve the last visible ink for repeated crossings without creating
+  // one GPU draw per color transition. offset holds the last pair until
+  // the final packet order is known.
+  std::sort(runs.begin(),runs.end(),[](const Run& a,const Run& b){
+   return a.offset < b.offset;
+  });
+  for(size_t i=0;i<runs.size();++i) runIds.at(runs[i].stroke)=i;
   size_t end = 0;
   for(auto& run : runs) { run.offset = end; end += run.count; }
   scratch.resize(v.size());
@@ -177,6 +179,7 @@ class DirectSections {
  }
  std::vector<FillCommand> commands;
  std::ofstream lines,fills;
+ compact_line::Writer chains;
  std::string path;
  double cx,cy,scale;
  int32_t vertices=0,fillVertices=0;
@@ -230,18 +233,22 @@ class DirectSections {
   if(split) ++mixedPackets;
   else {
    ++uniformPackets;
-   runs.assign(1,Run{ordered ? buckets[id].stroke : 0,v.size(),0});
+   runs.assign(1, Run{0,v.size(),0});
   }
   const auto& output = split ? splitStrokes(v) : v;
   int first = 0;
   for(const auto& run : runs) {
    Tile tile{id/1024,vertices+first,int32_t(run.count),INFINITY,INFINITY,-INFINITY,-INFINITY};
    tileBounds(tile,output.data()+first);
-   if(ordered) spatialOrder[id].push_back({tile,run.stroke});
+   if(ordered) spatialOrder[id].push_back(tile);
    else tiles.push_back(tile);
    first += tile.count;
   }
-  lines.write(reinterpret_cast<const char*>(output.data()),output.size()*sizeof(Vertex));
+  if(compactLines) {
+   char encoded[2048*compact_line::disk];
+   const auto size=chains.encode(encoded,output.data(),output.size()/2);
+   lines.write(encoded,size);
+  } else lines.write(reinterpret_cast<const char*>(output.data()),output.size()*sizeof(Vertex));
   if(!lines)throw std::runtime_error("Tile write failed");
   vertices+=v.size();
   v.clear();
@@ -318,11 +325,20 @@ class DirectSections {
    }
   }
  }
- void writeFillBuffer(){
+ shared_fill::Writer bands;
+ void writeFillBuffer(bool finalBatch=false){
   if(!bufferedFills)return;
-  fills.write(reinterpret_cast<const char*>(fillBuffer.data()),bufferedFills*sizeof(Vertex));
+  static_assert(sizeof(Vertex) * 3 == compact_fill::gpu);
+  std::array<char,fillRunLimit*32/3*compact_fill::disk> encoded;
+  size_t count=bufferedFills/3;
+  if(compactLines && !finalBatch) count-=count%shared_fill::group;
+  size_t bytes=count*compact_fill::disk;
+  if(compactLines) bytes=bands.encode(encoded.data(),fillBuffer.data(),count);
+  else compact_fill::pack(encoded.data(),fillBuffer.data(),count);
+  fills.write(encoded.data(),bytes);
   if(!fills)throw std::runtime_error("Fill write failed");
-  bufferedFills=0;
+  bufferedFills-=3*count;
+  if(bufferedFills) std::memmove(fillBuffer.data(),fillBuffer.data()+3*count,bufferedFills*sizeof(Vertex));
  }
  void flushFill(){
   if(!fillRun.count)return;
@@ -341,8 +357,8 @@ class DirectSections {
  // Declared last so an exceptional exit joins before destroying any storage.
  OrderedBatch<Pair,Writer> batches;
  public:
- void useStableOrder(const cad_layers::GpuMaterials* materials = nullptr) {
-  palette = materials;
+ void useStableOrder(bool compact = false) {
+  compactLines = compact;
   ordered = true;
   spatialOrder.resize(buckets.size());
   for(auto& preview : previews) preview.limitToTile();
@@ -350,21 +366,17 @@ class DirectSections {
  void finishLines() {
   batches.finish();
   if(!ordered || spatialOrder.empty()) return;
-  // All line materials are now immutable until fill and snap export begins.
   for(int id=0; id<int(buckets.size()); ++id) flush(id);
-  for(auto& cell : spatialOrder) {
-   for(auto& entry : cell) entry.stroke = strokeOrder(entry.stroke);
-   std::stable_sort(cell.begin(),cell.end(),[](const StrokeTile& a, const StrokeTile& b) {
-    return a.stroke < b.stroke;
-   });
-   for(auto& entry : cell) tiles.push_back(entry.tile);
-  }
+  for(const auto& cell : spatialOrder)
+   tiles.insert(tiles.end(), cell.begin(), cell.end());
   spatialOrder.clear();
  }
  std::string packetReport()const{
   return R"(,"uniformPackets":)"+std::to_string(uniformPackets)+
          R"(,"mixedPackets":)"+std::to_string(mixedPackets)+
          R"(,"pressureFlushes":)"+std::to_string(pressureFlushes)+
+         R"(,"inkSaved":)"+std::to_string(bands.inkSaved)+
+         R"(,"edgeSaved":)"+std::to_string(bands.edgeSaved)+
          R"(,"writerWaitMs":)"+std::to_string(batches.waitMs());
  }
  DirectSections(const std::string& name,double x,double y,double s,bool parallel=false):path(name),cx(x),cy(y),scale(s),batches(parallel,Writer{this}){
@@ -467,10 +479,22 @@ class DirectSections {
   finishLines();
   for(int id=0;id<int(buckets.size());id++)flush(id);
   flushFill();
-  writeFillBuffer();
+  writeFillBuffer(true);
+  if(!bands.pages.empty())
+   fills.write(reinterpret_cast<const char*>(bands.pages.data()),bands.pages.size()*sizeof(shared_fill::Page));
 
   int32_t header[]{0x43475431,2,vertices,int32_t(tiles.size())};float frame[]{float(scale/finalScale),float((cx-finalX)/finalScale),float((cy-finalY)/finalScale)};
-  lines.seekp(0);lines.write((char*)header,sizeof(header));lines.write((char*)frame,sizeof(frame));fills.seekp(0);fills.write((char*)&fillVertices,4);
+  if(!chains.pages.empty()) {
+   lines.write(reinterpret_cast<const char*>(chains.pages.data()),chains.pages.size()*sizeof(compact_line::Page));
+   lines.write(reinterpret_cast<const char*>(&chains.count),4);
+  }
+  lines.seekp(0);lines.write((char*)header,sizeof(header));lines.write((char*)frame,sizeof(frame));const int32_t layout=compactLines ? 22 : 0;
+  lines.write(reinterpret_cast<const char*>(&layout),4);
+  fills.seekp(0);
+  // Negative vertex count tags the compact layout. Draw indices stay in vertices.
+  // Counts are multiples of three. Remainder one marks the shared-edge footer.
+  const int32_t tag = -fillVertices - int(!bands.pages.empty());
+  fills.write(reinterpret_cast<const char*>(&tag),4);
   std::ofstream index(path+".tileindex.part",std::ios::binary),order(path+".fillorder.part",std::ios::binary);
   index.write((char*)tiles.data(),tiles.size()*sizeof(Tile));order.write((char*)commands.data(),commands.size()*sizeof(FillCommand));
   lines.flush();fills.flush();index.flush();order.flush();

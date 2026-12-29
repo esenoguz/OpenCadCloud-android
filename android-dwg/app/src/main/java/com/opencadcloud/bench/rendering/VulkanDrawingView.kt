@@ -218,7 +218,7 @@ internal class VulkanDrawingView(
         val scene = loaded ?: return
         if (pendingLines || streaming || broken || paused || first || scene.volatileStorage ||
             loadedLevels != 0..2 || loadedArea != null || handle == 0L) return
-        val geometry = scene.vertices.limit().toLong() + (scene.fills?.limit() ?: 0)
+        val geometry = scene.lineGpuBytes.toLong() + scene.fillGpuBytes
         if (geometry < InactiveTab.MIN_GEOMETRY) return
         val limit = InactiveTab.limit(memoryBudget(required = false).toLong())
         if (geometry > limit) return
@@ -452,7 +452,7 @@ internal class VulkanDrawingView(
 
     private fun prepareScene(s: RenderScene, budget: Long, level: Int, view: FrameCoverage): VulkanScene {
         VulkanScene.streamingMode(s, budget, useWindow)?.let { return VulkanScene(s, streaming = it) }
-        val fills = s.fills?.limit() ?: 0
+        val fills = s.fillGpuBytes
         val target = budget * 9 / 10
         val previews = VulkanScene.previewBytes(s)
         val levels = if (level < 2 && previews + fills <= target) 0..1 else level..level
@@ -529,8 +529,8 @@ internal class VulkanDrawingView(
             // the token immediately while this worker completes the transfer.
             val overview = level == 0 && !s.volatileStorage && s.images.isEmpty() && data.residentLevels == 0..2
             val mainLines = if (overview) data.buffers.indexOfFirst { it === s.vertices } else -1
-            pendingLines = VulkanNative.upload(handle, data.buffers.toTypedArray(), data.sizes, data.models,
-                data.pixels, data.images, data.streamId, mainLines, pipeline)
+            pendingLines = VulkanNative.upload(handle, data.buffers.toTypedArray(), data.uploadSizes, data.models,
+                data.pixels, data.images, data.streamId, mainLines, pipeline, data.compactFillId)
             val created = android.os.SystemClock.elapsedRealtime()
             streaming = data.streamId >= 0
             // Driver cache persistence is independent of the first submission.

@@ -176,6 +176,7 @@ pub struct Drawing {
     pub(crate) wipeout_class: Option<i16>,
     pub(crate) aec_class: Option<i16>,
     pub(crate) image_class: Option<i16>,
+    pub(crate) image_definition_class: Option<i16>,
     pub(crate) multileader_class: Option<i16>,
     pub(crate) arc_dimension_class: Option<i16>,
     pub(crate) tch_dimension_class: Option<i16>,
@@ -406,7 +407,7 @@ impl Drawing {
         }
         // Resolve each supported class by name, rejecting duplicate names and numbers.
         let mut entity_classes = std::collections::HashSet::new();
-        let (spatial_class, wipeout_class, aec_class, image_class, multileader_class, arc_dimension_class, tch_dimension_class, table_class, sort_class) = (|| {
+        let (spatial_class, wipeout_class, aec_class, image_class, image_definition_class, multileader_class, arc_dimension_class, tch_dimension_class, table_class, sort_class) = (|| {
             use acadrust::io::dwg::dwg_stream_readers::{classes_reader, object_reader::common::*};
             let bytes = early_classes.unwrap_or_else(|| section("AcDb:Classes").ok())?;
             if bytes.len() > 1 << 20 { return None; }
@@ -425,7 +426,7 @@ impl Drawing {
                     && classes.iter().filter(|c| c.class_number == code).count() == 1).then_some(code)
             };
             Some((unique(OBJ_SPATIALFILTER), unique(OBJ_WIPEOUT),
-                by_name("AEC_MVBLOCK_REF"), by_name("IMAGE"), unique(OBJ_MULTILEADER),
+                by_name("AEC_MVBLOCK_REF"), by_name("IMAGE"), by_name("IMAGEDEF"), unique(OBJ_MULTILEADER),
                 unique(OBJ_ARC_DIMENSION).filter(|id| entity_classes.contains(id)),
                 by_name("TCH_DIMENSION2").filter(|id| entity_classes.contains(id)),
                 unique(OBJ_TABLE).filter(|id| entity_classes.contains(id)), by_name("SORTENTSTABLE")))
@@ -578,7 +579,7 @@ impl Drawing {
                 DwgObjectReader::with_encoding(data, version, sparse, encoding)?
             }
         };
-        let mut drawing = Self { regions, scene_offsets, scene_data, code_page, block_control: vars.block_control_handle.value(), style_control: vars.style_control_handle.value(), current_text_style: vars.current_text_style_handle.value(), acad_app: None, objects, spatial_class, wipeout_class, aec_class, image_class, multileader_class, arc_dimension_class, tch_dimension_class, table_class, layer_control: vars.layer_control_handle.value(), blocks, model: model.ok_or("Missing model")?, records, units, layer_ids,
+        let mut drawing = Self { regions, scene_offsets, scene_data, code_page, block_control: vars.block_control_handle.value(), style_control: vars.style_control_handle.value(), current_text_style: vars.current_text_style_handle.value(), acad_app: None, objects, spatial_class, wipeout_class, aec_class, image_class, image_definition_class, multileader_class, arc_dimension_class, tch_dimension_class, table_class, layer_control: vars.layer_control_handle.value(), blocks, model: model.ok_or("Missing model")?, records, units, layer_ids,
             camera, view_twist, current_layer, point_mode: u16::try_from(vars.point_display_mode)?,
             lineweight_display: vars.lineweight_display,
             hatch_background_app: None,

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include "../scene/compact_line.h"
 #include <thread>
 #include <vector>
 #include <system_error>
@@ -42,12 +43,24 @@ inline bool exact(const void* src, size_t bytes) {
 
 // Input buffers are pinned by the calling JNI frame. Workers only read their
 // ranges and update disjoint, single-use entries in the eligibility table.
-struct Range { const void* data; size_t bytes; uint32_t index; };
+struct Range { const void* data; size_t bytes; uint32_t index; const compact_line::Reader* lines=nullptr; size_t first=0; };
+inline void pack(void*,const void*,size_t);
+inline bool pairedPreview(void* dest,const compact_line::Reader& lines,size_t first,size_t bytes) {
+  if (!bytes || bytes%24) return false;
+  alignas(16) char scratch[256*24];
+  for(size_t i=0;i<bytes;i+=sizeof(scratch)) {
+    const size_t n=bytes-i<sizeof(scratch)?bytes-i:sizeof(scratch);
+    lines.decode(scratch,first+i/24,n/24);
+    if(dest) pack(static_cast<char*>(dest)+i/12*8,scratch,n);
+    else if(!exact(scratch,n)) return false;
+  }
+  return true;
+}
 inline void check(const std::vector<Range>& ranges, std::vector<uint8_t>& eligible) {
   auto scan = [&](size_t first, size_t end) {
     for (size_t i=first;i<end;++i) {
       const auto& r=ranges[i];
-      eligible[r.index]=exact(r.data,r.bytes);
+      eligible[r.index]=r.lines ? pairedPreview(nullptr,*r.lines,r.first,r.bytes) : exact(r.data,r.bytes);
     }
   };
   size_t total=0;

@@ -110,7 +110,7 @@ internal class ScenePackets(
             if (mesh < 0) continue
             if (index !in barriers && meshAt(index - 1) == mesh) continue
             if (index + 1 !in barriers && meshAt(index + 1) == mesh) continue
-            val vertices = scene.blocks.fillMeshes[mesh].limit() / 12
+            val vertices = scene.blocks.fillCount(mesh)
             if (vertices in 1..1536) {
                 costs[vertices] = (costs[vertices] ?: 0L) + vertices * 16L
             }
@@ -146,7 +146,7 @@ internal class ScenePackets(
                     Packet(
                         mesh,
                         0,
-                        mesh.limit() / 12,
+                        scene.blocks.fillCount(meshId),
                         12,
                         true,
                         meshId + 1,
@@ -174,7 +174,7 @@ internal class ScenePackets(
                 Packet(
                     mesh,
                     0,
-                    mesh.limit() / 12,
+                    scene.blocks.fillCount(meshId),
                     12,
                     true,
                     meshId + 1,
@@ -234,7 +234,7 @@ internal class ScenePackets(
                     Packet(
                         mesh,
                         0,
-                        mesh.limit() / 12,
+                        scene.blocks.fillCount(p.mesh),
                         12,
                         true,
                         p.mesh + 1,
@@ -281,13 +281,13 @@ internal class ScenePackets(
             } else {
                 val p = scene.blocks.placements[c.instance]
                 val mesh = scene.blocks.fillMeshes[p.mesh]
-                val n = mesh.limit() / 12
+                val n = scene.blocks.fillCount(p.mesh)
                 if (n == 0) continue
                 if (
                     // Even small consecutive copies can share one mesh and transform stream.
                     (n > paletteVertexLimit || repeated.lastOrNull()?.mesh == p.mesh ||
                         (commandIndex + 1 !in barriers && meshAt(commandIndex + 1) == p.mesh)) &&
-                        mesh.limit() <= GpuPageLayout.WHOLE_FILL_BYTES &&
+                        n * 12 <= GpuPageLayout.WHOLE_FILL_BYTES &&
                         fillTransforms.remaining() >= (repeated.size + 1) * 24
                 ) {
                     flush()

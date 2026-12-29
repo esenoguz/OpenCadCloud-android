@@ -371,7 +371,7 @@ class Reader {
   }
 };
 #ifdef __ANDROID__
-// Only for the private, single-pass raw spool. The broker duplicates a
+// Only for private, single-pass line and fill spools. The broker duplicates a
 // writable memfd for RAM scratch. Ordinary read-only disk files stay intact.
 class ReclaimPrefix {
   static constexpr uint64_t chunk = 8u << 20;

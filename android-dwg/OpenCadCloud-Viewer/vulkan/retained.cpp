@@ -279,6 +279,26 @@ public:
   std::vector<VkDeviceSize> offsets;
   int mainLines = -1;
   std::vector<upload_ranges::Range> pendingLines;
+  int compactFillId = -1;
+  bool sharedEdges=false;
+  std::vector<shared_fill::Reader> bands;
+  bool indexedFill(size_t i) const {
+    return lineStart[i]==UINT32_MAX || (sharedEdges && int(i)==compactFillId);
+  }
+  std::vector<uint8_t> paired;
+  compact_line::Reader chains;
+  std::vector<uint32_t> lineStart;
+  uint32_t sourceBytes(size_t i) const {
+    return paired[i] ? uint32_t(chains.bytes) : lengths[i];
+  }
+  uint32_t chainCopies(const Draw& d) const {
+    uint32_t copies=1;
+    chains.inks(lineStart[d.buffer]+d.first/2,d.count/2,[&](const uint8_t* src){
+      copies=std::max(copies,lineCopies(src,12,2,layerPalette));
+      return copies<33;
+    });
+    return copies;
+  }
   std::vector<uint32_t> lengths;
   std::vector<Draw> draws;
   std::vector<draw_visibility::Bounds> drawGroups;
@@ -414,8 +434,11 @@ public:
       const auto &d = draws[k];
       const auto *src = sources[d.buffer];
       if (!src) continue;
-      paths[k].boundsBase = fillIndex.add(src + size_t(d.first) * d.stride, d.count,
-                                        models + 8 * d.model, d.instances);
+      const bool compact = int(d.buffer) == compactFillId || indexedFill(d.buffer);
+      const auto offset = indexedFill(d.buffer) ? 0 :
+          compact ? size_t(d.first)/3*compact_fill::disk : size_t(d.first)*d.stride;
+      paths[k].boundsBase = fillIndex.add(src + offset, d.count, models + 8 * d.model,
+                                        d.instances, compact, indexedFill(d.buffer) ? &bands[d.buffer] : nullptr, d.first);
     }
   }
 
@@ -1333,7 +1356,7 @@ public:
   // packets. Only skip bytes that no command in that level can reference.
   void uploadDeviceGeometry(const std::vector<const uint8_t*> &sources,
                             VkDeviceSize lodStart, const std::vector<motion::Vertex> &lod) {
-    if (mainLines >= 0 && size_t(mainLines) < lengths.size() && lengths[mainLines] >= (32u << 20)) {
+    if (mainLines >= 0 && size_t(mainLines) < lengths.size() && !paired[mainLines] && lengths[mainLines] >= (32u << 20)) {
       std::vector<upload_ranges::Range> overview;
       for (const auto &d : draws) {
         if (d.level == 0 && d.buffer == uint32_t(mainLines))
@@ -1345,6 +1368,25 @@ public:
     transferRanges([&](auto append) {
       for (size_t i = 0; i < sources.size(); ++i) {
         if (!lengths[i]) continue;
+        if (paired[i]) {
+          alignas(16) uint8_t scratch[1024*24];
+          for(size_t t=0;t<lengths[i]/24;t+=1024) {
+            const auto n=std::min<size_t>(1024,lengths[i]/24-t);
+            chains.decode(scratch,lineStart[i]+t,n);
+            append(offsets[i]+t*24,scratch,n*24);
+          }
+          continue;
+        }
+        if (int(i) == compactFillId || indexedFill(i)) {
+          alignas(16) uint8_t scratch[1024*compact_fill::gpu];
+          for (size_t t=0; t<lengths[i]/compact_fill::gpu; t+=1024) {
+            const auto n = std::min<size_t>(1024,lengths[i]/compact_fill::gpu-t);
+            if(indexedFill(i)) bands[i].expand(scratch,t,n);
+            else compact_fill::expand(scratch,sources[i]+t*compact_fill::disk,n);
+            append(offsets[i]+t*compact_fill::gpu,scratch,n*compact_fill::gpu);
+          }
+          continue;
+        }
         uint32_t start = 0;
         if (int(i) == mainLines) {
           for (const auto &gap : pendingLines) {
@@ -1626,7 +1668,7 @@ public:
     }
     if (cursor==staged.size()) return 1;
     auto *base=static_cast<const char *>(env->GetDirectBufferAddress(src));
-    require(base && env->GetDirectBufferCapacity(src)>=lengths[streamId],"Missing detail mapping");
+    require(base && env->GetDirectBufferCapacity(src)>=sourceBytes(streamId),"Missing detail mapping");
     auto *meta=static_cast<Meta *>(metadata.mapped);
     auto start=std::chrono::steady_clock::now();
     size_t batch=0;
@@ -1634,10 +1676,14 @@ public:
       auto p=staged[cursor++];
       const auto &d=draws[p.index];
       const auto n=size_t(d.count)*d.stride;
-      const auto *source = base + size_t(d.first) * d.stride;
-      std::memcpy(static_cast<char *>(geometry.mapped)+p.offset,source,n);
+      const auto *source = paired[streamId] ? base : base + size_t(d.first)*d.stride;
+      if(paired[streamId]) {
+        require(static_cast<const void*>(base)==chains.data,"Changed detail mapping");
+        chains.decode(static_cast<char *>(geometry.mapped)+p.offset,lineStart[streamId]+d.first/2,d.count/2);
+      } else std::memcpy(static_cast<char *>(geometry.mapped)+p.offset,source,n);
       if (multiDraw) {
-        const auto copies = lineCopies(reinterpret_cast<const uint8_t *>(source), d.stride, d.count, layerPalette);
+        const auto copies = paired[streamId] ? chainCopies(d) :
+            lineCopies(reinterpret_cast<const uint8_t *>(source), d.stride, d.count, layerPalette);
         meta[p.index].model[1] = d.mode | (copies << 2);
       }
       meta[p.index].command.firstVertex=uint32_t(p.offset/d.stride);
@@ -1659,10 +1705,40 @@ public:
     using Clock = std::chrono::steady_clock;
     const auto begin = Clock::now();
     auto n = env->GetArrayLength(data);
-    require(env->GetArrayLength(sizes) == n, "Buffer length mismatch");
+    require(env->GetArrayLength(sizes) == 2LL*n, "Buffer length mismatch");
+    require(compactFillId == -1 || (compactFillId >= 0 && compactFillId < n &&
+            compactFillId != streamId && compactFillId != mainLines), "Invalid fill source");
     lengths.resize(n);
     env->GetIntArrayRegion(sizes, 0, n,
                            reinterpret_cast<jint *>(lengths.data()));
+    // Negative logical lengths denote paired line sources, including slices.
+    paired.assign(n,0);
+    lineStart.resize(n);
+    env->GetIntArrayRegion(sizes,n,n,reinterpret_cast<jint*>(lineStart.data()));
+    chains={};
+    bands.resize(n);
+    for(int i=0;i<n;++i) if(lengths[i]>INT32_MAX) {
+      lengths[i]=0u-lengths[i];
+      require(i!=compactFillId && lengths[i]%24==0,"Invalid paired length");
+      auto b=env->GetObjectArrayElement(data,i);
+      require(b!=nullptr,"Missing chain mapping");
+      auto* base=env->GetDirectBufferAddress(b);
+      const auto capacity=env->GetDirectBufferCapacity(b);
+      if(!chains.data) require(chains.open(base,capacity),"Invalid chain index");
+      require(base==chains.data && capacity==jlong(chains.bytes) &&
+              uint64_t(lineStart[i])+lengths[i]/24<=chains.count,"Invalid chain slice");
+      env->DeleteLocalRef(b);
+      paired[i]=1;
+    }
+    for(const auto& d:draws) {
+      require(d.buffer<lengths.size(),"Invalid draw buffer");
+      if(indexedFill(d.buffer))
+        require(d.triangles==1 && d.stride==12 && d.first%3==0 && !paired[d.buffer] &&
+                int(d.buffer)!=streamId,"Invalid indexed fill");
+      if(paired[d.buffer])
+        require(!d.triangles && !d.mode && d.stride==12 && !(d.first%2) && !(d.count%2),
+                "Invalid paired draw");
+    }
     // Only dedicated preview slices are eligible. Exclude shared buffers,
     // image geometry, full-detail tiles, instance streams and palette data.
     std::vector<uint8_t> packed(n,0);
@@ -1681,8 +1757,8 @@ public:
         if (d.level>=2 || d.mode || d.triangles || d.stride!=12 || d.first ||
             streamed(d) || uses[d.buffer]!=1 || uint64_t(d.count)*12!=lengths[d.buffer]) continue;
         auto b=env->GetObjectArrayElement(data,d.buffer);
-        if(b && env->GetDirectBufferCapacity(b)>=lengths[d.buffer])
-          ranges.push_back({env->GetDirectBufferAddress(b),lengths[d.buffer],d.buffer});
+        if(b && env->GetDirectBufferCapacity(b)>=sourceBytes(d.buffer))
+          ranges.push_back({env->GetDirectBufferAddress(b),lengths[d.buffer],d.buffer,paired[d.buffer]?&chains:nullptr,lineStart[d.buffer]});
         env->DeleteLocalRef(b);
       }
       preview_grid::check(ranges,packed);
@@ -1802,14 +1878,21 @@ public:
     GeometryUpload upload;
     for (int i = 0; i < n; i++) {
       jobject b = env->GetObjectArrayElement(data, i);
-      require(b && env->GetDirectBufferCapacity(b) >= lengths[i], "Invalid geometry buffer");
+      const bool compact = i == compactFillId || indexedFill(i);
+      require(!compact || (lengths[i] % compact_fill::gpu == 0 && !packed[i]), "Invalid fill length");
+      const auto bytes = compact ? (indexedFill(i) ? 1 : lengths[i]/compact_fill::gpu*compact_fill::disk) : sourceBytes(i);
+      require(b && env->GetDirectBufferCapacity(b) >= jlong(bytes), "Invalid geometry buffer");
       if (i != streamId && lengths[i]) {
         const auto *src = env->GetDirectBufferAddress(b);
         require(src != nullptr, "Missing geometry data");
         sources[i]=static_cast<const uint8_t*>(src);
+        if (indexedFill(i))
+          require(bands[i].open(sources[i],env->GetDirectBufferCapacity(b),lengths[i]/36),"Invalid shared fill index");
         if (!promote) {
           auto *dest = static_cast<char *>(geometry.mapped) + offsets[i];
-          upload.add(dest, src, lengths[i], packed[i] != 0);
+          if (compact) upload.addFills(dest, src, lengths[i], indexedFill(i) ? &bands[i] : nullptr);
+          else if (paired[i]) upload.addLines(dest,chains,lineStart[i],lengths[i],packed[i]!=0);
+          else upload.add(dest, src, lengths[i], packed[i] != 0);
         }
       }
       env->DeleteLocalRef(b);
@@ -1831,6 +1914,8 @@ public:
       require(d.buffer < lengths.size() && (packed[d.buffer] ? d.stride == 8 : (d.stride == 12 || d.stride == 16)) &&
                   d.level < 3 && d.level >= lastLevel,
               "Invalid draw source/level");
+      if (int(d.buffer) == compactFillId)
+        require(d.triangles == 1 && d.stride == 12 && d.first % 3 == 0, "Invalid compact draw");
       if (streamed(d)) require(d.level==2 && !d.triangles && d.count, "Invalid detail tile");
       lastLevel = d.level;
       require((uint64_t(d.first) + d.count) * d.stride <= lengths[d.buffer] &&
@@ -1861,6 +1946,8 @@ public:
       uint32_t copies = 1;
       if (streamed(d)) {
         if (!multiDraw) copies = 33;
+      } else if (paired[d.buffer] && d.count) {
+        copies=chainCopies(d);
       } else if (!d.triangles && d.count) {
         const size_t stride=packed[d.buffer]?12:d.stride;
         const auto *src=sources[d.buffer]+size_t(d.first)*stride;
@@ -2592,12 +2679,14 @@ Java_com_opencadcloud_bench_VulkanNative_begin(
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_opencadcloud_bench_VulkanNative_upload(
     JNIEnv *e, jobject, jlong handle, jobjectArray buffers, jintArray sizes,
-    jobject models, jobjectArray pixels, jintArray images, jint streamId, jint mainLines, jbyteArray cache) {
+    jobject models, jobjectArray pixels, jintArray images, jint streamId, jint mainLines, jbyteArray cache, jint compactFillId) {
   auto *r = reinterpret_cast<Renderer *>(handle);
   try {
     r->openCache(e, cache);
     r->streamId = streamId;
     r->mainLines = mainLines;
+    r->sharedEdges = compactFillId < -1;
+    r->compactFillId = r->sharedEdges ? -2 - compactFillId : compactFillId;
     r->load(e, buffers, sizes, models, pixels, images);
     return !r->pendingLines.empty();
   } catch (const std::exception &x) {
@@ -2754,17 +2843,24 @@ Java_com_opencadcloud_bench_VulkanNative_acquire(JNIEnv *e, jobject, jlong h) {
 #include "pick_tile.h"
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_pickTile(JNIEnv* env,jobject,jobject buffer,
-    jint first,jint count,jfloatArray matrix,jdoubleArray output){
+    jint first,jint count,jfloatArray matrix,jdoubleArray output,jboolean compact){
   if(!buffer || !matrix || !output || first<0 || count<=0 || count>4096 || count%2 ||
-     env->GetDirectBufferCapacity(buffer)<(int64_t(first)+count)*12 ||
+     (compact && (first%2 || count%2)) || (!compact && env->GetDirectBufferCapacity(buffer)<(int64_t(first)+count)*12) ||
      env->GetArrayLength(matrix)<8 || env->GetArrayLength(output)<((count+63)/64)*5)return -1;
   auto* data=static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
   if(!data)return -1;
+  alignas(16) uint8_t scratch[4096*12];
+  if(compact) {
+    compact_line::Reader lines;
+    if(!lines.open(data,env->GetDirectBufferCapacity(buffer),first/2,count/2))return -1;
+    lines.decode(scratch,first/2,count/2);
+    data=scratch;
+  } else data+=size_t(first)*12;
   float m[8];
   env->GetFloatArrayRegion(matrix,0,8,m);
   if(env->ExceptionCheck())return -1;
   double rows[pick_tile::maxChunks*pick_tile::fields];
-  int used=pick_tile::build(data+size_t(first)*12,count,m,rows);
+  int used=pick_tile::build(data,count,m,rows);
   if(used>0)env->SetDoubleArrayRegion(output,0,used*pick_tile::fields,rows);
   return used;
 }
@@ -2772,12 +2868,19 @@ Java_com_opencadcloud_bench_VulkanNative_pickTile(JNIEnv* env,jobject,jobject bu
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_pickChunk(JNIEnv* env,jobject,jobject buffer,
     jint first,jint count,jfloatArray matrix,jdouble x,jdouble y,jdouble max2,
-    jboolean modelOnly,jdoubleArray output,jobject visibility){
+    jboolean modelOnly,jdoubleArray output,jobject visibility,jboolean compact){
   if(!buffer || !matrix || !output || first<0 || count<=0 || count>64 || count%2 ||
-     env->GetDirectBufferCapacity(buffer)<(int64_t(first)+count)*12 ||
+     (compact && (first%2 || count%2)) || (!compact && env->GetDirectBufferCapacity(buffer)<(int64_t(first)+count)*12) ||
      env->GetArrayLength(matrix)<8 || env->GetArrayLength(output)<count*3)return -1;
   auto* data=static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
   if(!data)return -1;
+  alignas(16) uint8_t scratch[64*12];
+  if(compact) {
+    compact_line::Reader lines;
+    if(!lines.open(data,env->GetDirectBufferCapacity(buffer),first/2,count/2))return -1;
+    lines.decode(scratch,first/2,count/2);
+    data=scratch;
+  } else data+=size_t(first)*12;
   float m[8];
   env->GetFloatArrayRegion(matrix,0,8,m);
   if(env->ExceptionCheck())return -1;
@@ -2785,7 +2888,7 @@ Java_com_opencadcloud_bench_VulkanNative_pickChunk(JNIEnv* env,jobject,jobject b
   const auto* mask=visibility?static_cast<const uint8_t*>(env->GetDirectBufferAddress(visibility)):nullptr;
   if(visibility && (!mask || slots<=0 || slots>0x1000000))return -1;
   double rows[pick_tile::chunk*3];
-  int used=pick_tile::scan(data+size_t(first)*12,count,m,x,y,max2,modelOnly,rows,{mask,uint32_t(slots)});
+  int used=pick_tile::scan(data,count,m,x,y,max2,modelOnly,rows,{mask,uint32_t(slots)});
   if(used>0)env->SetDoubleArrayRegion(output,0,used*6,rows);
   return used;
 }
@@ -2793,10 +2896,10 @@ Java_com_opencadcloud_bench_VulkanNative_pickChunk(JNIEnv* env,jobject,jobject b
 extern "C" JNIEXPORT jint JNICALL
 Java_com_opencadcloud_bench_VulkanNative_pickBatch(JNIEnv* env,jobject,jobject buffer,
     jint first,jint count,jfloatArray matrix,jdoubleArray rows,jdouble x,jdouble y,
-    jdouble radius,jdouble guard,jboolean modelOnly,jdoubleArray state,jint size,jobject visibility){
+    jdouble radius,jdouble guard,jboolean modelOnly,jdoubleArray state,jint size,jobject visibility,jboolean compact){
   using namespace pick_tile;
   if(!buffer || !matrix || !rows || !state || first<0 || count<=0 || count>4096 ||
-     env->GetDirectBufferCapacity(buffer)<(int64_t(first)+count)*12 ||
+     (compact && (first%2 || count%2)) || (!compact && env->GetDirectBufferCapacity(buffer)<(int64_t(first)+count)*12) ||
      env->GetArrayLength(matrix)<8 || size<0 || size>limit ||
      env->GetArrayLength(state)<limit*width)return -1;
   int length=env->GetArrayLength(rows);
@@ -2806,6 +2909,13 @@ Java_com_opencadcloud_bench_VulkanNative_pickBatch(JNIEnv* env,jobject,jobject b
   if(visibility && (!mask || slots<=0 || slots>0x1000000))return -1;
   auto* data=static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
   if(!data)return -1;
+  alignas(16) uint8_t scratch[4096*12];
+  if(compact) {
+    compact_line::Reader lines;
+    if(!lines.open(data,env->GetDirectBufferCapacity(buffer),first/2,count/2))return -1;
+    lines.decode(scratch,first/2,count/2);
+    data=scratch;
+  } else data+=size_t(first)*12;
   float m[8];
   double boxes[maxChunks*fields];
   Hit heap[limit+1];
@@ -2817,7 +2927,7 @@ Java_com_opencadcloud_bench_VulkanNative_pickBatch(JNIEnv* env,jobject,jobject b
   if(size)env->GetDoubleArrayRegion(state,0,size*width,values);
   if(env->ExceptionCheck())return -1;
   std::memcpy(heap,values,size*sizeof(Hit));
-  int used=collect(data+size_t(first)*12,count,m,boxes,length/fields,x,y,radius,guard,modelOnly,heap,size,
+  int used=collect(data,count,m,boxes,length/fields,x,y,radius,guard,modelOnly,heap,size,
                    {mask,uint32_t(slots)});
   if(used>0){
    std::memcpy(values,heap,used*sizeof(Hit));

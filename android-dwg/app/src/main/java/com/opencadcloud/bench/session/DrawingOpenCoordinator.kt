@@ -249,11 +249,11 @@ internal class DrawingOpenCoordinator(
                     if (n == 0) throw java.io.IOException("DWG okunamadı.")
                     if (n > capacity - size) {
                         if (ram != null) throw SceneMemoryException()
-                        throw java.io.IOException("Cihazda yeterli boş alan yok.")
+                        throw DrawingSpaceException()
                     }
                     size += n
                     if (ram == null && size >= nextSpaceCheck) {
-                        if (input.usableSpace < reserve + n) throw java.io.IOException("Cihazda yeterli boş alan yok.")
+                        if (input.usableSpace < reserve + n) throw DrawingSpaceException()
                         nextSpaceCheck = size + (4L shl 20)
                     }
                     hash.update(buf, 0, n)

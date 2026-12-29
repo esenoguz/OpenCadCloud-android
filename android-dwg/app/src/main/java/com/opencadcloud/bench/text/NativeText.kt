@@ -82,8 +82,8 @@ object NativeText {
     // Drawing-provided glyphs and explicit width factors stay authoritative.
     private val gbenorGlyphs = mutableMapOf<String, CadTextGlyphs.Glyph>()
 
-    private fun substituteGlyph(style: String, char: String): CadTextGlyphs.Glyph? {
-        val family = substituteAliases[declaredFonts[style]] ?: return null
+    private fun substituteGlyph(fontName: String?, char: String): CadTextGlyphs.Glyph? {
+        val family = substituteAliases[fontName] ?: return null
         var fonts = substituteFonts
         if (fonts == null) {
             val started = android.os.SystemClock.elapsedRealtime()
@@ -93,7 +93,7 @@ object NativeText {
             bundledStrokeLoadMs += android.os.SystemClock.elapsedRealtime() - started
         }
         val glyph = fonts[family]?.get(char) ?: return null
-        if (declaredFonts[style] != "gbenor" || family != "ROMANS") return glyph
+        if (fontName != "gbenor" || family != "ROMANS") return glyph
         return gbenorGlyphs.getOrPut(char) {
             val points = glyph.segments.copyOf()
             for (i in points.indices step 2) {
@@ -109,12 +109,7 @@ object NativeText {
         val style = name.uppercase(java.util.Locale.ROOT)
         val gbcBig = filename.endsWith(",gbcbig")
         if (gbcBig) gbcBigStyles.add(style) else gbcBigStyles.remove(style)
-        declaredFonts[style] =
-            filename.removeSuffix(",gbcbig")
-                .replace('\\', '/')
-                .substringAfterLast('/')
-                .lowercase(java.util.Locale.ROOT)
-                .removeSuffix(".shx")
+        declaredFonts[style] = cadFontName(filename.removeSuffix(",gbcbig"))
     }
 
     fun initialize(
@@ -462,9 +457,8 @@ object NativeText {
         val exactGlyphs = strokes[styleName].orEmpty()
         // Box MTEXT explicitly requests a sans face, overriding the drawing's SHX style.
         val useBoxFace = DwgEncoding.usesBoxTypeface(raw)
-        val gbcBig = !useBoxFace && styleName in gbcBigStyles
-        fun stroke(char: String) =
-            if (useBoxFace) null else exactGlyphs[char] ?: substituteGlyph(styleName, char)
+        val declaredFont = declaredFonts[styleName]
+        val hasBigFont = styleName in gbcBigStyles
         val vertices = OutlineBuffer()
         var x = 0f
         var y = 0f
@@ -480,6 +474,16 @@ object NativeText {
         }
         for (run in MtextRuns.parse(raw, baseHeight.toFloat())) {
             val style = run.style
+            // Only the matching font may reuse the style's exact SHX contours.
+            // A scoped TrueType request falls through to the Unicode renderer.
+            val runFont = style.font ?: declaredFont
+            val inheritsFont = !useBoxFace && runFont == declaredFont
+            val gbcBig = inheritsFont && hasBigFont
+            fun stroke(char: String): CadTextGlyphs.Glyph? {
+                if (useBoxFace) return null
+                if (inheritsFont) exactGlyphs[char]?.let { return it }
+                return substituteGlyph(runFont, char)
+            }
             val flags = typefaceStyle(style.bold, style.italic)
             val defaultFace = Typeface.create(baseTypeface, flags)
             paint.textSize = 100f * style.height
@@ -602,7 +606,7 @@ object NativeText {
                     com.opencadcloud.independent.NativeMtextGeometry.Glyph(false, floatArrayOf(), code, 0f)
                 } else {
                     val char = String(Character.toChars(code))
-                    val stroke = if (useBoxFace) null else exact[char] ?: substituteGlyph(styleName, char)
+                    val stroke = if (useBoxFace) null else exact[char] ?: substituteGlyph(declaredFonts[styleName], char)
                     val prepared = if (stroke != null) {
                         com.opencadcloud.independent.NativeMtextGeometry.Glyph(
                             true, stroke.segments, code, stroke.advance * 72f * run.height * run.width,

@@ -202,6 +202,9 @@ internal class SceneDirectory(private val root: File, private val key: String) {
         CRC32().apply { update(bytes, 0, length) }.value.toInt()
 
     /** Run on the serialized scene worker after handing the frame to the renderer. */
+    var snapChecksum: Long? = null
+        private set
+
     fun commit(metadata: String, active: () -> Boolean): Boolean = try {
         val json = metadata.toByteArray()
         require(json.size in 1..MAX_METADATA)
@@ -220,7 +223,9 @@ internal class SceneDirectory(private val root: File, private val key: String) {
             require(regular(file))
             val size = file.length()
             out.writeLong(size)
-            out.writeInt(sectionChecksum(file, size, buffers, active))
+            val sum = sectionChecksum(file, size, buffers, active)
+            if (file.name.endsWith(".snap")) snapChecksum = sum.toLong() and 0xffffffffL
+            out.writeInt(sum)
         }
         out.writeInt(json.size)
         out.write(json)
@@ -271,6 +276,7 @@ internal class SceneDirectory(private val root: File, private val key: String) {
             sections.forEachIndexed { i, file ->
                 val sum = sectionChecksum(file, sizes[i], buffers, active)
                 require(sum == sums[i])
+                if (file.name.endsWith(".snap")) snapChecksum = sum.toLong() and 0xffffffffL
             }
             String(bytes, limit - length, length, Charsets.UTF_8)
         } catch (_: IOException) {

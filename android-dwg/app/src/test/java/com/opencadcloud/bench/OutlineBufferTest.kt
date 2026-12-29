@@ -5,6 +5,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class OutlineBufferTest {
+    @Test fun inlineFontsFollowNestedScopesAndRestoreTheDrawingStyle() {
+        val runs = MtextRuns.parse("A{\\FROMANS.SHX;B{\\fArial|b1|i0;C}D}E")
+        assertEquals(listOf(null, "romans", "arial", "romans", null), runs.map { it.style.font })
+        assertEquals(listOf(false, false, true, false, false), runs.map { it.style.bold })
+        assertEquals("gbenor", cadFontName("C:\\CAD\\Fonts/GBENOR.ShX "))
+        assertEquals("romans.ttf", cadFontName("ROMANS.TTF"))
+    }
+
     @Test fun inlineTrueColorUsesLowByteForRedAndRestoresIndexedColor() {
         val runs = MtextRuns.parse("\\C2;A{\\c255;B\\c16711680;C\\c0;D}E")
         assertEquals(listOf(2, -0xff0000 - 1, -0xff - 1, -1, 2), runs.map { it.style.color })

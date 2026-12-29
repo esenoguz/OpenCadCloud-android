@@ -137,6 +137,7 @@ class SceneDirectoryTest {
 
     @Test fun quotaAndDiskFullSurviveNestedExceptions() {
         assertTrue(java.io.IOException("copy", java.io.IOException("write: EDQUOT")).isStorageFull())
+        assertTrue(DrawingSpaceException().isStorageFull())
         assertTrue(java.io.IOException("ENOSPC").isStorageFull())
         assertFalse(java.io.IOException("EACCES").isStorageFull())
         assertFalse(java.io.IOException("invalid drawing").isStorageFull())

@@ -61,7 +61,7 @@ internal class GpuLayers(
     }
 
     companion object {
-        const val FORMAT = 21
+        const val FORMAT = 38
         private const val HIDDEN = 0x1000000
 
         fun read(json: JSONObject): GpuLayers? {

@@ -8,6 +8,7 @@ internal data class DrawingAccuracy(
     val substitutions: Int,
     val missingGlyphs: Int,
     val droppedSnaps: Long,
+    val missingImages: List<String> = emptyList(),
 ) {
     val needsReview get() = incomplete || missingGlyphs > 0 || droppedSnaps > 0
     val hasWarnings get() = needsReview || substitutions > 0
@@ -25,6 +26,9 @@ internal data class DrawingAccuracy(
                 report.optInt("fallbackGlyphs"),
                 report.optJSONArray("missingGlyphSamples")?.length() ?: 0,
                 report.optLong("droppedSnaps") + report.optLong("droppedCurves"),
+                report.optJSONArray("missingImages")?.let { names ->
+                    List(minOf(12, names.length())) { names.optString(it) }.filter { it.isNotBlank() }
+                }.orEmpty(),
             )
         }
     }
@@ -34,6 +38,6 @@ internal data class DrawingAccuracy(
 // storage key or layer specification, or replace the document's writer metadata.
 internal fun JSONObject.layerDiagnostics(): JSONObject = JSONObject(this, arrayOf(
     "dwgReader", "sourceBytes", "cacheHit", "segments", "fillTriangles", "textOutlines",
-    "nativeComplete", "skipped", "notices", "fallbackGlyphs", "missingGlyphSamples",
+    "nativeComplete", "missingImages", "skipped", "notices", "fallbackGlyphs", "missingGlyphSamples",
     "droppedSnaps", "droppedCurves", "decodeMs", "geometryMs", "snapIndexMs",
 )).put("layerVariant", true)

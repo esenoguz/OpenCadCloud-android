@@ -28,8 +28,8 @@ internal class VulkanScene(
         // data early and always re-evaluate the GPU budget before consuming it.
         fun streamingMode(scene: RenderScene, budget: Long, window: Boolean = false): Boolean? {
             val target = budget * 9 / 10
-            val fills = scene.fills?.limit() ?: 0
-            if (scene.vertices.limit().toLong() + fills <= target) return false
+            val fills = scene.fillGpuBytes
+            if (scene.lineGpuBytes.toLong() + fills <= target) return false
             if (window || scene.viewTwist != 0.0 || scene.levels.size < 3 || scene.levels[2].isEmpty()) return null
             return if (previewBytes(scene) + fills + 96L * 1024 * 1024 < target) true else null
         }
@@ -39,7 +39,7 @@ internal class VulkanScene(
         // raster guard can increase the required upload, never decrease it.
         fun exceedsDetailPool(scene: RenderScene, view: FrameCoverage): Boolean {
             val limit = 32L * 1024 * 1024
-            if (scene.vertices.limit() <= limit) return false
+            if (scene.lineGpuBytes <= limit) return false
             var bytes = 0L
             scene.levels[2].forEachLineTile { _, _, count, minX, minY, maxX, maxY ->
                 if (maxX >= view.left && minX <= view.right && maxY >= view.bottom && minY <= view.top) {
@@ -117,7 +117,9 @@ internal class VulkanScene(
     val models: ByteBuffer
     val pixels = scene.images.map { it.pixels }.toTypedArray()
     val images: IntArray
+    val compactFillId: Int
     val sizes: IntArray
+    val uploadSizes: IntArray
     val streamId: Int
 
     init {
@@ -138,7 +140,14 @@ internal class VulkanScene(
         val streamCursor = if (streaming && residentLevels == 0..2 && coverage == null) {
             scene.vertices.duplicate()
         } else null
+        // Slices reference the same indexed mapping. Only logical offsets differ.
+        data class LineRange(val first: Int, val count: Int)
+        val compactSources = java.util.IdentityHashMap<ByteBuffer, LineRange>()
+        if (scene.compactLines) compactSources[scene.vertices] = LineRange(0, scene.lineVertexCount)
         fun lineSlice(range: ByteBuffer, p: ScenePackets.Packet): ByteBuffer {
+            if (scene.compactLines) return range.duplicate().order(p.data.order()).also {
+                compactSources[it] = LineRange(p.first, p.count)
+            }
             range.limit(p.data.limit())
             range.position(p.first * p.stride)
             range.limit((p.first + p.count) * p.stride)
@@ -285,7 +294,27 @@ internal class VulkanScene(
                 }
                 .toIntArray()
         streamId = if (streaming) ids[scene.vertices] ?: -1 else -1
-        sizes = IntArray(buffers.size) { buffers[it].limit() }
+        val fillIndex = if (scene.compactFills) ids[scene.fills] ?: -1 else -1
+        // -1 is absent. Lower values identify a shared-edge buffer.
+        compactFillId = if (scene.sharedFillVertices > 0 && fillIndex >= 0) -2 - fillIndex else fillIndex
+        // Negative GPU lengths identify chain sources. The second half carries
+        // their starting segment indices for preview and viewport windows.
+        uploadSizes = IntArray(buffers.size * 2)
+        sizes = IntArray(buffers.size) { i ->
+            val range = compactSources[buffers[i]]
+            val blockBytes = scene.blocks.packedBytes(buffers[i])
+            val length = when {
+                i == fillIndex -> scene.fillGpuBytes
+                blockBytes != null -> blockBytes
+                range != null -> range.count * 12
+                else -> buffers[i].limit()
+            }
+            uploadSizes[i] = if (range != null) -length else length
+            // A negative start is reserved for independently indexed block fills.
+            if (blockBytes != null) uploadSizes[buffers.size + i] = -1
+            else if (range != null) uploadSizes[buffers.size + i] = range.first / 2
+            length
+        }
     }
 }
 
@@ -308,6 +337,7 @@ internal object VulkanNative {
         streamId: Int,
         mainLines: Int,
         cache: ByteArray?,
+        compactFillId: Int,
     ): Boolean
 
     external fun completeLines(handle: Long, lines: ByteBuffer)
@@ -323,11 +353,11 @@ internal object VulkanNative {
     external fun waitForSlot(handle: Long): Boolean
     external fun pickBatch(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray,
         rows: DoubleArray, x: Double, y: Double, radius: Double, guard: Double,
-        modelOnly: Boolean, state: DoubleArray, size: Int, visibility: ByteBuffer?): Int
+        modelOnly: Boolean, state: DoubleArray, size: Int, visibility: ByteBuffer?, compact: Boolean = false): Int
     external fun pickChunk(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray,
         x: Double, y: Double, max2: Double, modelOnly: Boolean, rows: DoubleArray,
-        visibility: ByteBuffer?): Int
-    external fun pickTile(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray, rows: DoubleArray): Int
+        visibility: ByteBuffer?, compact: Boolean = false): Int
+    external fun pickTile(buffer: ByteBuffer, first: Int, count: Int, matrix: FloatArray, rows: DoubleArray, compact: Boolean = false): Int
     // 0 retries, 1 submitted the requested level, 2 may contain simplified blocks.
     external fun draw(handle: Long, sx: Float, sy: Float, px: Float, py: Float, level: Int,
         gridX: Float, gridY: Float, step: Float, radius: Float, ink: Int, moving: Boolean, hiddenSlot: Int,

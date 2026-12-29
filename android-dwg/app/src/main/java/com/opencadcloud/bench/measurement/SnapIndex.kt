@@ -27,6 +27,8 @@ internal object SnapGridValidation {
         }
     }
 
+    external fun validAttributes(data: ByteBuffer, offset: Int, points: Int, entries: Int): Boolean
+
     private external fun checkMapped(ids: java.nio.IntBuffer, count: Int): Boolean
 
     private external fun gridMapped(
@@ -53,11 +55,66 @@ internal object SnapGridValidation {
     }
 }
 
+/** The coordinate plane stays mapped. No expanded point array is needed. */
+private class SnapAttributes(val bytes: ByteBuffer, val points: Int, val curves: Int, materials: Boolean, val prefix: Boolean) {
+    val entries = bytes.getInt(12).also { require(it in 1..minOf(65536, points)) }
+    private val width = if (entries <= 256) 1 else 2
+    private val payload = 16 + ((points + 31) / 32) * 4
+    private val ids = if (!prefix) 16 + points * 16 else {
+        require(payload <= bytes.limit())
+        var length = 0
+        for (i in 0 until points step 32) {
+            val page = bytes.getInt(16 + (i / 32) * 4)
+            val code = page ushr 25
+            require(code <= 80 && (page and 0x1ffffff) * 4 == length)
+            val size = (minOf(32, points - i) - 1) * (code / 9 + code % 9)
+            length += 16 + ((size + 3) and -4)
+        }
+        (payload + length).also { require(it <= 16 + points * 16) }
+    }
+
+    // Load the low bytes from an eight-byte window ending at the suffix.
+    // Even the first suffix has a complete 16-byte anchor before it.
+    fun bits(i: Int, axis: Int): Long {
+        val page = bytes.getInt(16 + (i / 32) * 4)
+        val code = page ushr 25
+        val x = code / 9
+        val y = code % 9
+        val width = if (axis == 0) x else y
+        val base = payload + (page and 0x1ffffff) * 4
+        val anchor = bytes.getLong(base + axis * 8)
+        val j = i % 32
+        if (j == 0 || width == 0) return anchor
+        val end = base + 16 + (j - 1) * (x + y) + x + axis * y
+        val shift = 64 - width * 8
+        return (anchor and (-1L ushr shift).inv()) or (bytes.getLong(end - 8) ushr shift)
+    }
+    private val table = ids + ((points * width + 3) and -4)
+    val end = table + entries * 12
+
+    init {
+        require(end.toLong() + curves * (if (materials) 92L else 88L) == bytes.limit().toLong())
+        require(end <= 12 + points * 28)
+        if (entries != 256 && entries != 65536) {
+            if (bytes.isDirect && SnapGridValidation.native)
+                require(SnapGridValidation.validAttributes(bytes, ids, points, entries))
+            else for (i in 0 until points) require(id(i) < entries)
+        }
+    }
+
+    private fun id(i: Int): Int =
+        if (width == 1) bytes.get(ids + i).toInt() and 255
+        else bytes.getShort(ids + 2 * i).toInt() and 65535
+
+    fun address(offset: Int): Int = table + id(offset / 16) * 12
+}
+
 /** Sorted native entity features, not artificial arc tessellation vertices. */
 class SnapIndex private constructor(
     private val data: ByteBuffer, private val stride: Int, packed: ByteBuffer?,
     private val materialPoints: Boolean = false,
     private val precise: ByteBuffer? = null,
+    private val attributes: SnapAttributes? = null,
 ) {
     constructor(data: ByteBuffer, stride: Int = 12) : this(data, stride, null)
 
@@ -69,8 +126,41 @@ class SnapIndex private constructor(
 
     // XYZ3 stores (material + 1) above the three feature bits. A zero prefix
     // is independent of the palette. Older files store the full kind directly.
+    private fun rawKind(offset: Int) =
+        attributes?.let { it.bytes.getInt(it.address(offset)) } ?: data.getInt(offset + kindOffset)
+
+    private fun heightBits(offset: Int) =
+        attributes?.let { it.bytes.getLong(it.address(offset) + 4) } ?: data.getLong(offset + heightOffset)
+
+    private fun elevation(offset: Int) = Double.fromBits(heightBits(offset))
+
+    // Compare decoded data to XYZ6/7 captures on demand, outside the opening path.
+    internal fun decodedSnapChecksum(): Long? {
+        val a = attributes ?: return null
+        val crc = java.util.zip.CRC32()
+        val batch = ByteBuffer.allocate(28 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+        fun flush() {
+            crc.update(batch.array(), 0, batch.position())
+            batch.clear()
+        }
+        batch.put(if (materialPoints) "XYZ7".toByteArray() else "XYZ6".toByteArray())
+        batch.putInt(count).putInt(a.curves)
+        flush()
+        for (i in 0 until count) {
+            val offset = i * stride
+            batch.putLong(xyBits(offset, 0)).putLong(xyBits(offset, 1))
+            batch.putInt(rawKind(offset)).putLong(heightBits(offset))
+            if (!batch.hasRemaining()) flush()
+        }
+        flush()
+        val tail = a.bytes.duplicate()
+        tail.position(a.end)
+        crc.update(tail)
+        return crc.value
+    }
+
     private fun pointKind(offset: Int): Int {
-        val packed = data.getInt(offset + kindOffset)
+        val packed = rawKind(offset)
         if (!materialPoints) return packed
         val material = packed ushr 3
         if (material != 0 && current?.gpuLayers?.visible(material - 1) == false) return -1
@@ -146,15 +236,19 @@ class SnapIndex private constructor(
         return true
     }
 
-    // XYZ6/7 store double XY inline. Grid cells still use the same rounded
+    // XYZ6–9 store double XY. Grid cells still use the same rounded
     // coordinates as rendered line endpoints. Only final picks use exact XY.
-    private val inlineXY = stride == 28
+    private val inlineXY = stride == 28 || attributes != null
     private val kindOffset = if (inlineXY) 16 else 8
     private val heightOffset = kindOffset + 4
-    private fun gridValue(offset: Int, axis: Int): Float =
-        if (inlineXY) data.getDouble(offset + axis * 8).toFloat() else data.getFloat(offset + axis * 4)
+    private fun xyBits(offset: Int, axis: Int): Long =
+        if (attributes?.prefix == true) attributes.bits(offset / 16, axis)
+        else data.getLong(offset + axis * 8)
 
-    private val count = data.limit() / stride
+    private fun gridValue(offset: Int, axis: Int): Float =
+        if (inlineXY) Double.fromBits(xyBits(offset, axis)).toFloat() else data.getFloat(offset + axis * 4)
+
+    private val count = attributes?.points ?: (data.limit() / stride)
     private val grid = GRID_SIZE
     private val offsets = IntArray(grid * grid + 1)
     private lateinit var order: java.nio.IntBuffer
@@ -173,7 +267,7 @@ class SnapIndex private constructor(
         if (!gridHit) {
             val ids = IntArray(count)
             val bounds = FloatArray(4)
-            if (SnapGridValidation.build(data, count, stride, offsets, ids, bounds)) {
+            if (SnapGridValidation.build(data, count, if (attributes?.prefix == true) -16 else stride, offsets, ids, bounds)) {
                 minX = bounds[0]
                 minY = bounds[1]
                 width = bounds[2]
@@ -221,7 +315,7 @@ class SnapIndex private constructor(
     }
 
     private fun coordinate(index: Int, axis: Int): Double =
-        if (inlineXY) data.getDouble(index * stride + axis * 8)
+        if (inlineXY) Double.fromBits(xyBits(index * stride, axis))
         else precise?.getDouble(index * 16 + axis * 8) ?: data.getFloat(index * stride + axis * 4).toDouble()
 
     fun nearest(
@@ -259,7 +353,7 @@ class SnapIndex private constructor(
         }
         if (selected < 0) return null
         val point = MeasurePoint(coordinate(selected, 0), coordinate(selected, 1))
-        var z = if (stride == 20 || inlineXY) data.getDouble(selected * stride + heightOffset).takeIf { it.isFinite() } else null
+        var z = if (stride == 20 || inlineXY) elevation(selected * stride).takeIf { it.isFinite() } else null
         if (tied && z != null) {
             // Only the winning XY can have an ambiguous elevation. Other locations
             // at the same distance may have been visited in any grid order.
@@ -269,7 +363,7 @@ class SnapIndex private constructor(
                 val i = order[j]
                 if (i != selected && options.accepts(pointKind(i * stride)) &&
                     coordinate(i, 0) == point.x && coordinate(i, 1) == point.y &&
-                    data.getDouble(i * stride + heightOffset) != z
+                    elevation(i * stride) != z
                 ) {
                     z = null
                     break
@@ -479,7 +573,7 @@ class SnapIndex private constructor(
                     val dx = coordinate(order[j], 0) - x
                     val dy = coordinate(order[j], 1) - y
                     if (dx * dx + dy * dy > tolerance * tolerance) continue
-                    val value = data.getDouble(offset + heightOffset)
+                    val value = elevation(offset)
                     if (!value.isFinite() || (height != null && height != value)) return null
                     height = value
                 }
@@ -761,8 +855,10 @@ class SnapIndex private constructor(
                     require(f.length() <= 208_000_000L)
                     val bytes = f.channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, f.length())
                     val magic = if (bytes.limit() >= 4) bytes.getInt(0) else 0
-                    val inline = magic == 0x58595a36 || magic == 0x58595a37
-                    val materials = magic == 0x58595a33 || magic == 0x58595a35 || magic == 0x58595a37
+                    val prefix = magic == 0x58595a41 || magic == 0x58595a42
+                    val indexed = prefix || magic == 0x58595a38 || magic == 0x58595a39
+                    val inline = indexed || magic == 0x58595a36 || magic == 0x58595a37
+                    val materials = magic == 0x58595a42 || magic == 0x58595a39 || magic == 0x58595a33 || magic == 0x58595a35 || magic == 0x58595a37
                     val doubles = magic == 0x58595a34 || magic == 0x58595a35
                     if (!doubles && !inline) require(f.length() <= recordBudget)
                     if (magic == 0x58595a32 || materials || doubles || inline) {
@@ -772,8 +868,8 @@ class SnapIndex private constructor(
                         val points = bytes.getInt(4)
                         val curves = bytes.getInt(8)
                         val curveBytes = if (materials) 92L else 88L
-                        require(points >= 0 && curves >= 0 &&
-                            12L + points * pointSize.toLong() + curves * curveBytes == bytes.limit().toLong())
+                        require(points >= 0 && curves >= 0)
+                        if (!indexed) require(12L + points * pointSize.toLong() + curves * curveBytes == bytes.limit().toLong())
                         if (inline) {
                             require(points <= MAX_INLINE_POINTS && curves <= 404_000)
                         } else {
@@ -782,17 +878,21 @@ class SnapIndex private constructor(
                             require(records <= recordBudget ||
                                 (doubles && curves <= 404_000 && records <= extendedBudget))
                         }
-                        val end = 12 + points * pointSize
-                        bytes.position(12)
+                        val attributes = if (indexed) {
+                            require(bytes.limit() >= 16)
+                            SnapAttributes(bytes, points, curves, materials, prefix)
+                        } else null
+                        val end = attributes?.end ?: (12 + points * pointSize)
+                        bytes.position(if (indexed) 16 else 12)
                         val xyz = bytes.slice().order(ByteOrder.LITTLE_ENDIAN)
-                        val stride = if (inline) 28 else 20
-                        xyz.limit(points * stride)
+                        val stride = if (indexed) 16 else if (inline) 28 else 20
+                        if (!prefix) xyz.limit(points * stride)
                         val precise = if (doubles) {
                             bytes.position(12 + points * 20)
                             bytes.slice().order(ByteOrder.LITTLE_ENDIAN).apply { limit(points * 16) }
                         } else null
                         bytes.position(end)
-                        return SnapIndex(xyz, stride, packed, materials, precise).also {
+                        return SnapIndex(xyz, stride, packed, materials, precise, attributes).also {
                             if (curves > 0) {
                                 val ellipses = bytes.slice().order(ByteOrder.LITTLE_ENDIAN)
                                 ellipses.limit(curves * 88)

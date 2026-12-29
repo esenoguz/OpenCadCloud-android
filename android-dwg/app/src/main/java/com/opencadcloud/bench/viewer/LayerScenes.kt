@@ -67,7 +67,7 @@ internal class LayerScenes(context: Context) {
         val hint = hints.getString("single", null)
         val likely = predictedLayer(inventory, hint, activeLayer)
         val scene = ready[initial]?.data ?: return
-        val bytes = scene.vertices.limit().toLong() + (scene.fills?.limit() ?: 0)
+        val bytes = scene.lineGpuBytes.toLong() + scene.fillGpuBytes
         pending.addAll(warmSelections(inventory, likely, bytes, scene.unusedLayers, ::canShow))
         Log.i("LayerPrepare", "unused=${scene.unusedLayers.size} total=${inventory.size} queued=${pending.size}")
         warmNext()

@@ -123,7 +123,7 @@ class LargeScene {
         take(40 + size_t(n) * 16);
         return;
       }
-      if (kind == 13 || kind == 14 || kind == 16 || kind == 31 || kind == 33 || kind == 34 || kind == 40 || kind == 41 || kind == 42 || kind == 43 || kind == 44) {
+      if (kind == 13 || kind == 14 || kind == 16 || kind == 31 || kind == 33 || kind == 34 || kind == 40 || kind == 41 || kind == 42 || kind == 43 || kind == 44 || kind == 45) {
         take(read<uint32_t>());
         return;
       }
@@ -281,7 +281,7 @@ class LargeScene {
     }
     // A single dense path can expand into millions of chords and triangles.
     if (fillMode) {
-      require(spans + scene.segments <= maxSegments && stripFaces + scene.fills.size() <= maxSegments);
+      require(spans + scene.segments <= maxSegments && stripFaces + scene.directFillCount() <= maxSegments);
     } else {
       // Two sides per span plus at most two joins or caps per wide edge.
       require(spans + stripFaces + scene.segments <= maxSegments);
@@ -700,7 +700,7 @@ class LargeScene {
         }
         scene.ink = interior;
         fillPolygon(edges, [&](double x, double y, double u, double v, double a, double b) {
-          require(scene.fills.size() < maxSegments);
+          require(scene.directFillCount() < maxSegments);
           scene.triangle({}, x, y, u, v, a, b);
         });
       }
@@ -710,8 +710,26 @@ class LargeScene {
 
   size_t oleBytesLeft = 128u << 20;
   size_t graphicsBytesLeft = 128u << 20;
-  void savedGraphics(Scene& scene, Mat frame, Cursor item, SceneLayer* parent, uint32_t blockInk) {
-    const auto size = item.read<uint32_t>();
+  void savedGraphics(Scene& scene, Mat frame, Cursor item, SceneLayer* parent, uint32_t blockInk,
+                     bool image = false) {
+    auto size = item.read<uint32_t>();
+    if (image) {
+      ++scene.skipped["IMAGE_external_pixels"];
+      const auto n = item.read<uint8_t>();
+      require(size >= 1u + n);
+      const auto* bytes = item.take(n);
+      size -= 1u + n;
+      // Only validated basenames enter the report. No file access here.
+      if (n && missingImages.size() < 12 &&
+          std::all_of(bytes, bytes+n, [](uint8_t c) {
+            return c >= 32 && c != 127 && c != 34 && c != 92 && c != '/' && c != ':';
+          })) {
+        std::string name(reinterpret_cast<const char*>(bytes), n);
+        if (std::find(missingImages.begin(), missingImages.end(), name) == missingImages.end())
+          missingImages.push_back(std::move(name));
+      }
+      if (!size) return;
+    }
     require(size >= 16 && size <= (8u << 20));
     if (size > graphicsBytesLeft) { ++scene.skipped["saved_graphics_budget"]; return; }
     graphicsBytesLeft -= size;
@@ -733,7 +751,7 @@ class LargeScene {
         else scene.straight3({}, {a.x,a.y,a.z}, {b.x,b.y,b.z});
       }
       if (fill) fillPolygon(edges, [&](double x, double y, double u, double w, double a, double b) {
-        require(scene.fills.size() < maxSegments);
+        require(scene.directFillCount() < maxSegments);
         scene.triangle({}, x, y, u, w, a, b);
       });
     };
@@ -949,7 +967,7 @@ class LargeScene {
     require(bytes == size_t(item.end - item.p));
     const size_t n = item.read<uint16_t>(), faces = item.read<uint16_t>();
     require(n >= 3 && n <= 16384 && faces && faces <= 16384 && bytes == 4 + n * 24 + faces * 8);
-    require(n + 4 * faces <= verticesLeft && scene.fills.size() + 2 * faces <= maxSegments);
+    require(n + 4 * faces <= verticesLeft && scene.directFillCount() + 2 * faces <= maxSegments);
     verticesLeft -= n + 4 * faces;
     std::vector<ScenePoint3> points;
     points.reserve(n);
@@ -1161,7 +1179,7 @@ class LargeScene {
             scene.straight3(frame, {p[0], p[1], 0}, {p[2], p[3], 0});
           else
             scene.straight3(frame, {p[0], p[1], p[2]}, {p[3], p[4], p[5]});
-          require(scene.segments <= maxSegments && scene.fills.size() <= maxSegments);
+          require(scene.segments <= maxSegments && scene.directFillCount() <= maxSegments);
           if (j + 1 < block.count) record += 14 + bytes;
         }
         ++linePlacements;
@@ -1352,6 +1370,7 @@ class LargeScene {
               std::chrono::steady_clock::now() - beginHatch).count();
           break;
         }
+        case 45: savedGraphics(scene, frame, item, layer, blockInk, true); break;
         case 34:
           // Saved outlines cannot establish that external raster pixels exist.
           ++scene.skipped["IMAGE_external_pixels"];
@@ -1423,7 +1442,7 @@ class LargeScene {
         case 11: spline(scene, frame, item); break;
         case 12: spline(scene, frame, item, true); break;
       }
-      require(scene.segments <= maxSegments && scene.fills.size() <= maxSegments);
+      require(scene.segments <= maxSegments && scene.directFillCount() <= maxSegments);
     }
     require(input.p == input.end);
     if (block.uniformLines && !hidden) block.validatedLines = true;
@@ -1515,8 +1534,14 @@ public:
     for (const auto id : layerOrder) drawing.layers.push_back(&layers.at(id).data);
   }
 
+  std::vector<std::string> missingImages;
   std::string reuseReport() const {
-    return std::string(R"(,"lineweightDisplay":)") + (lineweightDisplay ? "true" : "false") +
+    std::string images = R"(,"missingImages":[)";
+    for (const auto& name : missingImages) {
+      if (images.back() != '[') images += ',';
+      images += '"' + name + '"';
+    }
+    return images + R"(],"lineweightDisplay":)" + (lineweightDisplay ? "true" : "false") +
            R"(,"fillMode":)" + (fillMode ? "true" : "false") +
            R"(,"linePlacements":)" + std::to_string(linePlacements) +
            R"(,"emptyTextPlacements":)" + std::to_string(emptyTextPlacements) +

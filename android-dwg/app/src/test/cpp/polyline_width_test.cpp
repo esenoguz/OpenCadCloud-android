@@ -149,11 +149,14 @@ static void checkSceneEncoding() {
   std::ifstream fills("stroke.fill", std::ios::binary);
   int32_t count;
   fills.read(reinterpret_cast<char *>(&count), sizeof count);
-  assert(count == 6);
-  for (int i = 0; i < count; ++i) {
-    uint32_t vertex[3];
-    fills.read(reinterpret_cast<char *>(vertex), sizeof vertex);
-    assert(fills && vertex[2] == 0xff563412u);
+  assert(count == -6);
+  for (int i = 0; i < 2; ++i) {
+    uint8_t encoded[compact_fill::disk];
+    uint32_t vertices[9];
+    fills.read(reinterpret_cast<char *>(encoded), sizeof encoded);
+    compact_fill::expand(vertices, encoded, 1);
+    for (int k = 2; k < 9; k += 3)
+      assert(fills && vertices[k] == 0xff563412u);
   }
 }
 

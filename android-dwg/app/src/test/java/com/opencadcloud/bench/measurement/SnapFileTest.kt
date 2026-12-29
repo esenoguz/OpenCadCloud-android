@@ -19,6 +19,81 @@ class SnapFileTest {
         return SnapIndex.read(file)
     }
 
+    @Test fun sharedCoordinateBitsAreExact() {
+        val n = 97
+        val raw = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN)
+        val packed = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN)
+        raw.put("XYZ7".toByteArray()).putInt(n).putInt(0)
+        packed.put("XYZB".toByteArray()).putInt(n).putInt(0).putInt(1)
+        val pages = (n + 31) / 32
+        val payload = 16 + pages * 4
+        packed.position(payload)
+        val points = ArrayList<MeasurePoint>()
+        repeat(pages) { g ->
+            val a = listOf(0, 3, 8, 0)[g]
+            val b = listOf(6, 1, 8, 0)[g]
+            packed.putInt(16 + g * 4, ((a * 9 + b) shl 25) or ((packed.position() - payload) / 4))
+            repeat(minOf(32, n - 32 * g)) { j ->
+                val x = if (g == 0) -0.0 else Double.fromBits(g.toDouble().toRawBits() + j)
+                val y = Double.fromBits((-4.0).toRawBits() + j)
+                points.add(MeasurePoint(x, y))
+                raw.putDouble(x).putDouble(y).putInt(8).putDouble(-0.0)
+                fun suffix(v: Double, width: Int) {
+                    repeat(if (j == 0) 8 else width) { packed.put((v.toRawBits() ushr (it * 8)).toByte()) }
+                }
+                suffix(x, a)
+                suffix(y, b)
+            }
+            while (packed.position() % 4 != 0) packed.put(0)
+        }
+        packed.put(ByteArray((n + 3) and -4)).putInt(8).putDouble(-0.0)
+        val grid = read(packed)
+        val crc = java.util.zip.CRC32().apply { update(raw.array(), 0, raw.position()) }
+        assertEquals(crc.value, grid.decodedSnapChecksum())
+        for (i in listOf(0, 31, 32, 63, 64, 95, 96))
+            assertEquals(points[i], requireNotNull(grid.nearest(points[i], 1e-16)).point)
+        packed.putInt(16, -1)
+        assertThrows(IllegalArgumentException::class.java) { read(packed) }
+    }
+
+    @Test fun indexedPointsPreserveXyzAndCurveBytes() {
+        for (entries in listOf(3, 257)) {
+            val n = 1027
+            fun buf() = ByteBuffer.allocate(40000).order(ByteOrder.LITTLE_ENDIAN)
+            val raw = buf().put("XYZ7".toByteArray()).putInt(n).putInt(1)
+            val encoded = buf().put("XYZ9".toByteArray()).putInt(n).putInt(1).putInt(entries)
+            fun xy(i: Int) = MeasurePoint(i + 1e-9, -i - 1e-9)
+            fun z(i: Int) = if (i == 0) -0.0 else i + .125
+            repeat(n) { i ->
+                val p = xy(i)
+                raw.putDouble(p.x).putDouble(p.y).putInt(8).putDouble(z(i % entries))
+                encoded.putDouble(p.x).putDouble(p.y)
+            }
+            val ids = encoded.position()
+            repeat(n) { i ->
+                if (entries <= 256) encoded.put((i % entries).toByte())
+                else encoded.putShort((i % entries).toShort())
+            }
+            while (encoded.position() % 4 != 0) encoded.put(0)
+            repeat(entries) { encoded.putInt(8).putDouble(z(it)) }
+            for (b in listOf(raw, encoded)) {
+                for (v in doubleArrayOf(0.0, 0.0, 7.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2 * Math.PI))
+                    b.putDouble(v)
+                b.putInt(0)
+            }
+            val grid = read(encoded)
+            val checksum = java.util.zip.CRC32().apply { update(raw.array(), 0, raw.position()) }
+            assertEquals(checksum.value, grid.decodedSnapChecksum())
+            for (i in listOf(0, 256, n - 1)) {
+                val hit = requireNotNull(grid.nearest(xy(i), 1e-10))
+                assertEquals(xy(i), hit.point)
+                assertEquals(z(i % entries).toRawBits(), requireNotNull(hit.z).toRawBits())
+            }
+            if (entries <= 256) encoded.put(ids, 3.toByte()) else encoded.putShort(ids, 257.toShort())
+            assertThrows(IllegalArgumentException::class.java) { read(encoded) }
+        }
+    }
+
     @Test fun inlineDoublePointsAndTrailingCurveRetainCoordinatesAndHeight() {
         for (version in 6..7) {
             val n = 32769

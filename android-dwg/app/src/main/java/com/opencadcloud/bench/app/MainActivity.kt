@@ -617,7 +617,15 @@ class MainActivity : ComponentActivity() {
                     }
                     if (details) {
                         // Pretty-print only when opened, after the first frame metrics arrive.
-                        val reportText = remember(displayedReport, busy) { displayedReport.toString(2) }
+                        val original = remember(displayedReport, busy) { displayedReport.toString(2) }
+                        val reportText by produceState(original, displayedReport, busy) {
+                            val current = snapIndex
+                            value = original
+                            if (!busy && current != null && displayedReport === lastReport) {
+                                val checksum = withContext(Dispatchers.Default) { current.decodedSnapChecksum() }
+                                if (checksum != null) value = JSONObject(original).put("decodedSnapChecksum", checksum).toString(2)
+                            }
+                        }
                         val reportName = (draftBinding ?: ramBinding())?.let {
                             documentLabel(it.uri, filename, rememberDrawingTimeFormat())
                         } ?: filename
@@ -1454,8 +1462,8 @@ class MainActivity : ComponentActivity() {
         var recovery = DrawingOpenCoordinator.RamRetry(uri, sourceName)
         fun retryStorage(cause: Throwable?, exhausted: Boolean = false): Boolean {
             if (ramRetry || id != serial) return false
-            if (!exhausted && cause?.isStorageFull() != true &&
-                noBackupFilesDir.usableSpace >= 128L * 1024 * 1024) return false
+            // Low free space alone cannot turn a corrupt file or a permission failure into a storage retry.
+            if (!exhausted && cause?.isStorageFull() != true) return false
             main.removeCallbacks(timedOut)
             busy = false
             android.util.Log.i("OccRam", "retryAfterStorageFailure=true")
@@ -1703,8 +1711,6 @@ class MainActivity : ComponentActivity() {
                         main.post { if (!isDestroyed) refreshLocalFiles() }
                         SceneCache.makeRoom(root, key,
                             requiredFree = maxOf(512L * 1024 * 1024, size * 24),
-                            // Retain up to 1280 MiB of inactive scenes in addition to the open drawing.
-                            budget = 1280L * 1024 * 1024,
                         )
                         result
                     }
@@ -1730,6 +1736,26 @@ class MainActivity : ComponentActivity() {
                     if (id != serial) return
                     val localTarget = saveTarget.takeIf { it.scheme == "file" }?.path?.let(::File)
                     tabManager.put(value, directory, localTarget)
+                }
+                // Measure only the committed scene, excluding the DWG and transient decoder files.
+                fun recordCacheBytes(report: JSONObject) {
+                    val sections = directory.retainedFiles().groupBy { it.extension }
+                        .mapValues { (_, files) -> files.sumOf { it.length() } }
+                    val bytes = sections.values.sum()
+                    val outlineFile = OutlineCache.forDrawing(this@MainActivity, sourceKey)
+                    val outlines = outlineFile.length()
+                    val usage = cacheManager.trim(root, key, outlineFile)
+                    main.post {
+                        if (id == serial) {
+                            usage?.let {
+                                report.put("retainedDrawings", it.drawings).put("retainedBytes", it.bytes)
+                                    .put("retentionLimitBytes", it.limit)
+                            }
+                            sections.forEach { (key, size) -> report.put("section_${key}", size) }
+                            report.put("sceneCacheBytes", bytes).put("outlineCacheBytes", outlines)
+                            directory.snapChecksum?.let { report.put("snapChecksum", it) }
+                        }
+                    }
                 }
                 fun display(json: JSONObject, cached: Boolean): SnapIndex {
                     main.post {
@@ -1766,6 +1792,7 @@ class MainActivity : ComponentActivity() {
                     main.post { if (decoder === connection) releaseDecoder() }
                     releaseInput()
                     display(cached, true)
+                    recordCacheBytes(cached)
                 } else {
                     if (ram == null) {
                         directory.invalidate()
@@ -1830,7 +1857,14 @@ class MainActivity : ComponentActivity() {
                                 val begin = SystemClock.elapsedRealtime()
                                 val committed = ram == null && metadata != null && id == serial && directory.writeTree(snaps) &&
                                     directory.commit(metadata) { id == serial }
-                                if (committed) pendingScene?.let(::retainScene)
+                                if (committed) {
+                                    recordCacheBytes(json)
+                                    pendingScene?.let(::retainScene)
+                                } else if (ram == null && id == serial) {
+                                    // The mapped scene stays usable even if publication ran out of space.
+                                    directory.discardIncomplete()
+                                    cacheManager.trim(root, key, OutlineCache.forDrawing(this@MainActivity, sourceKey))
+                                }
                                 android.util.Log.i("OccScene", "committed=$committed ms=" +
                                     (SystemClock.elapsedRealtime() - begin))
                             } catch (e: Exception) {

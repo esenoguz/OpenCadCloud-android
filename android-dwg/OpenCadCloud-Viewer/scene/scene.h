@@ -87,6 +87,9 @@ struct BlockTemplate {
 struct TextTemplate {
   std::vector<float> outline;
   std::vector<FilledTriangle> fills;
+  std::shared_ptr<const std::vector<FilledTriangle>> retained;
+  double extent = 0;
+  bool checked = false;
 };
 // Repeated block/text lines and faces share one mesh. Fill commands preserve
 // placement order across shared and ordinary geometry.
@@ -98,7 +101,7 @@ struct BlockInstance {
   bool sharedLines = true, sharedFills = true;
   uint64_t fillOrder = 0;
 };
-void writeBlockInstances(const std::string &path, const std::vector<BlockInstance> &instances, double cx,
+uint64_t writeBlockInstances(const std::string &path, const std::vector<BlockInstance> &instances, double cx,
                          double cy, double scale, bool parallel);
 
 // One mutable traversal context per decoded drawing. All entity handlers write through
@@ -169,6 +172,15 @@ struct Scene {
   // Rotate full templates so early sheets cannot monopolize the cache.
   std::deque<std::pair<decltype(textTemplates)::iterator, size_t>> textAge;
   size_t textTemplateBytes = 0;
+  struct LocalFill {
+    std::shared_ptr<const std::vector<FilledTriangle>> faces;
+    Mat matrix;
+    uint64_t start;
+    uint32_t ink;
+  };
+  std::vector<LocalFill> localFills;
+  size_t localBytes = 0, localFaces = 0, localFillBudget = 0;
+  size_t directFillCount() const { return fills.size() + localFaces; }
   unsigned textTemplateHits = 0;
   size_t textMeshHits = 0, textMeshCandidates = 0;
   size_t boundsVertices = 0, boundsVerticesSaved = 0;

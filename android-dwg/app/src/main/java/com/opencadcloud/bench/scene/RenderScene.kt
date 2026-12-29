@@ -92,7 +92,42 @@ class RenderScene(
     images: List<EmbeddedImage> = emptyList(),
     imageFillBoundaries: List<Int>? = null,
     val volatileStorage: Boolean = false,
+    val compactFills: Boolean = false,
+    val sharedFillVertices: Int = 0,
+    val compactLines: Boolean = false,
+    val lineVertexCount: Int = vertices.limit() / stride,
 ) {
+    val lineGpuBytes = lineVertexCount * stride
+
+    // Managed picking fallback. A linked segment inherits the previous end and
+    // the closest preceding literal's ink within its independent 32-pair page.
+    fun lineOffset(vertex: Int, ink: Boolean = false, axis: Int = 0): Int {
+        val pair = vertex / 2
+        val index = vertices.limit() - 4 - ((lineVertexCount / 2 + 31) / 32 - pair / 32) * 16
+        val links = vertices.getInt(index + 4)
+        val fixedX = vertices.getInt(index + 8)
+        val fixedY = vertices.getInt(index + 12)
+        val bit = pair % 32
+        val literal = 31 - Integer.numberOfLeadingZeros(links.inv() and (-1 ushr (31 - bit)))
+        val before = (1 shl literal) - 1
+        val at = vertices.getInt(index) + literal * 20 - 12 * Integer.bitCount(links and before) -
+            4 * Integer.bitCount((fixedX or fixedY) and before)
+        if (ink) return at
+        var coord = at + axis * 4
+        var cursor = at + 12
+        for (j in literal until bit + vertex % 2) {
+            if (fixedX and (1 shl j) == 0) {
+                if (axis == 0) coord = cursor
+                cursor += 4
+            }
+            if (fixedY and (1 shl j) == 0) {
+                if (axis == 1) coord = cursor
+                cursor += 4
+            }
+        }
+        return coord
+    }
+    val fillGpuBytes: Int = if (sharedFillVertices > 0) sharedFillVertices * 12 else (fills?.limit() ?: 0).let { if (compactFills) it / 28 * 36 else it }
     internal var viewTwist: Double = 0.0
     internal var markupSlots: org.json.JSONObject? = null
     internal var penHandles: org.json.JSONArray? = null
@@ -242,14 +277,21 @@ class RenderScene(
                 val rootScale = frame?.float ?: 1f
                 val rootX = frame?.float ?: 0f
                 val rootY = frame?.float ?: 0f
+                val lineLayout = frame?.int ?: 0
+                require(lineLayout == 0 || lineLayout == 22)
+                val compactLines = lineLayout == 22
                 require(
                     rootScale.isFinite() && rootScale > 0 && rootX.isFinite() && rootY.isFinite()
                 )
                 val matrix = floatArrayOf(rootScale, 0f, 0f, 0f, rootScale, 0f, rootX, rootY, 1f)
                 val offset = if (version == 2) 32L else 16L + tiles * tileSize.toLong()
-                val bytes = vertices * stride.toLong()
+                val bytes = if (compactLines && vertices > 0) {
+                    val pairs = vertices / 2L
+                    val footer = (pairs + 31) / 32 * 16 + 4
+                    (f.length() - offset).also { require(it in (pairs * 4 + footer)..(pairs * 20 + footer)) }
+                } else vertices * stride.toLong()
                 if (allowedBytes < MIN_SCENE_BYTES) throw SceneMemoryException()
-                require(bytes <= Int.MAX_VALUE - 8L) {
+                require(vertices * stride.toLong() <= Int.MAX_VALUE - 8L) {
                     "Görüntü boyutu desteklenen aralığı aşıyor."
                 }
                 require(f.length() == offset + bytes)
@@ -257,7 +299,7 @@ class RenderScene(
                 fun readLevels(reader: SceneInput.Reader) {
                     descriptors(reader, tiles, rootScale, rootX, rootY) { level, first, count, l, b, r, t ->
                         require(
-                            level in 0..2 && first >= 0 && count >= 0 &&
+                            level in 0..2 && first >= 0 && (!compactLines || first % 2 == 0) && count >= 0 &&
                                 count % 2 == 0 && first.toLong() + count <= vertices
                         )
                         if (count > 0) {
@@ -275,15 +317,31 @@ class RenderScene(
                     }
                 } else readLevels(f)
                 val fillFile = File(file.path.substringBeforeLast('.') + ".fill")
+                var compact = false
+                var fillCount = 0
+                var sharedVertices = 0
                 val fills =
                     if (source != null || fillFile.isFile)
                         (source ?: SceneInput()).reader(fillFile).use { input ->
-                            val count = Integer.reverseBytes(input.readInt())
-                            val size = count * stride.toLong()
+                            val tag = Integer.reverseBytes(input.readInt())
+                            compact = tag < 0
+                            require(!compact || (version == 2 && stride == 12))
+                            require(tag != Int.MIN_VALUE)
+                            val shared = compact && tag % 3 == -1
+                            val count = if (shared) -tag - 1 else if (compact) -tag else tag
+                            fillCount = count
+                            val size = if (shared) {
+                                val triangles = count / 3L
+                                val footer = (triangles + 31) / 32 * 16
+                                sharedVertices = count
+                                (input.length() - 4).also {
+                                    require(count > 0 && it in (triangles * 6 + footer)..(triangles * 28 + footer))
+                                }
+                            } else if (compact) count / 3 * 28L else count * stride.toLong()
                             require(
                                 count >= 0 &&
                                     count % 3 == 0 &&
-                                    size < Int.MAX_VALUE &&
+                                    count.toLong() * stride < Int.MAX_VALUE &&
                                     input.length() == size + 4
                             ) {
                                 "Geçersiz dolgu önbelleği"
@@ -312,7 +370,7 @@ class RenderScene(
                                         first >= 0 &&
                                         count > 0 &&
                                         count % 3 == 0 &&
-                                        (first.toLong() + count) * 12 <= (fills?.limit() ?: 0)
+                                        first % 3 == 0 && first.toLong() + count <= fillCount
                                 )
                                 require(l.isFinite() && b.isFinite() && r.isFinite() && t.isFinite())
                             } else
@@ -329,7 +387,9 @@ class RenderScene(
                     else
                         f.channel
                             .map(FileChannel.MapMode.READ_ONLY, offset, bytes)
-                            .order(ByteOrder.nativeOrder()),
+                            .order(ByteOrder.nativeOrder()).also {
+                                if (compactLines) require(it.getInt(it.limit() - 4) == vertices / 2)
+                            },
                     levels,
                     fills,
                     stride,
@@ -339,6 +399,10 @@ class RenderScene(
                     commands,
                     EmbeddedImage.read(File(file.path.substringBeforeLast('.') + ".images"), source),
                     volatileStorage = source != null,
+                    compactFills = compact,
+                    sharedFillVertices = sharedVertices,
+                    compactLines = compactLines,
+                    lineVertexCount = vertices,
                 )
             }
     }

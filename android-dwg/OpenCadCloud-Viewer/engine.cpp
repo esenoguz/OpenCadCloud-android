@@ -1,4 +1,5 @@
 #include "scene/scene.h"
+#include "scene/snap_attributes.h"
 #include "simple_plan.h"
 #include "large_scene.h"
 #include "scene/conditional_masks.h"
@@ -175,7 +176,7 @@ class EarlyLines {
       input.reset(std::fopen(raw.c_str(),"rb"));
       if(!input)return;
       output=std::make_unique<DirectSections>(path,x,y,scale,true);
-      output->useStableOrder(&scene.materials);
+      output->useStableOrder(true);
       try { job=std::async(std::launch::async,[this]{run();}); }
       catch(const std::system_error&){output.reset();input.reset();return;}
     }
@@ -240,10 +241,21 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   const uint64_t currentLayerId = dwg.currentLayer;
   scene.host=&host;scene.oleImageBudget=std::max<int64_t>(0,sceneBytes)/4;scene.fills.open(std::string(out)+".fillspool");scene.maxSegments=(INT32_MAX-8)/24;scene.templateBudget=host.templateCacheBytes(std::max<int64_t>(0,sceneBytes)/8);scene.dwg=&dwg;
 
-  // Only borrow from the available scene allowance on large imports. No
-  // upfront allocation. The reusable meshes replace expanded vertex buffers.
-  if (large && sceneBytes >= 512LL * 1024 * 1024)
-    scene.extraTextBudget = std::min<size_t>(sceneBytes / 8, scene.templateBudget * 2);
+  // Keep the text instancing cutoff stable across ordinary RAM fluctuations.
+  // Device-class ceiling, no upfront allocation. Under memory pressure the
+  // smaller scene allowance always wins, even if strokes need to be tiled.
+  if (large && sceneBytes >= 512LL * 1024 * 1024) {
+    // Allow another half template pool, less one sixteenth for transient
+    // allocations. Keep the same cutoff on both sides of small RAM changes.
+    const size_t deviceLimit = scene.templateBudget + scene.templateBudget / 2
+                               - scene.templateBudget / 16;
+    const auto allowance = std::min<size_t>(sceneBytes / 8, deviceLimit);
+    // Prefer consistent glyph placement over optional CPU fill retention.
+    // Repartition the same combined allowance, including for volatile opens.
+    const auto combined = allowance + allowance / 3;
+    scene.extraTextBudget = combined >= deviceLimit ? deviceLimit : allowance;
+    scene.localFillBudget = combined - scene.extraTextBudget;
+  }
   scene.reserveLargeSnapBuffer=sizeof(void*)==8&&sceneBytes>=1024LL*1024*1024;
   if (blockView && scene.reserveLargeSnapBuffer) {
     // Reserve address space only after the drawing proves dense. Physical
@@ -274,7 +286,7 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
       // Bounds only grow. Start preparing lines as soon as a saved view
       // becomes possible. verified() still requires the final frame and masks.
       if(!early.attempted && !fixed &&
-         (scene.fills.size()>count || !std::isfinite(span) || !std::isfinite(x) || !std::isfinite(y) || span<=1e-9 ||
+         (scene.directFillCount()>count || !std::isfinite(span) || !std::isfinite(x) || !std::isfinite(y) || span<=1e-9 ||
           std::max(scene.maxx-scene.minx,scene.maxy-scene.miny)<=span*4))return;
       early.publish(raw,out,scene,x,y,span,count);
     };
@@ -304,9 +316,9 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   early.close();
   auto traversed=Clock::now();
   __android_log_print(ANDROID_LOG_INFO,"OccGeometry","spoolBytes=%llu fillBytes=%llu",(unsigned long long)scene.packedLines.bytes(),(unsigned long long)scene.fills.bytes());
-  __android_log_print(ANDROID_LOG_INFO,"OpenCadCloudStage","rawLines=%zu rawFills=%zu visited=%u bounds=%g,%g,%g,%g",scene.segments,scene.fills.size(),scene.visited,scene.minx,scene.miny,scene.maxx,scene.maxy);
+  __android_log_print(ANDROID_LOG_INFO,"OpenCadCloudStage","rawLines=%zu rawFills=%zu visited=%u bounds=%g,%g,%g,%g",scene.segments,scene.directFillCount(),scene.visited,scene.minx,scene.miny,scene.maxx,scene.maxy);
   const bool noGeometry = scene.segments == 0 && scene.instances.empty() &&
-                          scene.fills.size() == 0 && scene.oleImages.empty();
+                          scene.directFillCount() == 0 && scene.oleImages.empty();
   // A verified empty OCC1 model can start a drawing. Never treat an unsupported
   // import or failed traversal as a successfully decoded blank file.
   const bool blankPlan = plan.isBlankAuthored();
@@ -506,13 +518,23 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
    sf.open(std::string(out)+".snap",std::ios::binary);
    // ACadRust scenes retain double XY for exact snaps at large world coordinates.
    const size_t curveBytes = sizeof(SnapCurve) + (selection.gpu ? sizeof(uint32_t) : 0);
-   sf.write(blockView ? (selection.gpu ? "XYZ7" : "XYZ6") :
+   SnapAttributes attributes;
+   const bool indexed=blockView && attributes.prepare(scene.snaps);
+   const bool prefixes=indexed && attributes.plan(scene.snaps,cx,cy,scale);
+   sf.write(prefixes ? (selection.gpu ? "XYZB" : "XYZA") :
+            indexed ? (selection.gpu ? "XYZ9" : "XYZ8") :
+            blockView ? (selection.gpu ? "XYZ7" : "XYZ6") :
                         (selection.gpu ? "XYZ5" : "XYZ4"), 4);
    sf.write(reinterpret_cast<const char *>(&pointCount), sizeof(pointCount));
    sf.write(reinterpret_cast<const char *>(&curveCount), sizeof(curveCount));
    const size_t pointBytes = size_t(pointCount) * (blockView ? blockStride : sizeof(SnapRecord));
    if (pointBytes > fileLimit - headerBytes) throw std::runtime_error("Snap limit exceeded");
-   if (blockView) {
+   // Keep the logical point budget unchanged so the same curves are retained.
+   if (indexed) {
+     attributes.write(sf,scene.snaps,cx,cy,scale);
+     if(!sf) throw std::runtime_error("Indexed snap write failed");
+     std::vector<Snap>().swap(scene.snaps);
+   } else if (blockView) {
      std::array<unsigned char, blockStride * 1024> batch;
      size_t used = 0;
      for (const auto& p : scene.snaps) {
@@ -578,7 +600,8 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   // Respect the available scene budget and reserve two slots for snaps and sections.
   const unsigned cores=std::max(1u,std::thread::hardware_concurrency());
   const unsigned workers=parallel?std::min(cores,sceneBytes>=256LL*1024*1024?4u:sceneBytes>=96LL*1024*1024?3u:sceneBytes>=32LL*1024*1024?2u:1u):1u;
-  auto writeBlocks=[&](){writeBlockInstances(std::string(out)+".blocks",scene.instances,cx,cy,scale,workers>=4);};
+  uint64_t recolorBytes=0;
+  auto writeBlocks=[&](){recolorBytes=writeBlockInstances(std::string(out)+".blocks",scene.instances,cx,cy,scale,workers>=4);};
   // With a saved viewport the final transform is already known. Once the
   // line scratch is released, overlap independent snap and mesh output with
   // ordered fills. Neither worker touches the reader or the fill stream.
@@ -616,7 +639,7 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   if(!built){
     regular=std::make_unique<DirectSections>(out,cx,cy,scale,pipeline);
     built=regular.get();
-    if(selection.ordered)built->useStableOrder(&scene.materials);
+    if(selection.ordered)built->useStableOrder(true);
   }
   auto& sections=*built;
   double left=INFINITY,bottom=INFINITY,right=-INFINITY,top=-INFINITY;
@@ -795,13 +818,43 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
       emitInstance(fillInstances[next++]);
     fill(f);
   };
-  // Overlap spool decoding with output while keeping a single ordered
-  // owner for instances, palette changes and clipping.
-  if(workers>=4 && cores>=6 && scene.fills.size()>=524288 && !streamed){
+  // Merge shared local geometry on the decoding thread. Only the writer
+  // mutates material and mask state. The original order spans both sources.
+  auto decodeFills = [&](auto&& emit) {
+    if (scene.localFills.empty()) {
+      scene.fills.consume(emit);
+      return;
+    }
+    size_t localIndex = 0;
+    auto expandBefore = [&](uint64_t limit) {
+      while (localIndex < scene.localFills.size() && scene.localFills[localIndex].start < limit) {
+        const auto &run = scene.localFills[localIndex++];
+        const auto &m = run.matrix;
+        uint64_t order = run.start;
+        for (auto f : *run.faces) {
+          for (int k=0;k<6;k+=2) {
+            const double x=f.p[k], y=f.p[k+1];
+            f.p[k]=m.a*x+m.c*y+m.x;
+            f.p[k+1]=m.b*x+m.d*y+m.y;
+          }
+          f.order=order++;
+          f.ink=run.ink;
+          emit(f);
+        }
+      }
+    };
+    scene.fills.consume([&](const FilledTriangle& f) {
+      expandBefore(f.order);
+      emit(f);
+    });
+    expandBefore(UINT64_MAX);
+  };
+  if(workers>=4 && cores>=6 && scene.directFillCount()>=524288 && !streamed){
     OrderedBatch<FilledTriangle,decltype(consumeFill)> writer(true,consumeFill);
-    scene.fills.consume([&](const FilledTriangle& f){writer.push(f);});
+    decodeFills([&](const FilledTriangle& f){writer.push(f);});
     writer.finish();
-  }else scene.fills.consume(consumeFill);
+  }else decodeFills(consumeFill);
+  scene.localFills.clear();
   while(next<fillInstances.size())emitInstance(fillInstances[next++]);
   flushPendingFills();
   auto filled=Clock::now();
@@ -891,6 +944,8 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   }
   result.pop_back();
   result += reuseReport + sections.packetReport();
+  result += R"(,"recolorBytes":)" + std::to_string(recolorBytes);
+  result += R"(,"textAllowanceBytes":)" + std::to_string(scene.extraTextBudget);
   result += R"(,"groupedFaces":)" + std::to_string(scene.groupedFaces);
   result += R"(,"mappedRows":)" + std::to_string(early.mappedRows);
   result += R"(,"earlyStartRows":)" + std::to_string(early.firstRows);
@@ -899,11 +954,13 @@ std::string cadDecode(CadEngineHost& host, const char*, const char* out, int64_t
   if (sortEnded!=Clock::time_point{})
     result += R"(,"sortLeadMs":)" + std::to_string(ms(sortEnded,normalized));
   result += R"(,"maskFreeRows":)" + std::to_string(coveredRows);
+  result += R"(,"fillReclaimedBytes":)" + std::to_string(scene.fills.reclaimedBytes());
   result += R"(,"spoolBytes":)" + std::to_string(scene.packedLines.bytes());
   result += R"(,"connectedEdges":)" + std::to_string(scene.sharedEndpoints);
   result += R"(,"producerWaitMs":)" + std::to_string(producerWait);
   result += R"(,"streamedLines":)" + std::to_string(streamed?1:early.attempted?-1:0);
   result += R"(,"compactLines":)" + std::to_string(compactLines);
+  result += R"(,"localFaces":)" + std::to_string(scene.localFaces);
   result += R"(,"boundsReuse":)" + std::to_string(scene.boundsVerticesSaved);
   result += R"(,"textMeshHits":)" + std::to_string(scene.textMeshHits);
   result += R"(,"textMeshCandidates":)" + std::to_string(scene.textMeshCandidates);

@@ -14,7 +14,7 @@ class FillSpool {
   FILE* stream = nullptr;
   std::vector<uint8_t> buffer;
   size_t count = 0, used = header;
-  uint64_t written = 0;
+  uint64_t written = 0, reclaimed = 0;
   FilledTriangle previous{};
 
   void flush() {
@@ -52,6 +52,7 @@ class FillSpool {
     return false;
 #endif
   }
+  uint64_t reclaimedBytes() const { return reclaimed; }
   size_t size() const { return count; }
   uint64_t bytes() const { return written + (used > header ? used : 0); }
 
@@ -99,6 +100,10 @@ class FillSpool {
     flush();
     if (std::fflush(stream) || std::fseek(stream, 0, SEEK_SET))
       throw std::runtime_error("Cannot rewind temporary fills");
+#ifdef __ANDROID__
+    line_spool::ReclaimPrefix reclaim(stream);
+    uint64_t consumed = 0;
+#endif
     for (size_t done=0; done<count;) {
       const auto batch = std::min(count-done, rows);
       uint32_t length;
@@ -153,6 +158,12 @@ class FillSpool {
         previous = face;
       }
       if (cursor != buffer.data()+length) throw std::runtime_error("Extra temporary fill data");
+#ifdef __ANDROID__
+      // Only release fully decoded frames. The emitter owns its queued copies.
+      consumed += header + length;
+      reclaim.advance(consumed);
+      reclaimed = reclaim.bytes();
+#endif
       done += batch;
     }
     // The RAM broker holds a duplicate until the entire job completes.

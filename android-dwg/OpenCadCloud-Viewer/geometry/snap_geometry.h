@@ -14,6 +14,22 @@ bool cadPolylineCenter(size_t count, Point point, Bulge bulges, double& cx, doub
    area+=cross/2;mx+=(x+u)*cross/6;my+=(y+v)*cross/6;
    double bulge=bulges(i);
    if(std::abs(bulge)>opencadcloud::core::straightBulge&&hypot(u-x,v-y)>1e-12){
+    if (std::abs(bulge) < 0.02) {
+      // For shallow arcs, theta - sin(theta) loses the segment area, and
+      // subtracting the radius-sized centroid offset loses its position.
+      // Expand signed area in half-chord units and measure from the chord.
+      const double q = bulge * bulge;
+      const double k = 1./5 + q * (-1./35 + q * (1./105 - q/231));
+      const double scale = 1 + q*k;
+      const double dx = (u-x)/2, dy = (v-y)/2;
+      const double add = (dx*dx + dy*dy) * (4./3) * bulge * scale;
+      // Signed left-normal offset in half-chords: ((1-q) - 1/scale) / (2*bulge).
+      const double offset = bulge * (k - scale) / (2*scale);
+      area += add;
+      mx += add * (x + dx - dy*offset);
+      my += add * (y + dy + dx*offset);
+      continue;
+    }
     const auto [cx, cy] = opencadcloud::core::bulgeCenter({x,y}, {u,v}, bulge);
     const double r = hypot(x-cx,y-cy);
     const double theta = opencadcloud::core::bulgeSweep(bulge, [](double b) { return atan(b); });

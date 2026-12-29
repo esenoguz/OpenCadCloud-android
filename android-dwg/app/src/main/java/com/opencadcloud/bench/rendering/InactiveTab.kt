@@ -14,7 +14,7 @@ internal data class InactiveTab(val source: PreviewSource, val handle: Long, val
         fun incomingBytes(scene: RenderScene): Long? {
             val blocks = scene.blocks
             if (scene.images.isNotEmpty() || blocks.placements.size > 1024) return null
-            var bytes = scene.vertices.limit().toLong() + (scene.fills?.limit() ?: 0)
+            var bytes = scene.lineGpuBytes.toLong() + scene.fillGpuBytes
             for (placement in blocks.placements) {
                 if (placement.flags != BlockMeshes.SCREEN_MARKER) return null
                 val mesh = blocks.meshes.getOrNull(placement.mesh) ?: return null

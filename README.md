@@ -1,8 +1,8 @@
 # OpenCadCloud ACadRust for Android
 
-Source snapshot of the ARM64 lab application before the geometry pipeline redesign.
+ARM64 lab release v1.1.0-lab.586 includes lossless geometry and snap cache compression, shared block data, and adaptive disk retention for up to ten drawings.
 Application ID com.opencadcloud.acadrust.lab, internal version 1.1.0 (2).
-The reference lab APK SHA-256 is A94AF110FC391C1FAF085CB1CBBA802741EB0FB1B8A2A83A8D0AE399F3A33C8C.
+The reference lab APK SHA-256 is 30E755E6159C872BD9BB8FBB5D6EA3C78DBB0A99F2B7DEA976FC820B383AA7FD.
 It is a standalone test package signed with a local development key. No private signing material is included.
 
 ## Build

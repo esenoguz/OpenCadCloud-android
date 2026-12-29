@@ -8,6 +8,24 @@ internal class DrawingCacheManager(private val context: Context) {
     private val noBackupFilesDir = context.noBackupFilesDir
     private val version = "dwg-v149-import"
 
+    // Called after display. Retention failures must never invalidate an open drawing.
+    fun trim(current: File, key: String, outlines: File): SceneQuota.Usage? {
+        return try {
+            val main = SceneCache.workspace(noBackupFilesDir, version)
+            val layers = File(context.cacheDir, "layer-preparation/exact")
+            val base = context.cacheDir.canonicalFile
+            if (layers.canonicalFile != File(base, "layer-preparation/exact") ||
+                outlines.parentFile!!.canonicalFile != File(base, "dwg-outlines")) return null
+            SceneQuota.trim(main, layers, outlines.parentFile!!, current, key, outlines)
+        } catch (_: java.io.IOException) {
+            android.util.Log.w("OccScene", "Cache cleanup unavailable")
+            null
+        } catch (_: SecurityException) {
+            android.util.Log.w("OccScene", "Cache cleanup denied")
+            null
+        }
+    }
+
     fun needsRam(sizeHint: Long, hint: String?, quiet: Boolean, ramRetry: Boolean): Boolean {
         var available = noBackupFilesDir.usableSpace
         // Recheck usable space before moving all reader spill files into RAM.

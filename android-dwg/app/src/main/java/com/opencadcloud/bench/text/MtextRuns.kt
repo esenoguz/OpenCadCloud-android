@@ -1,5 +1,10 @@
 package com.opencadcloud.bench
 
+// DWG font paths are identifiers only. Never open a path supplied by a drawing.
+internal fun cadFontName(filename: String): String =
+    filename.substringAfterLast('\\').substringAfterLast('/').trim()
+        .lowercase(java.util.Locale.ROOT).removeSuffix(".shx")
+
 /** Scoped MTEXT presentation. Color is ACI, or -(trueColor + 1); 0 inherits. */
 object MtextRuns {
     private val caretCode = Regex("\\^([ -~])")
@@ -26,6 +31,7 @@ object MtextRuns {
         val color: Int = 0,
         val bold: Boolean = false,
         val italic: Boolean = false,
+        val font: String? = null,
     )
 
     data class Run(val text: String, val style: Style)
@@ -140,6 +146,7 @@ object MtextRuns {
                                             } ?: style
                                     else ->
                                         style.copy(
+                                            font = cadFontName(value.substringBefore('|')).ifEmpty { null },
                                             bold =
                                                 value.contains("|b1") ||
                                                     value

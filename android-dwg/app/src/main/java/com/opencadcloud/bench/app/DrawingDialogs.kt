@@ -40,6 +40,7 @@ internal fun DrawingReportDialog(
                     val label = if (kind == "IMAGE_external_pixels") ui("Bağlı görsel yüklenemedi") else kind
                     Text("$label × $count")
                 }
+                accuracy.missingImages.forEach { name -> Text(name) }
                 if (accuracy.substitutions > 0)
                     Text(ui("Yazı tipi değişti") + " · " + accuracy.substitutions)
                 if (accuracy.missingGlyphs > 0)

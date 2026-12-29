@@ -25,8 +25,8 @@ internal fun captureScene(context: Context, scene: RenderScene, file: File): Byt
         renderer = VulkanNative.begin(0L, surface, packet.records, budget)
         check(renderer != 0L)
         scene.gpuLayers?.palette?.let { VulkanNative.layers(renderer, it) }
-        if (VulkanNative.upload(renderer, packet.buffers.toTypedArray(), packet.sizes, packet.models,
-                packet.pixels, packet.images, packet.streamId, -1, null)) {
+        if (VulkanNative.upload(renderer, packet.buffers.toTypedArray(), packet.uploadSizes, packet.models,
+                packet.pixels, packet.images, packet.streamId, -1, null, packet.compactFillId)) {
             VulkanNative.completeLines(renderer, scene.vertices)
         }
         VulkanNative.style(renderer, 0xff101720.toInt(), false, false)

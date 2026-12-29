@@ -6,9 +6,11 @@ import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import java.io.File
 
+internal class DrawingSpaceException : java.io.IOException("Cihazda yeterli boş alan yok.")
+
 internal fun Throwable.isStorageFull(): Boolean =
     generateSequence(this) { it.cause }.take(8).any {
-        (it is android.system.ErrnoException &&
+        it is DrawingSpaceException || (it is android.system.ErrnoException &&
             (it.errno == OsConstants.ENOSPC || it.errno == OsConstants.EDQUOT)) ||
             it.message?.let { msg -> "ENOSPC" in msg || "EDQUOT" in msg } == true
     }
@@ -160,7 +162,7 @@ internal object DecodeFiles {
         try {
             broker.temporary().detachFd()
         } catch (error: Exception) {
-            -OsConstants.ENOSPC
+            if (error.isStorageFull()) -OsConstants.ENOSPC else -OsConstants.EIO
         }
 
     @JvmStatic

@@ -17,7 +17,7 @@ internal fun ByteArray.digestHex(): String {
 
 /** Evict complete content-addressed groups, never a single file from a valid scene. */
 object SceneCache {
-    internal const val BLOCK_FORMAT = 53
+    internal const val BLOCK_FORMAT = 55
     // Only a scheduling hint. A recent folder may still carry its old digest
     // after editing, and the sidecar is not known until the DWG has been read.
     internal fun candidateKey(recentRoot: File, aliases: List<File>, size: Long, speculate: Boolean = false): String? {
@@ -112,11 +112,11 @@ object SceneCache {
 
     // Only formats emitted by the decoder and SceneDirectory are disposable.
     private val generated = Regex(
-        "[a-f0-9]{64}[.](?:json|occ|occ-[0-9]+[.]part|bvh(?:[.]part)?|" +
+        "[a-f0-9]{64}[.](?:json|owner-[a-f0-9]{64}|occ|occ-[0-9]+[.]part|bvh(?:[.]part)?|" +
             "scene(?:[.](?:tiles|preview|fill|snap|raw|phase|visible|visiblefill|blocks|tileindex|fillorder|coarse|fine|images))?(?:[.]part)?)"
     )
 
-    private fun artifact(file: File) =
+    internal fun artifact(file: File) =
         generated.matches(file.name) && Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
 
     private val version = Regex("dwg-v[0-9]+-[a-z0-9-]+")
@@ -181,8 +181,7 @@ object SceneCache {
         freeBytes: () -> Long = { root.usableSpace },
     ) {
         if (budget == Long.MAX_VALUE && freeBytes() >= requiredFree) return
-        // A miss creates the active scene after eviction. Give inactive entries
-        // the same allowance on a hit, while still enforcing actual free space.
+        // Workspace pressure is distinct from retention after publication.
         val groups = root.listFiles().orEmpty()
             .filter { artifact(it) && it.name.take(64) != keep }
             .groupBy { it.name.take(64) }
