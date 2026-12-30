@@ -1,15 +1,23 @@
-# OpenCadCloud Android with ACadRust
+# OpenCadCloud Android
 
-Private ARM64 pre-release v1.1.0-lab.587. The lab APK is for internal testing
-only. The Play candidate uses com.opencadcloud.dwgviewer 1.1.0 (10100).
-See [production build instructions](verification/SOURCE-README.md) for
-licensing and source distribution. Never upload the lab APK to Google Play.
+Android DWG viewer and markup client using ACadRust and Vulkan.
+Open local drawings, manage layers, measure distances, add annotations
+and optionally sync with OpenCadCloud. The interface supports 36 languages.
 
-The companion lab package uses com.opencadcloud.acadrust.lab 1.1.0 (2).
-APK SHA-256 BDB1DF0B91C83DB1A085B54FDBC117CE747BF8E2CCD5B865F226414F11948F80.
-No signing keys are included.
+## Release 1.1.1
 
-## Build
+[Download corresponding source](https://github.com/esenoguz/OpenCadCloud-android/releases/download/v1.1.1/OpenCadCloud-1.1.1-10101-source.zip)
+including pinned ACadRust sources and Rust dependency archives.
+See the [build instructions](verification/SOURCE-README.md). The Play target
+is com.opencadcloud.dwgviewer (10101), Android 8 or newer, ARM64 and Vulkan 1.1.
+This release distributes source only.
+
+The original code in 1.1.1 is under [MPL-2.0](LICENSE). See [NOTICE.md](NOTICE.md)
+for third-party licensing and exceptions. Earlier versions retain their
+original terms. The [legacy LibreDWG project](https://github.com/esenoguz/OpenCadCloud-android-libredwg)
+is maintained separately.
+
+## Local test build
 
 Use PowerShell 7 on Windows with JDK 17, Gradle 8.11.1, Android SDK 36, Build Tools 35.0.0, CMake 3.22.1, NDK 27.2.12479018, Rust with the aarch64-linux-android target and Cargo. ACadRust is pinned in cad-core/Cargo.lock.
 Prepare the local tools as specified in check.ps1 and run ./check.ps1 -WriterOnly -LabRelease. This creates and verifies a locally signed ARM64 test APK. A different key cannot update an existing installation.

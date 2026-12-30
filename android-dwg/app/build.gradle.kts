@@ -27,8 +27,8 @@ android {
   manifestPlaceholders["appLabel"] = if (production) "OpenCadCloud" else "OpenCadCloud ACadRust"
   minSdk = 26
   targetSdk = 36
-  versionCode = if (production) 10100 else 2
-  versionName = "1.1.0"
+  versionCode = if (production) 10101 else 2
+  versionName = "1.1.1"
   val readerBench = !production && providers.gradleProperty("readerBench").orNull == "true"
   buildConfigField("boolean", "READER_BENCH", readerBench.toString())
   buildConfigField("boolean", "RAM_FIRST", providers.gradleProperty("ramFirst").orElse("true").get())

@@ -1,25 +1,19 @@
-# OpenCadCloud Android | Corresponding source
+# OpenCadCloud Android 1.1.1 | Corresponding source
 
-OpenCadCloud Android is distributed under GNU GPL version 3 or later.
-See LICENSE and android-dwg/app/src/main/assets/licenses/INDEX.txt.
-Individual components retain their own notices and terms. You may
-modify, rebuild and redistribute under the applicable licenses.
+Original OpenCadCloud code in this release is licensed under MPL-2.0.
+See LICENSE, NOTICE.md and android-dwg/app/src/main/assets/licenses/INDEX.txt.
+Individual components retain their own notices and terms. The DWG and font
+provenance records are in verification/. The source archive includes the
+pinned ACadRust library sources and Rust dependency archives.
 
-Based on OpenCadCloud Android 1.1.0 at e1e7f67905a9f017c868f74b9da6ebc5a1be536b.
-The ACadRust fork replaces DWG processing and changes editing, rendering,
-caching and recovery. Changes on 2026-12-29 include the computed ACI palette,
-runtime dependency notices and font notice separation. The UI follows the primary device language unless a language was explicitly chosen. Unsupported primary languages fall back to English. The 36 bundled UI catalogs match the web language registry. The Play build uses com.opencadcloud.dwgviewer,
-version 1.1.0 (10100). Production disables lab capture, profiling, raw
-diagnostic sharing and debug logging. This archive contains no signing
-key, service login or user drawings.
+This release follows Android 1.1.0 and the ACadRust lab 587 snapshot
+30412bc49f4d8bb9c07ae6d84afb9f2224f0d852. Earlier releases retain their
+original licenses. This revision updates licensing, CADCraft attribution
+and release metadata. The drawing engine and font inputs are unchanged.
 
-## Release changes
-
-The 1.1.0-lab.587 companion build uses the same drawing engine as the Play
-candidate. This revision separates writable copies from recovery files,
-retains pending font metadata, handles native resource failures and isolates
-scene verification from the activity. The lab and Play application IDs,
-signing keys and diagnostic capabilities differ.
+The Play build uses com.opencadcloud.dwgviewer 1.1.1 (10101). The lab
+package is com.opencadcloud.acadrust.lab 1.1.1 (2). The lab and Play
+application IDs, signing keys and diagnostic capabilities differ.
 
 ## Build and install
 
@@ -42,7 +36,7 @@ Optional PowerShell signing on Windows: download bundletool-all-1.18.3.jar
 from https://github.com/google/bundletool/releases/tag/1.18.3 into .local
 at the root. sign-play.ps1 -Initialize creates a new upload key once under
 the current Windows profile. Do not run it for an existing signing identity.
-After building, run ./sign-play.ps1 to check and sign the bundle. Store
+After building, run ./sign-play.ps1 to check and sign the bundle in output/play-mpl/. Store
 a secure independent backup before relying on this identity. The DPAPI
 password file is tied to the original Windows user and machine.
 
