@@ -39,6 +39,24 @@ internal fun rememberCloudFolders(
         preferences?.edit()?.putString(key, value)?.apply()
 }
 
+// Rebuild the breadcrumb from the current account's listing, including renamed
+// or moved folders. An incomplete or cyclic chain falls back to the project root.
+internal fun browserFolderPath(folders: List<CloudFolder>, leaf: String): List<CloudFolder> {
+    if (leaf.isEmpty() || leaf == "root") return emptyList()
+    val byId = folders.associateBy { it.id }
+    val seen = hashSetOf<String>()
+    val path = mutableListOf<CloudFolder>()
+    var id = leaf
+    while (id.isNotEmpty() && id != "root") {
+        if (!seen.add(id)) return emptyList()
+        val folder = byId[id] ?: return emptyList()
+        path.add(folder)
+        id = folder.parent
+    }
+    path.reverse()
+    return path
+}
+
 class GatewayState(
     private val scope: CoroutineScope,
     private val cache: File,
@@ -94,20 +112,49 @@ class GatewayState(
         }
     }
 
-    private suspend fun selectProject(p: CloudProject) {
+    private var locationChecked = false
+
+    private fun projectKey(c: GatewayClient) = "last-project:${c.base}:${c.accountId}"
+
+    private fun rememberLocation(c: GatewayClient, p: CloudProject) {
+        preferences?.edit()
+            ?.putString(projectKey(c), p.id)
+            ?.putString(listingKey(c, p.id, "last-folder"), path.lastOrNull()?.id ?: "root")
+            ?.apply()
+    }
+
+    // Defer folder and file requests until the user actually opens the cloud browser.
+    internal fun restoreLocation() {
+        val c = client ?: return
+        if (busy || locationChecked || project != null) return
+        locationChecked = true
+        val prefs = preferences ?: return
+        val last = prefs.getString(projectKey(c), null) ?: return
+        val p = projects.firstOrNull { it.id == last } ?: return
+        val folder = prefs.getString(listingKey(c, p.id, "last-folder"), null) ?: "root"
+        run { selectProject(p, folder) }
+    }
+
+    private suspend fun selectProject(p: CloudProject, folder: String = "root", refresh: Boolean = false) {
         val c = client ?: error(ui("Önce giriş yapın."))
-        offlineChanges.clear()
-        folderChanges.clear()
-        offlineSelection = false
-        project = p
-        path = emptyList()
-        folders = emptyList()
-        drawings = emptyList()
-        val listing = withContext(Dispatchers.IO) {
-            loadFolders(c, p.id) to loadDrawings(c, p.id, "root")
+        val (available, restored, files) = withContext(Dispatchers.IO) {
+            val available = loadFolders(c, p.id)
+            val restored = browserFolderPath(available, folder)
+            val files = loadDrawings(c, p.id, restored.lastOrNull()?.id ?: "root")
+            Triple(available, restored, files)
         }
-        folders = listing.first
-        drawings = listing.second
+        if (client !== c) return
+        locationChecked = true
+        if (!refresh) {
+            offlineChanges.clear()
+            folderChanges.clear()
+            offlineSelection = false
+        }
+        project = p
+        folders = available
+        path = restored
+        drawings = files
+        rememberLocation(c, p)
     }
 
     fun ensureProject() {
@@ -405,6 +452,7 @@ class GatewayState(
 
     private fun clearAccountView() {
         clearChoices()
+        locationChecked = false
         client = null
         user = ""
         projects = emptyList()
@@ -511,6 +559,7 @@ class GatewayState(
             client = candidate
             user = name
             projects = list
+            locationChecked = false
             project = null
             path = emptyList()
             onSuccess()
@@ -539,53 +588,52 @@ class GatewayState(
     fun choose(p: CloudProject) = run { selectProject(p) }
 
     fun enter(folder: CloudFolder) = run {
-        val d = withContext(Dispatchers.IO) { loadDrawings(client!!, project!!.id, folder.id) }
+        val c = client ?: return@run
+        val p = project ?: return@run
+        val d = withContext(Dispatchers.IO) { loadDrawings(c, p.id, folder.id) }
+        if (client !== c || project != p) return@run
         path = path + folder
         drawings = d
+        rememberLocation(c, p)
     }
 
     fun back(): Boolean {
         if (busy) return true
-        if (project == null) return false
+        val c = client ?: return false
+        val p = project ?: return false
         if (path.isEmpty()) {
-            if (project != null) {
-                project = null
-                drawings = emptyList()
-                folders = emptyList()
-                return true
-            }
-            return false
+            project = null
+            drawings = emptyList()
+            folders = emptyList()
+            preferences?.edit()?.remove(projectKey(c))?.apply()
+            return true
         }
         run {
             val next = path.dropLast(1)
             val d =
                 withContext(Dispatchers.IO) {
-                    loadDrawings(client!!, project!!.id, next.lastOrNull()?.id ?: "root")
+                    loadDrawings(c, p.id, next.lastOrNull()?.id ?: "root")
                 }
+            if (client !== c || project != p) return@run
             path = next
             drawings = d
+            rememberLocation(c, p)
         }
         return true
     }
 
-    fun refresh() {
-        project?.let { p ->
-            run {
-                val c = client ?: error(ui("Önce giriş yapın."))
-                val f = withContext(Dispatchers.IO) { loadFolders(c, p.id) }
-                val d =
-                    withContext(Dispatchers.IO) {
-                        loadDrawings(c, p.id, path.lastOrNull()?.id ?: "root")
-                    }
-                folders = f
-                drawings = d
-            }
+    fun refresh() = run {
+        val c = client ?: return@run
+        val p = project
+        if (p != null) {
+            selectProject(p, path.lastOrNull()?.id ?: "root", refresh = true)
+        } else {
+            val available = withContext(Dispatchers.IO) { c.projects() }
+            if (client !== c) return@run
+            projects = available
+            rememberProjects(c, available)
+            syncContext?.let { DrawingSync.schedule(it) }
         }
-            ?: run {
-                projects = withContext(Dispatchers.IO) { client!!.projects() }
-                rememberProjects(client!!, projects)
-                syncContext?.let { DrawingSync.schedule(it) }
-            }
     }
 
     fun open(d: CloudDrawing, onOpen: (android.net.Uri, String) -> Unit) = run {
@@ -709,11 +757,13 @@ fun GatewayLogin(state: GatewayState, showBrand: Boolean = true, onSuccess: () -
         )
     var username by remember { mutableStateOf("") }
     // Credentials intentionally are not saveable and never enter logs or disk.
+    var revealPassword by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf("") }
     var challenge by remember { mutableStateOf<String?>(null) }
     var code by remember { mutableStateOf("") }
 
     fun clearLogin() {
+        revealPassword = false
         password = ""
         challenge = null
         code = ""
@@ -785,7 +835,13 @@ fun GatewayLogin(state: GatewayState, showBrand: Boolean = true, onSuccess: () -
                 label = { Text(ui("Parola")) },
                 singleLine = true,
                 enabled = !state.busy,
-                visualTransformation = PasswordVisualTransformation(),
+                visualTransformation = if (revealPassword) androidx.compose.ui.text.input.VisualTransformation.None
+                    else PasswordVisualTransformation(),
+                trailingIcon = {
+                    TextButton(enabled = !state.busy, onClick = { revealPassword = !revealPassword }) {
+                        Text(if (revealPassword) ui("Gizle") else ui("Göster"))
+                    }
+                },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -793,6 +849,7 @@ fun GatewayLogin(state: GatewayState, showBrand: Boolean = true, onSuccess: () -
         Spacer(Modifier.height(20.dp))
         Button(
             onClick = {
+                revealPassword = false
                 val value = password
                 val digits = code
                 code = ""
@@ -831,7 +888,6 @@ fun GatewayLogin(state: GatewayState, showBrand: Boolean = true, onSuccess: () -
         }
     }
     GatewayStatus(state)
-    SupportEntry()
 }
 
 @Composable
@@ -861,6 +917,7 @@ fun GatewayFiles(
     onLogin: () -> Unit,
     onOpen: (android.net.Uri, String) -> Unit,
 ) {
+    LaunchedEffect(state.client, state.busy) { state.restoreLocation() }
     LaunchedEffect(state.project, state.client, state.folders) {
         if (state.client == null) return@LaunchedEffect
         state.ensureProject()
@@ -869,7 +926,7 @@ fun GatewayFiles(
     }
     BrowserPanes(
         pane = LibraryTab.CLOUD,
-        location = "${state.project?.id}:${state.path.lastOrNull()?.id}",
+        location = "cloud:${state.client?.base}:${state.client?.accountId}:${state.project?.id}:${state.path.lastOrNull()?.id}",
         navigation = {
             state.projects.forEach { project ->
                 Entry(project.uiName(), "", "files") { if (!state.busy) state.choose(project) }
@@ -890,8 +947,10 @@ fun GatewayFiles(
                 if (state.project!!.name != "Mevcut proje")
                     Text(state.project!!.uiName() + state.path.joinToString("") { " / ${it.name}" })
                 Spacer(Modifier.height(16.dp))
-                val children =
-                    state.folders.filter { it.parent == (state.path.lastOrNull()?.id ?: "root") }
+                val parent = state.path.lastOrNull()?.id ?: "root"
+                val children = state.folders.filter {
+                    it.parent == parent || (parent == "root" && it.parent.isEmpty())
+                }
                 children.forEach { f ->
                     Entry(
                         f.name,

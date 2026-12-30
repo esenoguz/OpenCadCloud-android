@@ -30,6 +30,11 @@ internal fun Glyph(kind: String, color: Color = LocalContentColor.current) {
             )
         }
         when (kind) {
+            "support" -> {
+                drawCircle(color, 9.5f * s, style = Stroke(1.6f * s))
+                path(9f, 9f, 10f, 7f, 13f, 7f, 15f, 9f, 15f, 11f, 12f, 13f, 12f, 14f)
+                drawCircle(color, s, Offset(12f * s, 17f * s))
+            }
             "layers" -> {
                 path(2f, 7f, 12f, 2f, 22f, 7f, 12f, 12f, close = true)
                 path(2f, 12f, 12f, 17f, 22f, 12f)

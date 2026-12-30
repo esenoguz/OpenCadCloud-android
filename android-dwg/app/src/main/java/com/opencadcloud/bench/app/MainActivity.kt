@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -510,8 +511,10 @@ class MainActivity : ComponentActivity() {
                         },
                         onDraftSave = ::saveDraft,
                         onDraftList = { done -> listDrafts(done) },
-                        onMarkupSave = { a, b, note, color, done ->
-                            saveMarkup(a, b, note, color, done)
+                        clearSceneCache = {
+                            if (!busy && !saving) withContext(worker.asCoroutineDispatcher()) {
+                                cacheManager.clearGenerated()
+                            }
                         },
                         onMarkupBatchSave = { drafts, done ->
                             val mtext = drafts.firstOrNull()?.mtext == true
@@ -545,13 +548,14 @@ class MainActivity : ComponentActivity() {
                                     submittedDrafts = drafts,
                                 )
                         },
-                        onMarkupClose = {
+                        onMarkupClose = { closed ->
                             val pending = markupRefreshPending
                             if (pending != null && !saving && !busy && lastUri == pending.target &&
                                 draftBinding?.revision == pending.hash) {
                                 markupRefreshPending = null
+                                markupPresented = closed
                                 open(pending.target, false, filename, quiet = true, saved = pending)
-                            }
+                            } else closed()
                         },
                         onMarkupList = { done -> listMarkups(done) },
                         onMarkupChange = { entry, a, b, note, color, delete, done ->
@@ -588,7 +592,16 @@ class MainActivity : ComponentActivity() {
                         onDocumentOpen = { uri, name ->
                             requestDrawing(uri, name)
                         },
-                        onOpen = { picker.launch(arrayOf("*/*")) },
+                        onOpen = {
+                            // Some Android providers identify DWG files only as binary data.
+                            picker.launch(arrayOf(
+                                "image/vnd.dwg", "image/dwg", "image/x-dwg", "drawing/dwg",
+                                "application/acad", "application/x-acad", "application/x-dwg",
+                                "application/dwg", "application/autocad", "application/x-autocad",
+                                "application/vnd.dwg", "application/vnd.autocad",
+                                "application/x-autocad-dwg", "application/octet-stream",
+                            ))
+                        },
                         onReport = { details = true },
                         onCloudOpen = { file, name ->
                             requestDrawing(file, name, true)
@@ -981,22 +994,6 @@ class MainActivity : ComponentActivity() {
             drawing = true,
             visibleLayer = visibleLayer,
         )
-    }
-
-    private fun saveMarkup(
-        a: MeasurePoint,
-        b: MeasurePoint,
-        note: String,
-        color: Int,
-        done: (String?) -> Unit,
-    ) {
-        val rect =
-            markupRect(a, b)
-                ?: run {
-                    done("Çizimi yeniden açıp tekrar deneyin.")
-                    return
-                }
-        persistMarkup(rect, note, color, 0, false, done)
     }
 
     private fun markupRect(a: MeasurePoint, b: MeasurePoint): DoubleArray? {

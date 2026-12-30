@@ -72,7 +72,6 @@ class DrawingView(
         }
 
     private var light = false
-    private var background: Int? = null
     var snapIndex: SnapIndex? = null
     var onCameraChanged: (() -> Unit)? = null
     var onBackgroundCameraChanged: (() -> Unit)? = null
@@ -90,7 +89,7 @@ class DrawingView(
     val renderSurface: SurfaceView
         get() = vk
 
-    internal fun clearColor() = background ?: if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
+    internal fun clearColor() = if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
 
     init {
         setBackgroundColor(clearColor())
@@ -128,12 +127,6 @@ class DrawingView(
         light = value
         setBackgroundColor(clearColor())
         vk.setLight(value)
-    }
-
-    fun setDrawingBackground(value: Int?) {
-        background = value
-        setBackgroundColor(clearColor())
-        vk.setDrawingBackground(value)
     }
 
     fun fit() {

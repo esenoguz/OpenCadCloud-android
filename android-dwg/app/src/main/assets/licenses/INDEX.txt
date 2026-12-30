@@ -1,4 +1,4 @@
-OpenCadCloud Android 1.1.1 | License index
+OpenCadCloud Android 1.1.2 | License index
 
 Original application code, including cad_core, is distributed under the
 Mozilla Public License 2.0 (MPL-2.0.txt). Third-party terms remain in effect.
@@ -7,9 +7,9 @@ This Source Code Form is subject to the terms of the Mozilla Public
 License, v. 2.0. If a copy of the MPL was not distributed with this
 file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-Source code: obtain OpenCadCloud-1.1.1-10101-source.zip alongside this
+Source code: obtain OpenCadCloud-1.1.2-10102-source.zip alongside this
 release. For a free copy, email info@opencadcloud.com and specify
-OpenCadCloud Android 1.1.1. No signing credentials are required.
+OpenCadCloud Android 1.1.2. No signing credentials are required.
 
 CADCraft DWG style bridge portions in ACadRust: see CADCraft-MIT.txt.
 DWG: ACadRust under MPL-2.0. See rust/NOTICE.txt for the pinned source,

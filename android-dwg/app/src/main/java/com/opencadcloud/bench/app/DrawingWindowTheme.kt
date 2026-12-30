@@ -19,10 +19,13 @@ internal fun DrawingWindowTheme(window: Window, light: Boolean, content: @Compos
         Build.VERSION.SDK_INT >= 29 &&
             WindowInsets.navigationBarsIgnoringVisibility.getBottom(density) > 0 &&
             WindowInsets.tappableElementIgnoringVisibility.getBottom(density) == 0
-    LaunchedEffect(gestureNavigation) {
+    val tablet = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp >= 600
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(gestureNavigation, tablet, focused) {
+        if (!focused) return@LaunchedEffect
         val bars = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
         val navigation = androidx.core.view.WindowInsetsCompat.Type.navigationBars()
-        if (gestureNavigation) {
+        if (tablet || gestureNavigation) {
             bars.systemBarsBehavior =
                 androidx.core.view.WindowInsetsControllerCompat
                     .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

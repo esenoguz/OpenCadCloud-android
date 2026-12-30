@@ -4,18 +4,17 @@ Android DWG viewer and markup client using ACadRust and Vulkan.
 Open local drawings, manage layers, measure distances, add annotations
 and optionally sync with OpenCadCloud. The interface supports 36 languages.
 
-## Release 1.1.1
+## Release 1.1.2
 
-[Download corresponding source](https://github.com/esenoguz/OpenCadCloud-android/releases/download/v1.1.1/OpenCadCloud-1.1.1-10101-source.zip)
+[Download corresponding source](https://github.com/esenoguz/OpenCadCloud-android/releases/download/v1.1.2/OpenCadCloud-1.1.2-10102-source.zip)
 including pinned ACadRust sources and Rust dependency archives.
 See the [build instructions](verification/SOURCE-README.md). The Play target
-is com.opencadcloud.dwgviewer (10101), Android 8 or newer, ARM64 and Vulkan 1.1.
+is com.opencadcloud.dwgviewer (10102), Android 8 or newer, ARM64 and Vulkan 1.1.
 This release distributes source only.
 
-The original code in 1.1.1 is under [MPL-2.0](LICENSE). See [NOTICE.md](NOTICE.md)
+The original code in 1.1.2 is under [MPL-2.0](LICENSE). See [NOTICE.md](NOTICE.md)
 for third-party licensing and exceptions. Earlier versions retain their
-original terms. The [legacy LibreDWG project](https://github.com/esenoguz/OpenCadCloud-android-libredwg)
-is maintained separately.
+original terms.
 
 ## Local test build
 

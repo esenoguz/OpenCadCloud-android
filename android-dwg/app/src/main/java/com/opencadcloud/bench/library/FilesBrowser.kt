@@ -10,7 +10,6 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -29,8 +28,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-internal class FilesLocation {
-    var folders by mutableStateOf(emptyList<File>())
+internal class FilesLocation(context: android.content.Context) {
+    private val preferences = context.getSharedPreferences("browser-scroll", android.content.Context.MODE_PRIVATE)
+    private val root = File(context.filesDir, "drawings")
+    private var current by mutableStateOf(
+        localFolderPath(root, preferences.getString("local-folder", null).orEmpty())
+    )
+
+    var folders: List<File>
+        get() = current
+        set(value) {
+            current = value
+            val editor = preferences.edit()
+            if (value.isEmpty()) editor.remove("local-folder")
+            else editor.putString("local-folder", value.joinToString("/") { it.name })
+            editor.apply()
+        }
 
     fun back(): Boolean =
         when {
@@ -40,6 +53,26 @@ internal class FilesLocation {
             }
             else -> false
         }
+}
+
+// Persist only relative folder names. A deleted child returns to its nearest
+// existing parent. Avoid creating the library during a normal viewer launch.
+internal fun localFolderPath(root: File, relative: String): List<File> {
+    if (relative.isEmpty() || !root.isDirectory) return emptyList()
+    val result = mutableListOf<File>()
+    var parent = runCatching { root.canonicalFile }.getOrNull() ?: return emptyList()
+    for (name in relative.split('/')) {
+        if (name.isEmpty() || name.startsWith('.') || '\\' in name) break
+        if (result.isEmpty() && name.matches(Regex("[a-f0-9]{64}"))) break
+        val child = File(parent, name)
+        val valid = runCatching {
+            child.isDirectory && child.canonicalFile == child
+        }.getOrDefault(false)
+        if (!valid) break
+        result.add(child)
+        parent = child
+    }
+    return result
 }
 
 @Composable
@@ -94,6 +127,10 @@ internal fun LocalLibraryPanel(
                 }
             }
             if (revision != CloudSessionStore.changes.value) return@LaunchedEffect
+            if (id != "root" && result.exceptionOrNull() is java.io.FileNotFoundException) {
+                location.back()
+                return@LaunchedEffect
+            }
             entries = result.getOrDefault(emptyList())
             ready = true
             error = if (result.isFailure) ui("Klasör okunamadı. Üst klasöre dönebilirsiniz.") else ""
@@ -272,12 +309,10 @@ internal fun BrowserPanes(
 }
 
 @Composable
-internal fun rememberFilesLocation(): FilesLocation = rememberSaveable(
-    saver = listSaver<FilesLocation, String>(
-        save = { it.folders.map(File::getAbsolutePath) },
-        restore = { paths -> FilesLocation().apply { folders = paths.map(::File).takeWhile { it.isDirectory } } },
-    )
-) { FilesLocation() }
+internal fun rememberFilesLocation(): FilesLocation {
+    val context = LocalContext.current.applicationContext
+    return remember(context) { FilesLocation(context) }
+}
 
 internal val LocalDockSlotWidth = staticCompositionLocalOf<androidx.compose.ui.unit.Dp?> { null }
 

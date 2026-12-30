@@ -1,6 +1,8 @@
 package com.opencadcloud.bench
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -114,9 +116,9 @@ internal fun PocketUi(
     onCoordinateSave: (CoordinateTable, (String?) -> Unit) -> Unit,
     onDraftSave: (DraftCommand, String?, (String?) -> Unit) -> Unit,
     onDraftList: ((Result<List<DraftEntry>>) -> Unit) -> Unit,
-    onMarkupSave: (MeasurePoint, MeasurePoint, String, Int, (String?) -> Unit) -> Unit,
+    clearSceneCache: suspend () -> Unit,
     onMarkupBatchSave: (List<MarkupDraft>, (String?) -> Unit) -> Unit,
-    onMarkupClose: () -> Unit,
+    onMarkupClose: (() -> Unit) -> Unit,
     onMarkupList: ((Result<List<MarkupEntry>>) -> Unit) -> Unit,
     onMarkupChange:
         (MarkupEntry, MeasurePoint?, MeasurePoint?, String, Int, Boolean, (String?) -> Unit) -> Unit,
@@ -154,7 +156,9 @@ internal fun PocketUi(
         mutableStateOf(LibraryTab.entries.firstOrNull { it.name == libraryPrefs.getString("last-tab", null) }
             ?: LibraryTab.RECENT)
     }
-    val localTab = if (libraryTab == LibraryTab.CLOUD) LibraryTab.RECENT else libraryTab
+    val localTab = if (libraryTab != LibraryTab.CLOUD) libraryTab else
+        LibraryTab.entries.firstOrNull { it != LibraryTab.CLOUD && it.name == libraryPrefs.getString("last-local-tab", null) }
+            ?: LibraryTab.RECENT
 
     val gateway = remember {
         GatewayState(
@@ -171,9 +175,9 @@ internal fun PocketUi(
         basePage == "trackingLogin" -> "connect"
         else -> basePage
     }
-    val insideFolder = libraryTab == LibraryTab.FILES &&
+    val insideFolder = localTab == LibraryTab.FILES &&
         (linkedFolders.path.isNotEmpty() || filesLocation.folders.isNotEmpty())
-    val showFolderAction = libraryTab == LibraryTab.FILES && !insideFolder &&
+    val showFolderAction = localTab == LibraryTab.FILES && !insideFolder &&
         ((!loaded && !switchingTab) || page == "files")
     val canDraw = loaded && draftBinding != null && !busy && !saving
     val displayedBinding = draftBinding ?: ramPinBinding
@@ -278,19 +282,7 @@ internal fun PocketUi(
     LaunchedEffect(page, gateway.user) { if (page == "cloud") gateway.ensureProject() }
     var projectPicker by remember { mutableStateOf(false) }
     if (projectPicker) ProjectPicker(gateway) { projectPicker = false }
-    val drawingPrefs = remember {
-        context.getSharedPreferences("drawing-display", android.content.Context.MODE_PRIVATE)
-    }
-    var drawingBackground by remember {
-        mutableStateOf(drawingPrefs.getString("background", DEFAULT_DRAWING_BACKGROUND) ?: DEFAULT_DRAWING_BACKGROUND)
-    }
     var backgroundDialog by remember { mutableStateOf(false) }
-    LaunchedEffect(viewer, drawingBackground) {
-        viewer?.setDrawingBackground(
-            if (drawingBackground == "theme") null
-            else android.graphics.Color.parseColor(drawingBackground)
-        )
-    }
 
     var message by remember { mutableStateOf("") }
     var tool by rememberSaveable { mutableStateOf("") }
@@ -531,10 +523,12 @@ internal fun PocketUi(
     }
     fun rememberLibraryTab(tab: LibraryTab) {
         libraryTab = tab
-        libraryPrefs.edit().putString("last-tab", tab.name).apply()
+        libraryPrefs.edit().putString("last-tab", tab.name).apply {
+            if (tab != LibraryTab.CLOUD) putString("last-local-tab", tab.name)
+        }.apply()
     }
     fun openLibrary() {
-        navigate(if (libraryTab == LibraryTab.CLOUD) "libraryCloud" else "files")
+        navigate(if (libraryTab == LibraryTab.CLOUD && gateway.user.isNotEmpty()) "libraryCloud" else "files")
     }
     fun selectLibraryTab(tab: LibraryTab) {
         rememberLibraryTab(tab)
@@ -853,15 +847,14 @@ internal fun PocketUi(
                         )
                     }
                 }
+            // A save can publish the next revision before the renderer presents it.
+            val presented = remember(viewer, viewerRequest) { mutableStateOf(draftBinding) }
+            val source = if (saving || busy) presented.value else draftBinding
+            SideEffect { presented.value = source }
             if (route == "viewer" && loaded && tool.isEmpty())
-                viewer?.let { markupTextEdit(it, draftBinding, saving || busy, ::visibleMarkups, onMarkupChange) }
+                viewer?.let { markupTextEdit(it, source, saving || busy, ::visibleMarkups, onMarkupChange) }
             if (page == "viewer" && tool == "pen")
                 viewer?.let { view ->
-                    // Saving publishes the hash before the new frame and pen handles are ready.
-                    // Keep the old overlay until the refreshed drawing is presented.
-                    val presented = remember(view, viewerRequest) { mutableStateOf(draftBinding) }
-                    val source = if (saving || busy) presented.value else draftBinding
-                    SideEffect { presented.value = source }
                     if (source != null) PenOverlay(view, source, saving || busy,
                         { tool = "drawMenu" }, onPenList, onPenSave, pen, hiddenDraftLayers) { ids ->
                         HiddenDraftDialog(layers, visibility, ids, { tool = "drawMenu" }, onLayers)
@@ -871,13 +864,9 @@ internal fun PocketUi(
                 viewer?.let { view ->
                     CloudMarkupOverlay(
                         view,
-                        draftBinding,
+                        source,
                         saving || busy,
-                        {
-                            tool = "drawMenu"
-                            onMarkupClose()
-                        },
-                        onMarkupSave,
+                        { onMarkupClose { tool = "drawMenu" } },
                         ::visibleMarkups,
                         onMarkupChange,
                         onUploadCloud,
@@ -1000,6 +989,13 @@ internal fun PocketUi(
                             letterSpacing = (-.7).sp,
                             modifier = Modifier.weight(1f),
                         )
+                        if (cloudActions && gateway.project != null) {
+                            val upLabel = ui("Üst klasöre git")
+                            IconButton(onClick = { gateway.back() }, enabled = !gateway.busy,
+                                modifier = Modifier.semantics { contentDescription = upLabel }) {
+                                Glyph("up")
+                            }
+                        }
                         if (showOffline) OfflineBadge()
                         else if (report) TextButton(onClick = onReport) { Text(ui("Çizim doğruluğu")) }
                         else if (priority) PriorityField(recordDraft)
@@ -1095,7 +1091,9 @@ internal fun PocketUi(
                         }
                         "settings" -> DrawingSettings(
                             recentCount = recentFiles.size,
-                            idle = !busy && !saving && !loaded,
+                            idle = !busy && !saving,
+                            clearSceneCache = clearSceneCache,
+                            pen = pen,
                             wifiOnly = wifiOnly,
                             onWifiOnly = { wifiOnly = it },
                             onBackground = { backgroundDialog = true },
@@ -1300,17 +1298,7 @@ internal fun PocketUi(
             if (page == "viewer" && (popup || tool == "fileActions"))
                 Box(Modifier.fillMaxSize().pointerInput(tool) { detectTapGestures { tool = "" } })
             if (backgroundDialog)
-                DrawingBackgroundDialog(
-                    drawingBackground,
-                    light,
-                    onTheme,
-                    {
-                        drawingBackground = it
-                        drawingPrefs.edit().putString("background", it).apply()
-                        backgroundDialog = false
-                    },
-                    { backgroundDialog = false },
-                )
+                DrawingBackgroundDialog(light, onTheme) { backgroundDialog = false }
             val trackingActions = popup && page == "viewer" && loaded && !busy && !saving
             val fileActions = page == "viewer" && tool == "fileActions"
             val noticeBottom = if (trackingActions || fileActions) layout.popupBottom + layout.actionHeight
@@ -1358,10 +1346,8 @@ internal fun PocketUi(
                     canCopy = ramPinBinding != null && (ramLocalCopy || android.net.Uri.parse(ramPinBinding.uri).scheme == "content"),
                     enabled = !busy && !saving,
                     onOpen = {
-                        if (loaded) openLibrary() else {
-                            navigate("viewer")
-                            onOpen()
-                        }
+                        tool = ""
+                        onOpen()
                     },
                     onLayers = {
                         tool = "layers"
@@ -1389,7 +1375,7 @@ internal fun PocketUi(
                             dockPage == "viewer" -> if (loaded || switchingTab) 6 else if (showFolderAction) 4 else 3
                             dockPage in listOf("new", "issues", "tasks", "notes") -> 3
                             dockPage == "files" -> if (insideFolder) 2 else if (showFolderAction) 4 else 3
-                            dockPage == "cloud" -> 3
+                            dockPage == "cloud" || dockPage == "connect" -> 3
                             else -> 2
                         }
                     ) {
@@ -1557,15 +1543,8 @@ internal fun PocketUi(
                                 DockButton("back", ui("Geri"), modifier = Modifier.weight(1f)) {
                                     back()
                                 }
-                                if (dockPage == "cloud")
-                                    DockButton(
-                                        "up",
-                                        ui("Üst klasöre git"),
-                                        modifier = Modifier.weight(1f),
-                                        enabled = gateway.project != null && !gateway.busy,
-                                    ) {
-                                        gateway.back()
-                                    }
+                                if (dockPage == "cloud" || dockPage == "connect")
+                                    SupportEntry(Modifier.weight(1f))
                                 DockButton(
                                     "menu",
                                     ui("Menü"),

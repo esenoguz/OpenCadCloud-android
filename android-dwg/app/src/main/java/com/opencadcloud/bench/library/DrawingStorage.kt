@@ -62,7 +62,7 @@ internal class DrawingStorage {
 }
 
 @Composable
-internal fun DrawingStorageEntry(idle: Boolean) {
+internal fun DrawingStorageEntry(idle: Boolean, clearSceneCache: suspend () -> Unit) {
     val context = LocalContext.current.applicationContext
     var open by remember { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
@@ -92,9 +92,7 @@ internal fun DrawingStorageEntry(idle: Boolean) {
                             clearing = true
                             scope.launch {
                                 try {
-                                    withContext(Dispatchers.IO) {
-                                        SceneCache.clearGenerated(context.noBackupFilesDir)
-                                    }
+                                    clearSceneCache()
                                     revision++
                                 } finally {
                                     clearing = false

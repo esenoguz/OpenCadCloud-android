@@ -42,20 +42,25 @@ internal data class PenPath(val points: List<MeasurePoint>, val widths: List<Dou
 // Both preview and commit use the same endpoints. Pressure changes affect width only.
 internal fun straightPenPath(
     start: MeasurePoint, end: MeasurePoint, widths: List<Double>?, tolerance: Double,
+    snappedEnd: Boolean = false,
 ): PenPath {
     val dx = end.x - start.x
     val dy = end.y - start.y
     val length = kotlin.math.hypot(dx, dy)
     if (length <= tolerance) return PenPath(listOf(start))
-    val step = Math.toRadians(10.0)
-    val angle = kotlin.math.round(kotlin.math.atan2(dy, dx) / step) * step
-    val x = length * kotlin.math.cos(angle)
-    val y = length * kotlin.math.sin(angle)
+    // An exact DWG hit takes precedence over the free endpoint's angle increment.
+    val target = if (snappedEnd) end else {
+        val step = Math.toRadians(10.0)
+        val angle = kotlin.math.round(kotlin.math.atan2(dy, dx) / step) * step
+        MeasurePoint(start.x + length * kotlin.math.cos(angle), start.y + length * kotlin.math.sin(angle))
+    }
     if (widths == null || widths.size < 2)
-        return PenPath(listOf(start, MeasurePoint(start.x + x, start.y + y)))
+        return PenPath(listOf(start, target))
     val points = List(widths.size) { index ->
+        if (index == 0) return@List start
+        if (index == widths.lastIndex) return@List target
         val fraction = index.toDouble() / widths.lastIndex
-        MeasurePoint(start.x + x * fraction, start.y + y * fraction)
+        MeasurePoint(start.x + (target.x - start.x) * fraction, start.y + (target.y - start.y) * fraction)
     }
     return PenPath(points, widths).simplify(tolerance)
 }

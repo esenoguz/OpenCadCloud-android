@@ -74,7 +74,7 @@ internal fun InlineMarkupEditor(
     var visibleHeight by remember { mutableIntStateOf(0) }
     var footer by remember { mutableIntStateOf(0) }
     var dragged by remember { mutableStateOf(false) }
-    if (!dragged) {
+    if (!dragged && !saving) {
         // Android may keep its on-screen keyboard open with a physical keyboard attached.
         val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         MarkupFocus(view, a, b, available, footer.toFloat(), keyboardExpected = !physicalKeyboard || imeVisible)

@@ -11,12 +11,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlin.math.*
 
@@ -39,7 +37,6 @@ internal fun CloudMarkupOverlay(
     binding: DraftBinding?,
     saving: Boolean,
     onClose: () -> Unit,
-    onSave: (MeasurePoint, MeasurePoint, String, Int, (String?) -> Unit) -> Unit,
     onList: ((Result<List<MarkupEntry>>) -> Unit) -> Unit,
     onChange:
         (
@@ -70,9 +67,32 @@ internal fun CloudMarkupOverlay(
         return
     }
     val batchFull = pending.size >= DraftSession.MAX_MARKUPS
-    val restoredPoints = remember(journal) {
-        runCatching { DraftSession.points(restored?.optJSONArray("points"), 2) }.getOrDefault(emptyList())
+    val storedPoints = remember(journal) {
+        runCatching { DraftSession.points(restored?.optJSONArray("points"), 2) }.getOrNull()
     }
+    // Older list edits persisted only the world rectangle until the first redraw.
+    val restoredEntry = remember(journal) {
+        runCatching {
+            val value = restored?.optJSONObject("editing") ?: return@runCatching null
+            val (x, y, scale) = requireNotNull(binding?.frame?.drawingFrame())
+            val rect = value.getJSONArray("rect")
+            require(rect.length() == 4)
+            val r = List(4) { rect.getDouble(it) }
+            require(r.all(Double::isFinite) && r[2] > 0 && r[3] > 0)
+            val a = MeasurePoint((r[0] - x) / scale, (r[1] - y) / scale)
+            val b = MeasurePoint((r[0] + r[2] - x) / scale, (r[1] + r[3] - y) / scale)
+            require(a.x.isFinite() && a.y.isFinite() && b.x.isFinite() && b.y.isFinite())
+            require(a.x < b.x && a.y < b.y && value.getString("handle").toLong(16) > 0)
+            MarkupEntry(value.getString("handle"), value.getString("note"), r, a to b,
+                value.getInt("color"), value.optLong("createdAt"))
+        }.getOrNull()
+    }
+    if (storedPoints == null || (restored?.has("editing") == true &&
+            (restoredEntry == null || storedPoints.size == 1))) {
+        UnreadableDraftDialog(onClose)
+        return
+    }
+    val restoredPoints = if (storedPoints.isEmpty()) restoredEntry?.bounds?.toList().orEmpty() else storedPoints
     val committed = remember { mutableStateListOf<MarkupDraft>() }
     var writing by remember { mutableStateOf(false) }
     var saveRequested by remember { mutableStateOf(false) }
@@ -80,7 +100,6 @@ internal fun CloudMarkupOverlay(
     var discard by remember { mutableStateOf(false) }
     var start by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableStateOf(restoredPoints.getOrNull(0)) }
     var end by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableStateOf(restoredPoints.getOrNull(1)) }
-    var dialog by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableStateOf(restoredPoints.size == 2) }
     var color by remember(binding?.uri, binding?.frame, journal?.recovery) { mutableIntStateOf(if (restoredPoints.isNotEmpty()) restored?.optInt("color", initialColor) ?: initialColor else initialColor) }
     val selectColor: (Int) -> Unit = {
         color = it
@@ -97,22 +116,16 @@ internal fun CloudMarkupOverlay(
     var entries by remember { mutableStateOf(emptyList<MarkupEntry>()) }
     var listError by remember { mutableStateOf<String?>(null) }
     var editing by remember(binding?.uri, binding?.frame, journal?.recovery) {
-        mutableStateOf(runCatching {
-            val value = restored?.optJSONObject("editing") ?: return@runCatching null
-            val rect = value.getJSONArray("rect")
-            require(rect.length() == 4)
-            MarkupEntry(value.getString("handle"), value.getString("note"),
-                (0..3).map { rect.getDouble(it) },
-                restoredPoints.takeIf { it.size == 2 }?.let { it[0] to it[1] },
-                value.getInt("color"), value.optLong("createdAt"))
-        }.getOrNull())
+        mutableStateOf(restoredEntry)
     }
+    val resized = editing?.bounds?.let { start != it.first || end != it.second } ?: false
     // Camera frames do not change a draft. Serialize only when its contents change.
     val staged = pending.toList()
     val draftState = remember(staged, start, end, note, color, editing) {
         val state = org.json.JSONObject()
             .put("pending", org.json.JSONArray().also { a -> staged.forEach { a.put(DraftSession.markup(it)) } })
-            .put("points", DraftSession.points(listOfNotNull(start, end)))
+            // Keep exact DWG coordinates for text-only changes, including draft acknowledgement.
+            .put("points", DraftSession.points(if (editing != null && !resized) emptyList() else listOfNotNull(start, end)))
             .put("note", note).put("color", color).put("mtext", mtext)
         editing?.let {
             state.put("editing", org.json.JSONObject().put("handle", it.handle).put("note", it.note)
@@ -128,6 +141,32 @@ internal fun CloudMarkupOverlay(
     var visibleSize by remember { mutableStateOf(IntSize.Zero) }
     var footer by remember { mutableIntStateOf(0) }
     var deleting by remember { mutableStateOf<MarkupEntry?>(null) }
+    var submitting by remember { mutableStateOf(false) }
+    fun clearEditor() {
+        editing = null
+        start = null
+        end = null
+        note = ""
+        error = null
+        placing = false
+    }
+    fun saveEdit(done: (String?) -> Unit) {
+        val entry = editing ?: return
+        if (submitting || saving) {
+            done(ui("Kaydediliyor…"))
+            return
+        }
+        submitting = true
+        view.releaseMarkupCamera()
+        onChange(entry, start.takeIf { resized }, end.takeIf { resized }, note.trim(), color, false) { problem ->
+            submitting = false
+            if (problem == null) {
+                committed.clear()
+                clearEditor()
+            } else error = problem
+            done(problem)
+        }
+    }
     SideEffect {
         onPendingSave(
             if (pending.isEmpty() && start == null && note.isBlank()) null
@@ -138,16 +177,7 @@ internal fun CloudMarkupOverlay(
                     val entry = editing
                     if ((a != null || b != null) && (a == null || b == null || note.isBlank()))
                         done(ui("Markup bulutunu ve notunu tamamlayın."))
-                    else if (entry != null)
-                        onChange(entry, a, b, note.trim(), color, false) { problem ->
-                            if (problem == null) {
-                                editing = null
-                                start = null
-                                end = null
-                                note = ""
-                            }
-                            done(problem)
-                        }
+                    else if (entry != null) saveEdit(done)
                     else {
                         val batch =
                             pending.toList() +
@@ -155,16 +185,18 @@ internal fun CloudMarkupOverlay(
                                     listOf(MarkupDraft(a, b, if (mtext) note else note.trim(), color, mtext))
                                 else emptyList()
                         if (batch.isEmpty()) done(null)
-                        else
+                        else {
+                            submitting = true
                             onBatchSave(batch) { problem ->
+                                submitting = false
                                 if (problem == null) {
+                                    committed.addAll(batch)
                                     pending.clear()
-                                    start = null
-                                    end = null
-                                    note = ""
+                                    clearEditor()
                                 }
                                 done(problem)
                             }
+                        }
                     }
                 }
         )
@@ -174,7 +206,6 @@ internal fun CloudMarkupOverlay(
         val b = end
         if (a != null && b != null && note.isNotBlank())
             pending.add(MarkupDraft(a, b, if (mtext) note else note.trim(), color, mtext))
-        dialog = false
         start = null
         end = null
         note = ""
@@ -224,31 +255,35 @@ internal fun CloudMarkupOverlay(
             }
         }
     }
-    androidx.activity.compose.BackHandler { if (!saving) closeMarkup() }
+    androidx.activity.compose.BackHandler {
+        if (!saving && !submitting) {
+            if (editing != null) clearEditor() else closeMarkup()
+        }
+    }
     val cancellation = remember { GestureCancellation() }
-    val inline = dialog && editing == null
+    val inline = !placing && start != null && end != null
     val layout = LocalAppLayout.current
     viewing?.bounds?.let { (a, b) -> MarkupFocus(view, a, b, visibleSize, footer.toFloat(), false) }
     Box(Modifier.fillMaxSize().onSizeChanged { visibleSize = it }) {
         // Compose owns input and the editing caret. Vulkan draws every visible
         // cloud and label, including the live draft, in the same pass as the DWG.
         val placeholder = ui("Notunuzu yazın…")
-        val overlays = committed.toList() + pending.toList() + listOfNotNull(
+        val previous = editing
+        val overlayCopies = if (previous == null) committed.toList()
+            else committed.filterNot(previous::matchesPreview)
+        val overlays = overlayCopies + pending.toList() + listOfNotNull(
             start?.let { a -> end?.let { b ->
                 MarkupDraft(a, b, if (inline) note.ifEmpty { placeholder } else "", color, mtext)
             } }
         )
-        val hold = markupTextEdit(view, binding, saving || writing || editing != null,
-            onList, onChange, pending, overlays, mtext = mtext) { committed.clear() }
+        val hold = markupTextEdit(view, binding, saving || writing || inline,
+            onList, onChange, pending, overlays, mtext = mtext, hiddenHandle = previous?.handle) { committed.clear() }
         val currentHold by rememberUpdatedState(hold)
-        val stroke = with(LocalDensity.current) { 2.dp.toPx() }
-        LaunchedEffect(view, overlays, stroke) { view.setMarkup(overlays, stroke) }
-        DisposableEffect(view) { onDispose { view.setMarkup(emptyList(), 0f) } }
         Box(
             Modifier.fillMaxSize()
                 .padding(bottom = layout.contentBottom)
                 .then(
-                    if (placing && !batchFull)
+                    if (placing && !batchFull && !submitting)
                         Modifier.trackCancellation(cancellation).pointerInput(view) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
@@ -273,7 +308,6 @@ internal fun CloudMarkupOverlay(
                                             abs(a.y - b.y) > 1e-10
                                     ) {
                                         placing = false
-                                        dialog = true
                                     }
                                 },
                                 onDragCancel = {
@@ -380,43 +414,40 @@ internal fun CloudMarkupOverlay(
                 }
             }
     }
-    if (inline && start != null && end != null)
+    if (inline) {
+        val entry = editing
+        val original = entry?.bounds?.let { MarkupDraft(it.first, it.second, entry.note, entry.color) }
+        fun submit(upload: Boolean) {
+            if (entry == null) {
+                stageCurrent()
+                placing = false
+                savePending(upload)
+            } else saveEdit { problem ->
+                if (problem == null && upload) onUploadCloud()
+            }
+        }
         InlineMarkupEditor(
-            view,
-            start!!,
-            end!!,
-            note,
-            color,
-            selectColor,
-            false,
-            error,
-            { note = it },
-            { start = it.start; end = it.end },
-            {
-                dialog = false
-                start = null
-                end = null
-                note = ""
-                error = null
+            view, requireNotNull(start), requireNotNull(end), note, color, selectColor,
+            saving = submitting || (entry != null && saving),
+            error = error,
+            onNote = { note = it },
+            onResize = { start = it.start; end = it.end },
+            onCancel = ::clearEditor,
+            onSave = { submit(false) },
+            onCloudSave = { submit(true) },
+            onAdd = if (entry == null) ::addNext else null,
+            onDone = {
+                if (entry != null) submit(false)
+                else {
+                    stageCurrent()
+                    placing = false
+                    if (autoSave) savePending()
+                }
             },
-            {
-                stageCurrent()
-                placing = false
-                savePending()
-            },
-            {
-                stageCurrent()
-                placing = false
-                savePending(true)
-            },
-            { addNext() },
-            {
-                stageCurrent()
-                placing = false
-                if (autoSave) savePending()
-            },
+            original = original,
             mtext = mtext,
         )
+    }
     if (discard)
         AlertDialog(
             onDismissRequest = { discard = false },
@@ -436,124 +467,6 @@ internal fun CloudMarkupOverlay(
             },
             dismissButton = { TextButton(onClick = { discard = false }) { Text(ui("Devam et")) } },
         )
-    if (dialog && editing != null)
-        Dialog(
-            onDismissRequest = { if (!saving) dialog = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            Surface(
-                Modifier.padding(horizontal = layout.edge)
-                    .widthIn(max = layout.dockWidth)
-                    .fillMaxWidth(),
-                shape = MaterialTheme.shapes.extraLarge,
-                color = MaterialTheme.colorScheme.surface,
-            ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            if (editing == null) ui("Bulut notu") else ui("Markup düzenle"),
-                            Modifier.weight(1f),
-                            style = MaterialTheme.typography.titleLarge,
-                        )
-                        IconButton(onClick = { dialog = false }, enabled = !saving) {
-                            Glyph("close")
-                        }
-                    }
-                    OutlinedTextField(
-                        value = note,
-                        onValueChange = {
-                            if (
-                                it.toByteArray(Charsets.UTF_8).size <= 2048 &&
-                                    !it.contains('\u0000')
-                            )
-                                note = it
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text(ui("Notunuzu yazın…")) },
-                        minLines = 2,
-                        maxLines = 4,
-                        enabled = !saving,
-                    )
-                    error?.let {
-                        Text(
-                            uiMessage(it),
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (editing != null)
-                            TextButton(
-                                onClick = {
-                                    dialog = false
-                                    start = null
-                                    end = null
-                                    placing = true
-                                },
-                                enabled = !saving,
-                            ) {
-                                Text(ui("Bulutu yeniden çiz"))
-                            }
-                        else
-                            Text(
-                                ui("Yazı buluta sığdırılır."),
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                        DrawingColorButton(color, !saving) { color = it }
-                        TextButton(
-                            enabled = note.isNotBlank() && !saving,
-                            onClick = {
-                                val complete: (String?) -> Unit = { problem ->
-                                    if (problem == null) {
-                                        committed.clear()
-                                        onUploadCloud()
-                                        dialog = false
-                                        start = null
-                                        end = null
-                                        note = ""
-                                        placing = false
-                                        error = null
-                                        editing = null
-                                    } else error = problem
-                                }
-                                editing?.let {
-                                    onChange(it, start, end, note.trim(), color, false, complete)
-                                } ?: onSave(start!!, end!!, note.trim(), color, complete)
-                            },
-                        ) {
-                            DockLabel("cloud", ui("Buluta kaydet"))
-                        }
-                        Button(
-                            enabled = note.isNotBlank() && !saving,
-                            onClick = {
-                                val complete: (String?) -> Unit = { problem ->
-                                    if (problem == null) {
-                                        committed.clear()
-                                        dialog = false
-                                        start = null
-                                        end = null
-                                        note = ""
-                                        placing = false
-                                        error = null
-                                        editing = null
-                                    } else error = problem
-                                }
-                                editing?.let {
-                                    onChange(it, start, end, note.trim(), color, false, complete)
-                                } ?: onSave(start!!, end!!, note.trim(), color, complete)
-                            },
-                        ) {
-                            Text(if (saving) ui("Kaydediliyor…") else ui("Kaydet"))
-                        }
-                    }
-                }
-            }
-        }
     if (importing && binding != null)
         MarkupVersionPicker(binding, filename, client, entries,
             onBack = { importing = false },
@@ -586,7 +499,6 @@ internal fun CloudMarkupOverlay(
                                             start = null
                                             end = null
                                             placing = false
-                                            dialog = false
                                             listOpen = false
                                         }
                                         .padding(vertical = 4.dp),
@@ -613,17 +525,18 @@ internal fun CloudMarkupOverlay(
                                     }
                                     Row {
                                         IconButton(
-                                            enabled = !saving,
+                                            enabled = !saving && entry.bounds != null,
                                             onClick = {
+                                                val bounds = entry.bounds ?: return@IconButton
                                                 viewing = null
                                                 editing = entry
                                                 note = entry.note
                                                 color = entry.color
-                                                start = null
-                                                end = null
+                                                start = bounds.first
+                                                end = bounds.second
+                                                placing = false
                                                 error = null
                                                 listOpen = false
-                                                dialog = true
                                             },
                                         ) {
                                             Glyph("edit")

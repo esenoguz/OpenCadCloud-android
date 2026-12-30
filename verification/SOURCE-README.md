@@ -1,4 +1,4 @@
-# OpenCadCloud Android 1.1.1 | Corresponding source
+# OpenCadCloud Android 1.1.2 | Corresponding source
 
 Original OpenCadCloud code in this release is licensed under MPL-2.0.
 See LICENSE, NOTICE.md and android-dwg/app/src/main/assets/licenses/INDEX.txt.
@@ -6,13 +6,12 @@ Individual components retain their own notices and terms. The DWG and font
 provenance records are in verification/. The source archive includes the
 pinned ACadRust library sources and Rust dependency archives.
 
-This release follows Android 1.1.0 and the ACadRust lab 587 snapshot
-30412bc49f4d8bb9c07ae6d84afb9f2224f0d852. Earlier releases retain their
-original licenses. This revision updates licensing, CADCraft attribution
-and release metadata. The drawing engine and font inputs are unchanged.
+This release follows Android 1.1.1. It updates pen snapping, inline markup
+editing, navigation and preferences. Earlier releases retain their original
+licenses. The ACadRust revision and font inputs are unchanged.
 
-The Play build uses com.opencadcloud.dwgviewer 1.1.1 (10101). The lab
-package is com.opencadcloud.acadrust.lab 1.1.1 (2). The lab and Play
+The Play build uses com.opencadcloud.dwgviewer 1.1.2 (10102). The lab
+package is com.opencadcloud.acadrust.lab 1.1.2 (2). The lab and Play
 application IDs, signing keys and diagnostic capabilities differ.
 
 ## Build and install

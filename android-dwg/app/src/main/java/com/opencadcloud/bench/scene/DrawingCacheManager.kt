@@ -8,6 +8,10 @@ internal class DrawingCacheManager(private val context: Context) {
     private val noBackupFilesDir = context.noBackupFilesDir
     private val version = "dwg-v149-import"
 
+    // Run on the serial drawing worker, after scene publication and before the next open.
+    // Unlinking generated files leaves the displayed scene's read-only mappings intact.
+    fun clearGenerated() = SceneCache.clearGenerated(noBackupFilesDir)
+
     // Called after display. Retention failures must never invalidate an open drawing.
     fun trim(current: File, key: String, outlines: File): SceneQuota.Usage? {
         return try {

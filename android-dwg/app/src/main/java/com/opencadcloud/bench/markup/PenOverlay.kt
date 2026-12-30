@@ -24,6 +24,8 @@ import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.unit.dp
 import kotlin.math.hypot
 
+private val straightSnaps = SnapOptions(setOf(SnapMode.ENDPOINT, SnapMode.MIDPOINT))
+
 internal class PenInput(private val view: DrawingView, private val straight: Boolean = false) {
     var hardwareEraser by mutableStateOf(false)
         private set
@@ -34,6 +36,15 @@ internal class PenInput(private val view: DrawingView, private val straight: Boo
     private var tolerance = 0.0
     private val points = ArrayList<MeasurePoint>()
     private val pressure = PenPressure()
+    private var measurePressure = false
+    private var lineStart: MeasurePoint? = null
+    private var snapRadius = 0.0
+    var snapped by mutableStateOf<SnapHit?>(null)
+        private set
+
+    private fun snap(point: MeasurePoint) =
+        view.snapIndex?.nearest(point, snapRadius, straightSnaps)
+
     var live by mutableStateOf(PenPath(emptyList()))
         private set
     var eraserTip by mutableStateOf<Offset?>(null)
@@ -79,6 +90,7 @@ internal class PenInput(private val view: DrawingView, private val straight: Boo
             }
             activePointer = -1
             eraserTip = null
+            snapped = null
             cancelErase()
             points.clear()
             live = PenPath(emptyList())
@@ -96,7 +108,14 @@ internal class PenInput(private val view: DrawingView, private val straight: Boo
             }
             activePointer = e.getPointerId(index)
             camera = view.transform
+            if (straight && !erase && !hardwareEraser) {
+                snapRadius = camera.modelLength(14.0 * view.resources.displayMetrics.density)
+                val start = camera.model(e.getX(index), e.getY(index))
+                snapped = snap(start)
+                lineStart = snapped?.point ?: start
+            }
             val stylus = if (type == MotionEvent.TOOL_TYPE_STYLUS && maximumPixels > 0) e.deviceId else null
+            measurePressure = stylus != null
             pressure.begin(stylus, maximumPixels / camera.pixelsPerModelUnit)
             tolerance = 1.5 / (camera.zoom * minOf(camera.width,camera.height))
             points.clear()
@@ -111,15 +130,17 @@ internal class PenInput(private val view: DrawingView, private val straight: Boo
         if (action == MotionEvent.ACTION_CANCEL || i < 0) {
             activePointer = -1
             eraserTip = null
+            snapped = null
             cancelErase()
             live = PenPath(emptyList())
             return true
         }
         val up = index == i && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
         for (h in 0 until e.historySize) {
-            sample(e.getHistoricalX(i,h), e.getHistoricalY(i,h), e.getHistoricalPressure(i,h))
+            sample(e.getHistoricalX(i,h), e.getHistoricalY(i,h),
+                if (measurePressure) e.getHistoricalPressure(i,h) else 0f)
         }
-        sample(e.getX(i), e.getY(i), e.getPressure(i), up)
+        sample(e.getX(i), e.getY(i), if (measurePressure) e.getPressure(i) else 0f, up)
         if (hardwareEraser || erase) {
             // Only sweep the new samples. Keep one endpoint to bridge fast moves.
             if (e.flags and MotionEvent.FLAG_CANCELED != 0) {
@@ -139,10 +160,14 @@ internal class PenInput(private val view: DrawingView, private val straight: Boo
             return true
         }
         if (straight) {
-            val line = straightPenPath(points.first(), points.last(), pressure.widths(), tolerance)
+            val end = points.last()
+            if (!down || index != i) snapped = snap(end)
+            val line = straightPenPath(lineStart ?: points.first(), snapped?.point ?: end,
+                pressure.widths(), tolerance, snappedEnd = snapped != null)
             if (up) {
                 if (e.flags and MotionEvent.FLAG_CANCELED == 0 && line.points.size >= 2) finish(line)
                 activePointer = -1
+                snapped = null
                 points.clear()
                 live = PenPath(emptyList())
             } else live = line
@@ -282,7 +307,8 @@ internal fun PenOverlay(
     // The shared lock also covers reading saved strokes when entering the pen tool.
     var writing by remember(binding) { mutableStateOf(false) }
     var preview by remember(view, binding) { mutableStateOf<PenEdits?>(null) }
-    val input = remember(view, binding, pen.straight) { PenInput(view, pen.straight) }
+    var straight by remember(binding) { mutableStateOf(false) }
+    val input = remember(view, binding, straight) { PenInput(view, straight) }
     val color = pen.color
     val width = pen.width
     var erase by remember { mutableStateOf(false) }
@@ -319,7 +345,7 @@ internal fun PenOverlay(
     }
     val density = androidx.compose.ui.platform.LocalDensity.current
     val eraseRadius = with(density) { pen.eraserDiameter.dp.toPx() / 2f }
-    val maximumPixels = if (erase) 0f else with(density) { (width * .08f).dp.toPx() }
+    val maximumPixels = if (erase || !pen.pressureEnabled) 0f else with(density) { (width * .08f).dp.toPx() }
     BackHandler { back() }
     var hoverTip by remember(input, erase, saving) { mutableStateOf<PenHover?>(null) }
     val hover = Modifier.pointerInput(input, erase, saving) {
@@ -384,6 +410,25 @@ internal fun PenOverlay(
         }
         val eraserTint = MaterialTheme.colorScheme.error.copy(alpha = .22f)
         Canvas(Modifier.fillMaxSize()) {
+            input.snapped?.let { hit ->
+                val point = camera.screen(hit.point)
+                val at = Offset(point.x.toFloat(), point.y.toFloat())
+                val radius = 6.dp.toPx()
+                val ink = Color(0xffffb347)
+                val outline = Stroke(1.5.dp.toPx())
+                if (hit.kind == 1) {
+                    val triangle = Path().apply {
+                        moveTo(at.x, at.y - radius)
+                        lineTo(at.x + radius, at.y + radius)
+                        lineTo(at.x - radius, at.y + radius)
+                        this.close()
+                    }
+                    drawPath(triangle, ink, style = outline)
+                } else {
+                    drawRect(ink, at - Offset(radius, radius),
+                        androidx.compose.ui.geometry.Size(radius * 2, radius * 2), style = outline)
+                }
+            }
             val cursor = hoverTip
             if (cursor != null && !cursor.erasing && input.eraserTip == null) {
                 drawPenHover(cursor.position, markupColor(color), penLinePixels(width, view.lineweights))
@@ -398,23 +443,22 @@ internal fun PenOverlay(
         }
         val erasingNow by remember(input) { derivedStateOf { input.eraserTip != null } }
         val ready = !saving && input.live.points.isEmpty() && !erasingNow
-        PenPalette(pen, ready, erase, paletteOpen, onExpand = { paletteOpen = true })
+        PenPalette(pen, ready, erase, paletteOpen, onExpand = { paletteOpen = true },
+            canUndo = history.canUndo, onUndo = { update(history.undo()) })
         Glass(Modifier.align(Alignment.BottomCenter).widthIn(max = layout.dockWidth)
             .padding(horizontal = layout.edge, vertical = layout.dockBottom).fillMaxWidth()) {
             Column(Modifier.padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 error?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Row(Modifier.fillMaxWidth().height(layout.dockHeight), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(enabled=ready,onClick=::back,modifier=Modifier.weight(1f)) { DockLabel("back",ui("Geri")) }
-                    TextButton(enabled=ready && history.canUndo, onClick={ update(history.undo()) },
-                        modifier=Modifier.weight(1f)) { DockLabel("undo",ui("Geri al")) }
                     DockButton(
                         "edit", ui("Sadece Kalem"), selected = pen.penOnly,
                         modifier = Modifier.weight(1f), enabled = ready,
                     ) { pen.togglePenOnly() }
                     DockButton(
-                        "line", ui("Linear"), selected = pen.straight,
+                        "line", ui("Linear"), selected = straight,
                         modifier = Modifier.weight(1f), enabled = ready && !erase,
-                    ) { pen.toggleStraight() }
+                    ) { straight = !straight }
                     TextButton(enabled=ready,onClick={
                         erase = !erase
                         paletteOpen = true

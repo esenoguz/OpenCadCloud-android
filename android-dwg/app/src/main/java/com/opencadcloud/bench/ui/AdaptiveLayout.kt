@@ -9,6 +9,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.*
+import kotlinx.coroutines.flow.first
 import kotlin.math.max
 import kotlin.math.min
 
@@ -90,7 +91,19 @@ internal fun AdaptiveAppLayout(content: @Composable () -> Unit) {
         val layout = remember(window, scale, line, actionWidth) { AppLayout(window, scale, menuHeight(scale, line).dp, actionWidth.dp) }
         // Keyboard visibility changes usable content, not the design scale.
         // Keep Vulkan at a constant size while the inline editor moves its own toolbar.
-        Box(Modifier.fillMaxSize().then(if (stableCanvas.value) Modifier else Modifier.imePadding())) {
+        // Keep the same surface bounds until the keyboard's last animation frame.
+        // The inline editor leaves composition before Android finishes hiding the IME.
+        var finishingNote by remember { mutableStateOf(false) }
+        val editingNote = stableCanvas.value
+        val ime = WindowInsets.ime
+        LaunchedEffect(editingNote, density) {
+            finishingNote = editingNote || finishingNote
+            if (!editingNote && finishingNote) {
+                snapshotFlow { ime.getBottom(density) }.first { it == 0 }
+                finishingNote = false
+            }
+        }
+        Box(Modifier.fillMaxSize().then(if (editingNote || finishingNote) Modifier else Modifier.imePadding())) {
             CompositionLocalProvider(LocalMarkupCanvas provides stableCanvas, LocalAppLayout provides layout, content = content)
         }
     }

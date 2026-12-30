@@ -49,12 +49,13 @@ internal fun DeleteAccountEntry() {
 }
 
 @Composable
-internal fun SupportEntry() {
+internal fun SupportEntry(dock: Modifier? = null) {
     val support = ui("Destek")
     val licenses = ui("Açık kaynak lisansları")
     val summary = listOf(ui("Gizlilik politikası"), ui("Kullanım koşulları"), licenses).joinToString(" · ")
     var open by remember { mutableStateOf(false) }
-    Entry(support, summary, "files") {
+    if (dock != null) DockButton("support", support, modifier = dock) { open = true }
+    else Entry(support, summary, "files") {
         open = true
     }
     if (open) AlertDialog(

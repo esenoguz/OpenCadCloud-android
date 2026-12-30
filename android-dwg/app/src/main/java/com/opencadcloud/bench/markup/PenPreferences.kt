@@ -16,13 +16,14 @@ internal class PenPreferences(context: Context) {
         private set
     var penOnly by mutableStateOf(store.getBoolean("penOnly", false))
         private set
-    var straight by mutableStateOf(store.getBoolean("straight", false))
+    var pressureEnabled by mutableStateOf(store.getBoolean("pressureEnabled", true))
         private set
 
-    fun toggleStraight() {
-        straight = !straight
-        store.edit().putBoolean("straight", straight).apply()
+    fun togglePressure() {
+        pressureEnabled = !pressureEnabled
+        store.edit().putBoolean("pressureEnabled", pressureEnabled).apply()
     }
+
     var eraserDiameter by mutableIntStateOf(
         store.getInt("eraserDiameter", DefaultEraserDiameter)
             .takeIf { it in eraserDiameters } ?: DefaultEraserDiameter

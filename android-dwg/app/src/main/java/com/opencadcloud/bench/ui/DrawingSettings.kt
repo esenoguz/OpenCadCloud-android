@@ -1,8 +1,6 @@
 package com.opencadcloud.bench
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -15,6 +13,8 @@ import androidx.compose.ui.unit.sp
 internal fun DrawingSettings(
     recentCount: Int,
     idle: Boolean,
+    clearSceneCache: suspend () -> Unit,
+    pen: PenPreferences,
     wifiOnly: Boolean,
     onWifiOnly: (Boolean) -> Unit,
     onBackground: () -> Unit,
@@ -31,27 +31,11 @@ internal fun DrawingSettings(
             prefs.edit().putBoolean("showZ", it).apply()
         })
     }
-    var showDefaults by remember { mutableStateOf(false) }
-    val title = ui("Varsayılan DWG görüntüleyici")
-    Entry(title, ui("Birlikte aç ayarları"), "file") {
-        showDefaults = true
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(ui("Kalem basıncı"), Modifier.weight(1f))
+        Switch(checked = pen.pressureEnabled, onCheckedChange = { pen.togglePressure() })
     }
-    if (showDefaults) AlertDialog(
-        onDismissRequest = { showDefaults = false },
-        title = { Text(title) },
-        text = {
-            val app = context.applicationInfo.loadLabel(context.packageManager)
-            Text(
-                ui("Dosyalar uygulamasında bir DWG açın. Birlikte aç ekranında {{p0}} seçeneğine, ardından varsa Her zaman düğmesine dokunun.", app) +
-                    "\n\n" + ui("Başka bir uygulama otomatik açılıyorsa Android Ayarları → Uygulamalar bölümünde o uygulamanın varsayılanlarını temizleyin. Bazı uygulamalar her seferinde seçim ister."),
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-            )
-        },
-        confirmButton = {
-            TextButton(onClick = { showDefaults = false }) { Text(ui("Tamam")) }
-        },
-    )
-    DrawingStorageEntry(idle = idle)
+    DrawingStorageEntry(idle = idle, clearSceneCache = clearSceneCache)
     val markupOptions = remember {
         context.getSharedPreferences(
             "markup-options",
@@ -61,7 +45,7 @@ internal fun DrawingSettings(
     var instantMarkup by remember {
         mutableStateOf(markupOptions.getBoolean("automatic-save", false))
     }
-    Entry(ui("Arka plan"), ui("Çizim arka plan rengi"), "palette") {
+    Entry(ui("Uygulama görünümü"), ui("Koyu") + " / " + ui("Açık"), "palette") {
         onBackground()
     }
     Entry(

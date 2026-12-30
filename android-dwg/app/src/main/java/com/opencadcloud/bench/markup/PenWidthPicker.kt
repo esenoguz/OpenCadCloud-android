@@ -27,85 +27,114 @@ private const val VisibleColors = 10
 private const val ColorColumns = 2
 private const val ColorRows = VisibleColors / ColorColumns
 private val ColorRowHeight = 32.dp
+private val compactPaletteWidth = 48.dp
+
+@Composable
+internal fun PaletteUndo(enabled: Boolean, modifier: Modifier = Modifier, onUndo: () -> Unit) {
+    Glass(modifier, RoundedCornerShape(16.dp)) {
+        Box(
+            Modifier.width(compactPaletteWidth).height(LocalAppLayout.current.dockHeight)
+                .clickable(enabled = enabled, role = Role.Button, onClick = onUndo),
+            contentAlignment = Alignment.Center,
+        ) {
+            val ink = LocalContentColor.current
+            DockLabel("undo", ui("Geri al"), if (enabled) ink else ink.copy(alpha = .38f))
+        }
+    }
+}
 
 @Composable
 internal fun BoxScope.PenPalette(
     pen: PenPreferences, enabled: Boolean, erasing: Boolean,
     paletteOpen: Boolean, onExpand: () -> Unit,
+    canUndo: Boolean, onUndo: () -> Unit,
 ) {
     val layout = LocalAppLayout.current
     BoxWithConstraints(Modifier.align(Alignment.BottomEnd).fillMaxWidth()) {
         val inset = if (erasing) 12.dp else 0.dp
         val sideWidth = (maxWidth - layout.dockWidth) / 2 - layout.gap - inset
         val expandedWidth = if (erasing) 72.dp else 84.dp
-        val compactWidth = 48.dp
-        val requiredWidth = if (paletteOpen) expandedWidth else compactWidth
+        val requiredWidth = compactPaletteWidth + layout.gap +
+            (if (paletteOpen) expandedWidth else compactPaletteWidth)
         val bottom by animateDpAsState(
             targetValue = (if (sideWidth >= requiredWidth) layout.dockBottom else layout.contentBottom) + inset,
             animationSpec = tween(200),
             label = "Pen palette position",
         )
-        Glass(
+        Row(
             Modifier.align(Alignment.BottomEnd).padding(end = layout.edge + inset, bottom = bottom, top = layout.edge + inset),
-            RoundedCornerShape(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(layout.gap),
+            verticalAlignment = Alignment.Bottom,
         ) {
-            AnimatedContent(
-                targetState = paletteOpen,
-                contentAlignment = Alignment.BottomEnd,
-                transitionSpec = {
-                    (fadeIn(tween(130, delayMillis = 70)) togetherWith fadeOut(tween(90)))
-                        .using(SizeTransform { _, _ -> tween(200) })
-                },
-                label = "Pen palette",
-            ) { expanded ->
-                if (expanded) {
-                    val scroll = rememberScrollState()
-                    LaunchedEffect(erasing) { scroll.scrollTo(0) }
-                    Column(Modifier.width(expandedWidth).verticalScroll(scroll)) {
-                        if (erasing) {
-                            Column(Modifier.padding(4.dp)) {
-                                EraserSizePicker(pen.eraserDiameter, enabled, pen::selectEraserDiameter)
-                            }
-                        } else {
-                            PenWidthPicker(pen.width, enabled, pen::selectWidth)
-                            HorizontalDivider(Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
-                            val pages = remember {
-                                val shared = markupPalette.take(SharedColors)
-                                markupPalette.drop(SharedColors).chunked(VisibleColors - SharedColors)
-                                    .map { shared + it }
-                            }
-                            val pager = rememberPagerState(
-                                initialPage = pages.indexOfFirst { pen.color in it }.coerceAtLeast(0),
-                                pageCount = { pages.size },
-                            )
-                            HorizontalPager(pager, Modifier.height(ColorRowHeight * ColorRows)) { page ->
-                                MarkupColors(pen.color, enabled, pages[page], columns = ColorColumns,
-                                    rowHeight = ColorRowHeight, onColor = pen::selectColor)
-                            }
-                        }
+            PaletteUndo(enabled && canUndo, onUndo = onUndo)
+            Glass(shape = RoundedCornerShape(16.dp)) {
+                PenPaletteContents(pen, enabled, erasing, paletteOpen, expandedWidth, onExpand)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PenPaletteContents(
+    pen: PenPreferences, enabled: Boolean, erasing: Boolean,
+    paletteOpen: Boolean, expandedWidth: androidx.compose.ui.unit.Dp, onExpand: () -> Unit,
+) {
+    val layout = LocalAppLayout.current
+    AnimatedContent(
+        targetState = paletteOpen,
+        contentAlignment = Alignment.BottomEnd,
+        transitionSpec = {
+            (fadeIn(tween(130, delayMillis = 70)) togetherWith fadeOut(tween(90)))
+                .using(SizeTransform { _, _ -> tween(200) })
+        },
+        label = "Pen palette",
+    ) { expanded ->
+        if (expanded) {
+            val scroll = rememberScrollState()
+            LaunchedEffect(erasing) { scroll.scrollTo(0) }
+            Column(Modifier.width(expandedWidth).verticalScroll(scroll)) {
+                if (erasing) {
+                    Column(Modifier.padding(4.dp)) {
+                        EraserSizePicker(pen.eraserDiameter, enabled, pen::selectEraserDiameter)
                     }
                 } else {
-                    Column(
-                        Modifier.width(compactWidth).height(layout.dockHeight)
-                            .semantics {
-                                contentDescription = if (erasing) ui("Silgi") + " Ø" + pen.eraserDiameter
-                                    else ui("Kalınlık") + " " + penWidthLabel(pen.width) +
-                                        ", " + ui("Markup rengi {{p0}}", pen.color)
-                            }
-                            .clickable(enabled = enabled, role = Role.Button, onClick = onExpand),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
-                    ) {
-                        val icon = Modifier.size(24.dp)
-                        if (erasing) {
-                            Glyph("eraser", MaterialTheme.colorScheme.error)
-                            Text("Ø${pen.eraserDiameter}", style = MaterialTheme.typography.labelMedium)
-                        } else {
-                            PenLineSample(pen.width, LocalContentColor.current, icon)
-                            Box(icon.border(1.dp, LocalContentColor.current, CircleShape)
-                                .background(markupColor(pen.color), CircleShape))
-                        }
+                    PenWidthPicker(pen.width, enabled, pen::selectWidth)
+                    HorizontalDivider(Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                    val pages = remember {
+                        val shared = markupPalette.take(SharedColors)
+                        markupPalette.drop(SharedColors).chunked(VisibleColors - SharedColors)
+                            .map { shared + it }
                     }
+                    val pager = rememberPagerState(
+                        initialPage = pages.indexOfFirst { pen.color in it }.coerceAtLeast(0),
+                        pageCount = { pages.size },
+                    )
+                    HorizontalPager(pager, Modifier.height(ColorRowHeight * ColorRows)) { page ->
+                        MarkupColors(pen.color, enabled, pages[page], columns = ColorColumns,
+                            rowHeight = ColorRowHeight, onColor = pen::selectColor)
+                    }
+                }
+            }
+        } else {
+            Column(
+                Modifier.width(compactPaletteWidth).height(layout.dockHeight)
+                    .semantics {
+                        contentDescription = if (erasing) ui("Silgi") + " Ø" + pen.eraserDiameter
+                            else ui("Kalınlık") + " " + penWidthLabel(pen.width) +
+                                ", " + ui("Markup rengi {{p0}}", pen.color)
+                    }
+                    .clickable(enabled = enabled, role = Role.Button, onClick = onExpand),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+            ) {
+                val icon = Modifier.size(24.dp)
+                if (erasing) {
+                    Glyph("eraser", MaterialTheme.colorScheme.error)
+                    Text("Ø${pen.eraserDiameter}", style = MaterialTheme.typography.labelMedium)
+                } else {
+                    PenLineSample(pen.width, LocalContentColor.current, icon)
+                    Box(icon.border(1.dp, LocalContentColor.current, CircleShape)
+                        .background(markupColor(pen.color), CircleShape))
                 }
             }
         }

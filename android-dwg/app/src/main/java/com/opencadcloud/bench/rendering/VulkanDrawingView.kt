@@ -273,7 +273,6 @@ internal class VulkanDrawingView(
     private var widthPx = 1
     private var heightPx = 1
     private var light = false
-    private var background: Int? = null
     private var lineweights = true
     private var hasWeightedPreview = false
     fun setLineweights(value: Boolean) = enqueue {
@@ -588,11 +587,11 @@ internal class VulkanDrawingView(
         if (displayLevel != 0) completeLines(s)
         imageReady = false
         if (styleDirty) {
-            val color = background ?: if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
+            val color = if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
             VulkanNative.style(
                 handle,
                 color,
-                if (background != null) android.graphics.Color.luminance(color) > .5f else light,
+                light,
                 lineweights,
             )
             styleDirty = false
@@ -758,14 +757,6 @@ internal class VulkanDrawingView(
     fun setLight(value: Boolean) {
         enqueue {
             light = value
-            styleDirty = true
-            requestRender()
-        }
-    }
-
-    fun setDrawingBackground(value: Int?) {
-        enqueue {
-            background = value
             styleDirty = true
             requestRender()
         }

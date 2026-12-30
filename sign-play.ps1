@@ -30,12 +30,12 @@ try {
     $bundle = "$root/android-dwg/app/build/play/outputs/bundle/release/app-release.aab"
     $dir = "$root/output/play-mpl"
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $signed = "$dir/OpenCadCloud-1.1.1-10101.aab"
+    $signed = "$dir/OpenCadCloud-1.1.2-10102.aab"
     $tool = "$root/.local/bundletool-all-1.18.3.jar"
     if ((Get-FileHash $tool).Hash -ne 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29') { throw 'Unexpected bundletool' }
     $manifest = (& "$jdk/java.exe" -jar $tool dump manifest "--bundle=$bundle" --module=base) -join "`n"
     if ($manifest -notmatch 'package="com\.opencadcloud\.dwgviewer"' -or $manifest -notmatch 'android:label="OpenCadCloud"' -or
-        $manifest -notmatch 'android:versionCode="10101"' -or $manifest -notmatch 'android:versionName="1\.1\.1"' -or
+        $manifest -notmatch 'android:versionCode="10102"' -or $manifest -notmatch 'android:versionName="1\.1\.2"' -or
         $manifest -match 'android:debuggable="true"|<instrumentation|<profileable|\.acadrust\.lab') { throw 'Unexpected production manifest' }
     $archive = [IO.Compression.ZipFile]::OpenRead($bundle)
     try {

@@ -189,9 +189,9 @@ internal fun DraftActions(
 ) {
     AdaptiveDockRow(if (delete == null) 5 else 6) {
         DockButton("back", ui("Geri"), enabled = !saving, action = back)
+        PaletteUndo(!saving && canUndo, onUndo = undo)
         DrawingColorButton(color, !saving, dock = true, byLayer = byLayer, onColor = changeColor)
         if (delete != null) DockButton("trash", ui("Sil"), enabled = !saving, action = delete)
-        DockButton("undo", ui("Geri al"), enabled = !saving && canUndo, action = undo)
         DockButton("cloud", ui("Buluta kaydet"), enabled = !saving && canSave) { save(true) }
         DockButton("save", if (saving) ui("Kayıt…") else ui("Kaydet"), enabled = !saving && canSave) {
             save(false)

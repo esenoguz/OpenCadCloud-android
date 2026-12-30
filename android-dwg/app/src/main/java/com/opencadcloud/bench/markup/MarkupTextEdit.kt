@@ -56,6 +56,17 @@ internal fun MarkupDraft.hitsLabel(camera: DrawingTransform, x: Float, y: Float,
 
 private data class TextTarget(val draft: MarkupDraft, val entry: MarkupEntry?, val index: Int = -1)
 
+// A newly saved batch can still be shown by the preview layer while its DWG is pending.
+// The catalog returns ordered corners, regardless of the direction of the original drag.
+internal fun MarkupEntry.matchesPreview(draft: MarkupDraft): Boolean {
+    val (a, b) = bounds ?: return false
+    if (mtext != draft.mtext || note != draft.note || color != draft.color) return false
+    val u = draft.start
+    val v = draft.end
+    return abs(a.x - min(u.x, v.x)) < 1e-10 && abs(b.x - max(u.x, v.x)) < 1e-10 &&
+        abs(a.y - min(u.y, v.y)) < 1e-10 && abs(b.y - max(u.y, v.y)) < 1e-10
+}
+
 @Composable
 internal fun markupTextEdit(
     view: DrawingView,
@@ -66,11 +77,13 @@ internal fun markupTextEdit(
     pending: MutableList<MarkupDraft>? = null,
     previews: List<MarkupDraft> = emptyList(),
     mtext: Boolean = false,
+    hiddenHandle: String? = null,
     onReload: () -> Unit = {},
 ): (Float, Float) -> Unit {
     var target by remember(binding) { mutableStateOf<TextTarget?>(null) }
     val slop = with(LocalDensity.current) { 8.dp.toPx() }
     val currentBinding by rememberUpdatedState(binding)
+    val blocked by rememberUpdatedState(saving)
     val hold: (Float, Float) -> Unit = hold@{ x, y ->
         if (saving || target != null) return@hold
         val camera = view.transform
@@ -92,7 +105,7 @@ internal fun markupTextEdit(
             return@hold
         }
         fun select(entries: List<MarkupEntry>) {
-            if (camera != view.transform || binding != currentBinding || target != null) return
+            if (blocked || camera != view.transform || binding != currentBinding || target != null) return
             for (entry in entries.asReversed()) {
                 // The viewer accepts both kinds. An active tool only edits its own objects.
                 if (pending != null && entry.mtext != mtext) continue
@@ -119,11 +132,18 @@ internal fun markupTextEdit(
         view.onMarkupHold = listener
         onDispose { if (view.onMarkupHold === listener) view.onMarkupHold = null }
     }
+    // One publisher owns both the ordinary tool previews and long-press edits.
+    // Never enqueue a clear between replacing the preview and unhiding the DWG entity.
+    val stroke = with(LocalDensity.current) { 2.dp.toPx() }
+    DisposableEffect(view) { onDispose { view.setMarkup(emptyList(), 0f) } }
+    if (target == null) {
+        LaunchedEffect(view, previews, stroke, hiddenHandle) {
+            view.setMarkup(previews, stroke, hiddenHandle)
+        }
+    }
     target?.let { selected ->
         var draft by remember(selected) { mutableStateOf(selected.draft) }
         var problem by remember(selected) { mutableStateOf<String?>(null) }
-        val stroke = with(LocalDensity.current) { 2.dp.toPx() }
-        val restore by rememberUpdatedState(previews)
         var confirmDelete by remember(selected) { mutableStateOf(false) }
         var submitting by remember(selected) { mutableStateOf(false) }
         val cancel = { if (!saving && !submitting) target = null }
@@ -149,10 +169,11 @@ internal fun markupTextEdit(
                 }
             }
         }
-        DisposableEffect(view) { onDispose { view.setMarkup(restore, stroke) } }
         val placeholder = ui("Notunuzu yazın…")
-        LaunchedEffect(view, draft, previews) {
-            val others = previews.filterNot { it === selected.draft || (selected.entry != null && it == selected.draft) }
+        LaunchedEffect(view, draft, previews, stroke, placeholder) {
+            val others = previews.filterNot { it === selected.draft ||
+                (selected.entry?.matchesPreview(it) == true && pending?.none { item -> item === it } != false)
+            }
             val preview = draft.copy(
                 note = draft.note.ifEmpty { placeholder },
                 hideFrame = selected.entry?.standalone == true,
@@ -161,9 +182,8 @@ internal fun markupTextEdit(
         }
         androidx.activity.compose.BackHandler(onBack = cancel)
         Box(Modifier.fillMaxSize().zIndex(10f)) {
-            if (submitting) LinearProgressIndicator()
-            else InlineMarkupEditor(view, draft.start, draft.end, draft.note, draft.color,
-                { draft = draft.copy(color = it) }, saving, problem,
+            InlineMarkupEditor(view, draft.start, draft.end, draft.note, draft.color,
+                { draft = draft.copy(color = it) }, saving || submitting, problem,
                 { draft = draft.copy(note = it) }, { draft = it }, cancel, save,
                 null, null, save, selected.entry?.let { selected.draft },
                 mtext = draft.mtext, onDelete = { confirmDelete = true })
