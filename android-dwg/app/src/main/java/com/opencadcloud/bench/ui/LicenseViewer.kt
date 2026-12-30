@@ -29,14 +29,14 @@ internal fun LicenseEntry(label: String) {
     val back = { if (document == null) open = false else document = null }
     AlertDialog(
         onDismissRequest = back,
-        title = { Text(document?.let(::licenseTitle) ?: label, style = MaterialTheme.typography.titleMedium) },
+        title = { SettingsDialogTitle(document?.let(::licenseTitle) ?: label) { open = false } },
         text = {
             key(document) {
                 LicenseContent(document) { document = it }
             }
         },
         confirmButton = {
-            TextButton(onClick = back) { Text(if (document == null) ui("Kapat") else ui("Geri")) }
+            if (document != null) TextButton(onClick = back) { Text(ui("Geri")) }
         },
     )
 }

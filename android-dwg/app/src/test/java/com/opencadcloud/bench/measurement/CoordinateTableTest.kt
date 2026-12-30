@@ -43,7 +43,8 @@ class CoordinateTableTest {
             assertEquals(0,hit(500f,345f))
             assertEquals(0,hit(460f,420f))
             assertEquals(1,hit(555f,400f))
-            assertEquals(-1,hit(430f,400f))
+            assertEquals(0,hit(430f,400f))
+            assertEquals(-1,hit(425f,400f))
             assertEquals(-1,coordinateHandle(points,t,460f,420f,2f,true))
         }
     }

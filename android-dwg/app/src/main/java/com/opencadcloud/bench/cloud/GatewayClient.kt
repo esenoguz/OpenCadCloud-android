@@ -7,6 +7,16 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.ensureActive
+
+// HttpURLConnection reads can block even after the opening coroutine is cancelled.
+private fun Job.disconnectOnCancel(connection: HttpURLConnection) =
+    invokeOnCompletion { cause ->
+        if (cause != null) Dispatchers.IO.asExecutor().execute { runCatching { connection.disconnect() } }
+    }
 
 internal const val CLOUD_ORIGIN = "https://opencadcloud.com"
 
@@ -198,10 +208,13 @@ class GatewayClient(
         project: String = "",
         body: JSONObject? = null,
         method: String = "POST",
+        transfer: Job? = null,
         onStatus: ((Int) -> Unit)? = null,
     ): String {
         val c = connection(path, project, body, method)
+        val hook = transfer?.disconnectOnCancel(c)
         try {
+            transfer?.ensureActive()
             check(c)
             onStatus?.invoke(c.responseCode)
             return c.inputStream.use {
@@ -210,6 +223,7 @@ class GatewayClient(
                 String(bytes, Charsets.UTF_8)
             }
         } finally {
+            hook?.dispose()
             c.disconnect()
         }
     }
@@ -967,9 +981,11 @@ class GatewayClient(
         project: String,
         drawing: CloudDrawing,
         target: File,
+        onBytes: ((Long) -> Unit)? = null,
+        transfer: Job? = null,
         progress: (Int) -> Unit,
     ): File {
-        downloadIfChanged(project, drawing, target, null, progress)
+        downloadIfChanged(project, drawing, target, null, onBytes, transfer, progress)
         return target
     }
 
@@ -979,6 +995,8 @@ class GatewayClient(
         drawing: CloudDrawing,
         target: File,
         localHash: String?,
+        onBytes: ((Long) -> Unit)? = null,
+        transfer: Job? = null,
         progress: (Int) -> Unit,
     ): File? {
         require(drawing.version.matches(Regex("[a-zA-Z0-9-]+")))
@@ -994,7 +1012,9 @@ class GatewayClient(
             c.readTimeout = 15000
         }
         val temp = File(target.path + ".part")
+        val hook = transfer?.disconnectOnCancel(c)
         try {
+            transfer?.ensureActive()
             if (tags != null && c.responseCode == 304) {
                 check(c.getHeaderField("ETag") in tags)
                 return null
@@ -1033,6 +1053,9 @@ class GatewayClient(
                 input.use { decoded ->
                     temp.outputStream().use { out ->
                         copyDrawing(decoded, out, decodedLength, temp) {
+                            // Count HTTP body bytes before gzip expansion, independently of Content-Length.
+                            transfer?.ensureActive()
+                            onBytes?.invoke(transferred)
                             val p =
                                 if (length > 0) (transferred * 100 / length).toInt().coerceIn(0, 99)
                                 else -1
@@ -1051,18 +1074,21 @@ class GatewayClient(
                 "Sunucu geçerli bir DWG göndermedi."
             }
             if (decodedLength != null) check(temp.length() == decodedLength) { "İndirme tamamlanamadı." }
+            transfer?.ensureActive()
             check(temp.renameTo(target)) { "İndirilen dosya kaydedilemedi." }
             // Optional rendering metadata uses the same authenticated version and project ACL.
             CadTextGlyphs.sidecar(target).delete()
             try {
-                val mapping = JSONObject(text("/api/versions/${drawing.version}/cad", project))
+                val mapping = JSONObject(text("/api/versions/${drawing.version}/cad", project, transfer = transfer))
                 mapping.optJSONObject("display")?.let { CadTextGlyphs.save(target, it) }
             } catch (_: Exception) {
                 /* Keep the original usable with the bundled fallback font. */
             }
+            transfer?.ensureActive()
             progress(100)
             return target
         } finally {
+            hook?.dispose()
             temp.delete()
             c.disconnect()
         }

@@ -29,7 +29,7 @@ internal fun captureScene(context: Context, scene: RenderScene, file: File): Byt
                 packet.pixels, packet.images, packet.streamId, -1, null, packet.compactFillId)) {
             VulkanNative.completeLines(renderer, scene.vertices)
         }
-        VulkanNative.style(renderer, 0xff101720.toInt(), false, false)
+        VulkanNative.style(renderer, DARK_BACKGROUND_ARGB, false, false)
         val deadline = SystemClock.elapsedRealtime() + 3000
         var acquired = VulkanNative.acquire(renderer)
         while (acquired == 0 && SystemClock.elapsedRealtime() < deadline) {

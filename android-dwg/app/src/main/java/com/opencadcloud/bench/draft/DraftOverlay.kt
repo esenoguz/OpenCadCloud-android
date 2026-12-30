@@ -482,6 +482,7 @@ internal fun DraftOverlay(
                         val handleRadius = with(handleDensity) {
                             when (down.type) {
                                 PointerType.Mouse -> 12.dp
+                                PointerType.Touch -> 36.dp
                                 else -> 24.dp
                             }.toPx()
                         }
@@ -740,7 +741,9 @@ internal fun DraftOverlay(
                     drawCircle(ink, (if (i == selectedPoint) 8 else 5).dp.toPx(), point)
                 }
                 hit?.let {
-                    drawCircle(ink, 9.dp.toPx(), screen(it.point), style = Stroke(2.dp.toPx()))
+                    val at = screen(it.point)
+                    drawCircle(ink, 9.dp.toPx(), at, style = Stroke(2.dp.toPx()))
+                    snapCross(at)
                 }
                 if (preview?.tool == DraftTool.MTEXT && p.size == 2 && preview.text.isNotEmpty()) {
                     val a = p[0]

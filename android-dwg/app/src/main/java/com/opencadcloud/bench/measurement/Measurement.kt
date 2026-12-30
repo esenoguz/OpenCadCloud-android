@@ -61,7 +61,23 @@ data class DrawingTransform(
 }
 
 object Measurement {
-    const val HANDLE_RADIUS_DP = 24
+    const val FINGER_RADIUS_DP = 48
+
+    // Test in screen space so zoom and view twist never change the touch radius.
+    internal fun handle(points: List<MeasurePoint>, camera: DrawingTransform,
+                        x: Float, y: Float, radius: Float): Int {
+        var nearest = -1
+        var best = radius.toDouble() * radius
+        for (i in points.indices) {
+            val p = camera.screen(points[i])
+            val d = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y)
+            if (d < best || (nearest == -1 && d == best)) {
+                nearest = i
+                best = d
+            }
+        }
+        return nearest
+    }
 
     fun distance(p: List<MeasurePoint>, scale: Double) =
         if (p.size < 2) 0.0 else hypot(p[1].x - p[0].x, p[1].y - p[0].y) * scale

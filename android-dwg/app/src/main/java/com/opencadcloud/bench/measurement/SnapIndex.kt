@@ -315,6 +315,83 @@ class SnapIndex private constructor(
         }
     }
 
+    // Distant geometry can collapse a whole building into one coarse cell.
+    // Refine only crowded cells and keep the original indices and exact XYZ.
+    // Quantile cuts avoid a second collapse when a cell itself contains outliers.
+    private inner class Subgrid(val first: Int, private val size: Int) {
+        val side = Integer.highestOneBit(kotlin.math.sqrt(size / 8.0).toInt()).coerceIn(16, 512)
+        val heads = IntArray(side * side) { -1 }
+        val next = IntArray(size)
+
+        private fun cuts(axis: Int): DoubleArray {
+            val samples = minOf(size, 8192)
+            val sample = DoubleArray(samples) { i ->
+                coordinate(order[first + (i.toLong() * size / samples).toInt()], axis)
+            }
+            sample.sort()
+            return DoubleArray(side - 1) { sample[(it + 1) * sample.size / side] }
+        }
+
+        private val xs = cuts(0)
+        private val ys = cuts(1)
+        private fun bucket(cuts: DoubleArray, value: Double): Int {
+            var lo = 0
+            var hi = cuts.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (cuts[mid] < value) lo = mid + 1 else hi = mid
+            }
+            return lo
+        }
+        fun x(value: Double) = bucket(xs, value)
+        fun y(value: Double) = bucket(ys, value)
+
+        init {
+            for (j in size - 1 downTo 0) {
+                val i = order[first + j]
+                val bin = y(coordinate(i, 1)) * side + x(coordinate(i, 0))
+                next[j] = heads[bin]
+                heads[bin] = j
+            }
+        }
+    }
+
+    @Volatile private var subgrids: Map<Int, Subgrid>? = null
+
+    // Never wait for refinement on the UI thread. Until publication the normal
+    // scan remains authoritative. No cached visibility or elevation decisions.
+    @Synchronized internal fun refineDenseCells() {
+        if (subgrids != null) return
+        val heap = Runtime.getRuntime()
+        val free = heap.maxMemory() - (heap.totalMemory() - heap.freeMemory())
+        if (free < 5L * count + (16L shl 20)) return
+        val result = mutableMapOf<Int, Subgrid>()
+        for (cell in 0 until offsets.lastIndex) {
+            val size = offsets[cell + 1] - offsets[cell]
+            if (size >= 4096) result[cell] = Subgrid(offsets[cell], size)
+        }
+        subgrids = result
+    }
+
+    private inline fun visitNearby(cell: Int, x: Double, y: Double, radius: Double, visit: (Int) -> Unit) {
+        val sub = subgrids?.get(cell)
+        if (sub == null) {
+            for (j in offsets[cell] until offsets[cell + 1]) visit(order[j])
+            return
+        }
+        val left = sub.x(Math.nextDown(x - radius))
+        val right = sub.x(Math.nextUp(x + radius))
+        for (row in sub.y(Math.nextDown(y - radius))..sub.y(Math.nextUp(y + radius))) {
+            for (column in left..right) {
+                var j = sub.heads[row * sub.side + column]
+                while (j >= 0) {
+                    visit(order[sub.first + j])
+                    j = sub.next[j]
+                }
+            }
+        }
+    }
+
     private fun coordinate(index: Int, axis: Int): Double =
         if (inlineXY) Double.fromBits(xyBits(index * stride, axis))
         else precise?.getDouble(index * 16 + axis * 8) ?: data.getFloat(index * stride + axis * 4).toDouble()
@@ -336,10 +413,9 @@ class SnapIndex private constructor(
         for (y in cellY(lower(p.y - radius))..cellY(upper(p.y + radius))) for (x in
             cellX(lower(p.x - radius))..cellX(upper(p.x + radius))) {
             val cell = y * grid + x
-            for (j in offsets[cell] until offsets[cell + 1]) {
-                val i = order[j]
+            visitNearby(cell, p.x, p.y, radius) { i ->
                 val kind = pointKind(i * stride)
-                if (!options.accepts(kind)) continue
+                if (!options.accepts(kind)) return@visitNearby
                 val dx = coordinate(i, 0) - p.x
                 val dy = coordinate(i, 1) - p.y
                 val distance = dx * dx + dy * dy
@@ -354,20 +430,18 @@ class SnapIndex private constructor(
         }
         if (selected < 0) return null
         val point = MeasurePoint(coordinate(selected, 0), coordinate(selected, 1))
-        var z = if (stride == 20 || inlineXY) elevation(selected * stride).takeIf { it.isFinite() } else null
+        val z = if (stride == 20 || inlineXY) elevation(selected * stride).takeIf { it.isFinite() } else null
         if (tied && z != null) {
             // Only the winning XY can have an ambiguous elevation. Other locations
             // at the same distance may have been visited in any grid order.
             val cell = cellY(gridValue(selected * stride, 1).toDouble()) * grid +
                 cellX(gridValue(selected * stride, 0).toDouble())
-            for (j in offsets[cell] until offsets[cell + 1]) {
-                val i = order[j]
+            visitNearby(cell, point.x, point.y, 0.0) { i ->
                 if (i != selected && options.accepts(pointKind(i * stride)) &&
                     coordinate(i, 0) == point.x && coordinate(i, 1) == point.y &&
                     elevation(i * stride) != z
                 ) {
-                    z = null
-                    break
+                    return SnapHit(point, selectedKind, null, layerVersion = layerVersion)
                 }
             }
         }
@@ -566,14 +640,14 @@ class SnapIndex private constructor(
         for (row in cellY(y - tolerance)..cellY(y + tolerance)) {
             for (column in cellX(x - tolerance)..cellX(x + tolerance)) {
                 val cell = row * grid + column
-                for (j in offsets[cell] until offsets[cell + 1]) {
-                    val offset = order[j] * stride
+                visitNearby(cell, x, y, tolerance) { i ->
+                    val offset = i * stride
                     // Stored kind 5 supplies only the height of a clipped straight edge.
                     val kind = pointKind(offset)
-                    if (kind != 0 && kind != 5) continue
-                    val dx = coordinate(order[j], 0) - x
-                    val dy = coordinate(order[j], 1) - y
-                    if (dx * dx + dy * dy > tolerance * tolerance) continue
+                    if (kind != 0 && kind != 5) return@visitNearby
+                    val dx = coordinate(i, 0) - x
+                    val dy = coordinate(i, 1) - y
+                    if (dx * dx + dy * dy > tolerance * tolerance) return@visitNearby
                     val value = elevation(offset)
                     if (!value.isFinite() || (height != null && height != value)) return null
                     height = value

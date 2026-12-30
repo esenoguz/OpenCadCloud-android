@@ -587,7 +587,7 @@ internal class VulkanDrawingView(
         if (displayLevel != 0) completeLines(s)
         imageReady = false
         if (styleDirty) {
-            val color = if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
+            val color = if (light) 0xfff3f6fa.toInt() else DARK_BACKGROUND_ARGB
             VulkanNative.style(
                 handle,
                 color,

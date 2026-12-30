@@ -9,6 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -96,7 +97,7 @@ internal fun CoordinateExportMenu(rows: List<List<String>>, handle: Long?, enabl
             enabled = enabled && rows.isNotEmpty() && pending == null && !writing,
             contentPadding = PaddingValues(horizontal = 6.dp),
         ) {
-            Box(Modifier.size(18.dp)) { Glyph("download") }
+            Box(Modifier.size(18.dp).rotate(180f)) { Glyph("download") }
             Spacer(Modifier.width(4.dp))
             Text(title, fontSize = 12.sp)
         }

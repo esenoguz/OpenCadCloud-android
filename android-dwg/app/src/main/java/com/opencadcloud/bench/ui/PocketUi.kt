@@ -104,8 +104,8 @@ internal fun PocketUi(
     onPinShortcut: () -> Unit,
     onPinOpen: (android.net.Uri, String, () -> Unit, () -> Unit) -> Unit,
     onLocalOpen: (LocalDrawing) -> Unit,
-    light: Boolean,
-    onTheme: (Boolean) -> Unit,
+    theme: DrawingTheme,
+    onTheme: (DrawingTheme) -> Unit,
     onDocumentOpen: (android.net.Uri, String) -> Unit,
     onOpen: () -> Unit,
     onReport: () -> Unit,
@@ -123,6 +123,7 @@ internal fun PocketUi(
     onMarkupChange:
         (MarkupEntry, MeasurePoint?, MeasurePoint?, String, Int, Boolean, (String?) -> Unit) -> Unit,
 ) {
+    val light = theme.lightUi
     val Ink = MaterialTheme.colorScheme.onBackground
     val Accent = MaterialTheme.colorScheme.primary
     val Base = MaterialTheme.colorScheme.background
@@ -761,7 +762,10 @@ internal fun PocketUi(
             if (!loaded && !switchingTab) Box(Modifier.fillMaxSize().background(Base))
             if (page == "viewer") {
                 RetainedPanel({ route == "viewer" }, retain = canRetain) {
-                    DrawingDotBackground(viewer, Accent.copy(alpha = .24f), loaded || switchingTab)
+                    val showDrawing = loaded || switchingTab
+                    val grid = if (showDrawing && theme == DrawingTheme.MIXED)
+                        remember { appColors(false).primary } else Accent
+                    DrawingDotBackground(viewer, grid.copy(alpha = .24f), showDrawing)
                     if (!loaded && !busy)
                         DrawingLibraryPanel()
                 }
@@ -855,7 +859,7 @@ internal fun PocketUi(
                 viewer?.let { markupTextEdit(it, source, saving || busy, ::visibleMarkups, onMarkupChange) }
             if (page == "viewer" && tool == "pen")
                 viewer?.let { view ->
-                    if (source != null) PenOverlay(view, source, saving || busy,
+                    if (source != null) PenOverlay(view, source, modelScale, unitCode, saving || busy,
                         { tool = "drawMenu" }, onPenList, onPenSave, pen, hiddenDraftLayers) { ids ->
                         HiddenDraftDialog(layers, visibility, ids, { tool = "drawMenu" }, onLayers)
                     }
@@ -1090,6 +1094,7 @@ internal fun PocketUi(
                             SyncFlowPage(gateway.client)
                         }
                         "settings" -> DrawingSettings(
+                            theme = theme,
                             recentCount = recentFiles.size,
                             idle = !busy && !saving,
                             clearSceneCache = clearSceneCache,
@@ -1298,7 +1303,7 @@ internal fun PocketUi(
             if (page == "viewer" && (popup || tool == "fileActions"))
                 Box(Modifier.fillMaxSize().pointerInput(tool) { detectTapGestures { tool = "" } })
             if (backgroundDialog)
-                DrawingBackgroundDialog(light, onTheme) { backgroundDialog = false }
+                DrawingBackgroundDialog(theme, onTheme) { backgroundDialog = false }
             val trackingActions = popup && page == "viewer" && loaded && !busy && !saving
             val fileActions = page == "viewer" && tool == "fileActions"
             val noticeBottom = if (trackingActions || fileActions) layout.popupBottom + layout.actionHeight
@@ -1604,7 +1609,9 @@ internal fun PocketUi(
                         openingKey == null -> filename
                         else -> documentLabel(openingKey, filename, rememberDrawingTimeFormat())
                     },
-                    if (busy) uiMessage(status) else ui("Dosya indiriliyor…"),
+                    if (busy) uiMessage(status) else ui("İndiriliyor"),
+                    if (busy) null else gateway.downloadBytes,
+                    gateway::cancelDownload,
                 )
         }
     }

@@ -21,8 +21,67 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlin.math.hypot
+
+@Composable
+private fun StraightPenGuide(
+    view: DrawingView, camera: DrawingTransform, input: PenInput, modelScale: Double, unitCode: Int,
+) {
+    val language = AppLanguage.code
+    val format = remember(view, unitCode, language) {
+        val prefs = view.context.getSharedPreferences("measurement-display", 0)
+        MeasurementUnits.Formatter(
+            MeasurementUnits.resolve(unitCode, 0, 0),
+            prefs.getInt("precision", MeasurementUnits.DEFAULT_PRECISION),
+            Locale.forLanguageTag(language),
+        )
+    }
+    val paint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = android.graphics.Paint.Align.CENTER
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
+    }
+    val colors = MaterialTheme.colorScheme
+    Canvas(Modifier.fillMaxSize()) {
+        val points = input.live.points
+        if (points.size < 2) return@Canvas
+        // Pressure adds interior samples. Only the final constrained endpoints define length.
+        val a = points.first()
+        val b = points.last()
+        val length = hypot(b.x - a.x, b.y - a.y) * modelScale
+        drawLineLength(camera.screen(a), camera.screen(b), format.distance(length),
+            paint, colors.surface, colors.onSurface)
+    }
+
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val size = minOf(with(density) { 148.dp.toPx() }, camera.width.toFloat())
+    val lens = remember(view, size) { lazy { DetailLens(view, size.toInt()) } }
+    val hit = input.snapped ?: return
+    val point = camera.screen(hit.point)
+    val target = Offset(point.x.toFloat(), point.y.toFloat())
+    val detail = lens.value
+    var frame by remember(detail, target) { mutableStateOf<DetailLens.Frame?>(null) }
+    DisposableEffect(detail, target) { onDispose { detail.hide() } }
+    LaunchedEffect(detail, target) {
+        // A rapid jump between snaps can fall inside the lens capture throttle.
+        detail.capture(target) { frame = it }
+        delay(55)
+        if (frame == null) detail.capture(target) { frame = it }
+    }
+    val bottom = with(density) { LocalAppLayout.current.contentBottom.roundToPx() }
+    val start = input.live.points.firstOrNull()?.let(camera::screen)
+    val avoid = start?.let {
+        val middle = Offset((it.x.toFloat() + target.x) / 2, (it.y.toFloat() + target.y) / 2)
+        androidx.compose.ui.geometry.Rect(middle, with(density) { 48.dp.toPx() })
+    }
+    PointLens(target, frame, IntSize(camera.width, (camera.height - bottom).coerceAtLeast(1)),
+        size, snapped = true, avoid = avoid)
+}
 
 private val straightSnaps = SnapOptions(setOf(SnapMode.ENDPOINT, SnapMode.MIDPOINT))
 
@@ -268,7 +327,7 @@ internal fun rememberPenCatalog(
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun PenOverlay(
-    view: DrawingView, binding: DraftBinding, saving: Boolean, close: () -> Unit,
+    view: DrawingView, binding: DraftBinding, modelScale: Double, unitCode: Int, saving: Boolean, close: () -> Unit,
     load: (DraftBinding, Set<Long>, (Result<PenCatalog>) -> Unit) -> Unit,
     save: (DraftBinding, PenEdits, List<SavedPen>, (String?) -> Unit) -> Unit,
     pen: PenPreferences,
@@ -408,6 +467,9 @@ internal fun PenOverlay(
                 drawInk(input.live.points, color, width, input.live.widths)
             }
         }
+        if (straight && !erase && !input.hardwareEraser && !saving) {
+            StraightPenGuide(view, camera, input, modelScale, unitCode)
+        }
         val eraserTint = MaterialTheme.colorScheme.error.copy(alpha = .22f)
         Canvas(Modifier.fillMaxSize()) {
             input.snapped?.let { hit ->
@@ -428,6 +490,7 @@ internal fun PenOverlay(
                     drawRect(ink, at - Offset(radius, radius),
                         androidx.compose.ui.geometry.Size(radius * 2, radius * 2), style = outline)
                 }
+                snapCross(at)
             }
             val cursor = hoverTip
             if (cursor != null && !cursor.erasing && input.eraserTip == null) {

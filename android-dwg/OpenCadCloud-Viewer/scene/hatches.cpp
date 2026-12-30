@@ -28,6 +28,9 @@ bool flatHatchPolyline(const HatchPath& path) {
 }
 
 void Scene::hatch(SceneHatch *p, Mat m) {
+  // Hatch loops are not independent boundary entities. Drawing them with
+  // FILLMODE off also expands the fitted view to include hidden hatches.
+  if (!fillMode) return;
   if (!validExtrusion(p->extrusion) || p->num_paths > 10000 || p->style > 2) {
     skipped["HATCH_special"]++;
     return;
@@ -291,8 +294,8 @@ void Scene::hatch(SceneHatch *p, Mat m) {
     skipped["HATCH_no_area"]++;
     return;
   }
-  if (p->is_solid_fill || !fillMode) {
-    if (fillMode) fillPolygon(edges, emitFace);
+  if (p->is_solid_fill) {
+    fillPolygon(edges, emitFace);
     for (auto e : edges)
       emitEdge(e.x, e.y, e.u, e.v);
     return;

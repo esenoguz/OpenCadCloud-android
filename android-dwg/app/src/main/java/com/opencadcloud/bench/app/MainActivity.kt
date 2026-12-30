@@ -95,6 +95,12 @@ class MainActivity : ComponentActivity() {
     private var drawingUnit by mutableIntStateOf(0)
     private var scene: RenderScene? by mutableStateOf(null)
     private var snapIndex: SnapIndex? = null
+        set(value) {
+            field = value
+            if (value != null) lifecycleScope.launch(Dispatchers.Default) {
+                value.refineDenseCells()
+            }
+        }
     private val markupCatalog = MarkupCatalog()
     private var currentOriginal: File? = null
         set(value) {
@@ -279,6 +285,7 @@ class MainActivity : ComponentActivity() {
                 .show()
             return
         }
+        lifecycleScope.launch(Dispatchers.IO) { expireSharedAttachments(cacheDir) }
         DrawingSync.schedule(applicationContext)
         PhotoReconnect.start(applicationContext)
         lifecycleScope.launch {
@@ -337,8 +344,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            var light by remember { mutableStateOf(preferences.getBoolean("light", true)) }
-            DrawingWindowTheme(window, light) {
+            var theme by remember {
+                val saved = preferences.getString("drawingTheme", null)
+                val fallback = if (preferences.getBoolean("light", true)) DrawingTheme.MIXED else DrawingTheme.DARK
+                mutableStateOf(DrawingTheme.entries.firstOrNull { it.name == saved } ?: fallback)
+            }
+            DrawingWindowTheme(window, theme.lightUi) {
                 LocalizedUi { AdaptiveAppLayout {
                     PocketUi(
                         filename,
@@ -355,7 +366,7 @@ class MainActivity : ComponentActivity() {
                             modelScale = modelScale,
                             modelFrame = modelFrame,
                             unitCode = drawingUnit,
-                            createView = { createDrawingView(light) },
+                            createView = { createDrawingView(theme.lightCanvas) },
                         ),
                         loaded = scene != null,
                         draftBinding = draftBinding,
@@ -583,11 +594,11 @@ class MainActivity : ComponentActivity() {
                         onLocalOpen = { f ->
                             requestDrawing(Uri.fromFile(f.file), f.name, true)
                         },
-                        light = light,
-                        onTheme = {
-                            light = it
-                            preferences.edit().putBoolean("light", it).apply()
-                            drawing?.setLight(it)
+                        theme = theme,
+                        onTheme = { next ->
+                            if (next.lightCanvas != theme.lightCanvas) drawing?.setLight(next.lightCanvas)
+                            theme = next
+                            preferences.edit().putString("drawingTheme", next.name).remove("light").apply()
                         },
                         onDocumentOpen = { uri, name ->
                             requestDrawing(uri, name)

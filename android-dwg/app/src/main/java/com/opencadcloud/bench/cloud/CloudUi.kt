@@ -299,6 +299,9 @@ class GatewayState(
         }
     }
 
+    var downloadBytes by mutableStateOf<java.util.concurrent.atomic.AtomicLong?>(null)
+        private set
+
     var openingName by mutableStateOf("")
         private set
 
@@ -476,10 +479,28 @@ class GatewayState(
 
     private var job: Job? = null
 
+    private var downloadSignal: CompletableJob? = null
+
+    private fun clearOperation() {
+        job = null
+        busy = false
+        progress = -1
+        downloadSignal = null
+        downloadBytes = null
+        openingName = ""
+    }
+
+    fun cancelDownload() {
+        val signal = downloadSignal ?: return
+        job?.cancel()
+        signal.cancel()
+        clearOperation()
+    }
+
     private fun run(action: suspend () -> Unit) {
         if (busy) return
         job =
-            scope.launch {
+            scope.launch(start = CoroutineStart.LAZY) {
                 busy = true
                 error = ""
                 try {
@@ -487,6 +508,7 @@ class GatewayState(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    ensureActive()
                     error =
                         when (e) {
                             is java.net.UnknownHostException ->
@@ -497,11 +519,11 @@ class GatewayState(
                         }
                     if (e is GatewayFailure && e.status == 401) checkStoredSession()
                 } finally {
-                    busy = false
-                    progress = -1
-                    openingName = ""
+                    // A cancelled request can finish after a retry has already started.
+                    if (job === coroutineContext[Job]) clearOperation()
                 }
             }
+        job?.start()
     }
 
     fun restore() = run {
@@ -648,33 +670,35 @@ class GatewayState(
             return@run
         }
         openingName = d.name
+        val bytes = java.util.concurrent.atomic.AtomicLong()
+        downloadBytes = bytes
         val c = client ?: error(ui("Önce giriş yapın."))
         val p = project ?: error(ui("Proje seçin."))
-        val result =
-            withContext(Dispatchers.IO) {
-                // Temporary input is isolated per request, never derived from a server path.
-                val dir = File(cache, "cloud-input").apply { mkdirs() }
-                val target = File.createTempFile("drawing-", ".dwg", dir)
-                try {
-                    c.download(p.id, d, target) { value -> scope.launch { progress = value } }
-                } catch (e: Exception) {
-                    target.delete()
-                    throw e
+        val signal = Job()
+        downloadSignal = signal
+        val folder = path.lastOrNull()?.id ?: "root"
+        val uri = withContext(Dispatchers.IO) {
+            val dir = File(cache, "cloud-input").apply { mkdirs() }
+            val target = File.createTempFile("drawing-", ".dwg", dir)
+            try {
+                c.download(p.id, d, target, onBytes = bytes::set, transfer = signal) { value ->
+                    scope.launch { if (downloadBytes === bytes) progress = value }
                 }
+                // Serialize Back and the handoff to persistent storage on the UI thread.
+                withContext(Dispatchers.Main.immediate) {
+                    ensureActive()
+                    downloadSignal = null
+                    downloadBytes = null
+                    drawingProject = p
+                }
+                val context = syncContext ?: error(ui("Kalıcı dosya deposu hazır değil. Yeniden deneyin."))
+                DrawingSync(context).bind(c, p.id, d, target, folder)
+            } finally {
+                signal.complete()
+                target.delete()
+                CadTextGlyphs.sidecar(target).delete()
             }
-        drawingProject = p
-        val uri =
-            withContext(Dispatchers.IO) {
-                if (syncContext != null) {
-                    try {
-                        DrawingSync(syncContext)
-                            .bind(c, p.id, d, result, path.lastOrNull()?.id ?: "root")
-                    } finally {
-                        result.delete()
-                        CadTextGlyphs.sidecar(result).delete()
-                    }
-                } else error(ui("Kalıcı dosya deposu hazır değil. Yeniden deneyin."))
-            }
+        }
         onOpen(uri, d.name)
     }
 }

@@ -5,6 +5,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MeasurementUnitsTest {
+    @Test fun nearbyFingerSelectsClosestDistanceOrAreaHandleAtAnyZoom() {
+        for (zoom in listOf(1f, 20f)) {
+            val t = DrawingTransform(1000, 800, zoom, rotation = .4)
+            val points = listOf(t.model(300f, 400f), t.model(400f, 400f), t.model(500f, 300f))
+            val radius = Measurement.FINGER_RADIUS_DP * 2.5f
+            assertEquals(0, Measurement.handle(points.take(2), t, 220f, 400f, radius))
+            assertEquals(1, Measurement.handle(points, t, 360f, 400f, radius))
+            assertEquals(2, Measurement.handle(points, t, 580f, 300f, radius))
+            assertEquals(2, Measurement.handle(points, t, 610f, 300f, radius))
+            assertEquals(-1, Measurement.handle(points, t, 625f, 300f, radius))
+        }
+    }
+
     @Test fun areaUsesSquaredConversionAndPerimeterUsesLinearConversion() {
         val triangle = listOf(MeasurePoint(0.0, 0.0), MeasurePoint(3.0, 0.0), MeasurePoint(3.0, 4.0))
         val meters = MeasurementUnits.resolve(4, 6, 1)
@@ -50,6 +63,15 @@ class MeasurementUnitsTest {
         assertEquals("1.00 in", inches.length(25.4))
         val meters = MeasurementUnits.Formatter(MeasurementUnits.resolve(4, 6, 0), 2, Locale.UK)
         assertEquals("1.00 m", meters.distance(1000.0))
+    }
+
+    @Test fun overlayKeepsConversionWithoutUnitLabels() {
+        val format = MeasurementUnits.Formatter(MeasurementUnits.resolve(4, 6, 0), 2,
+            Locale.forLanguageTag("tr"), showUnits = false)
+        assertEquals("1,25", format.distance(1250.0))
+        assertEquals("1,50", format.area(1500000.0))
+        assertEquals("4,00", format.length(4000.0))
+        assertEquals("45,00", format.angle(45.0))
     }
 
     @Test fun labelsFollowAppLocalePrecisionAndUnits() {

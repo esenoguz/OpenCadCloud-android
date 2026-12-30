@@ -24,7 +24,7 @@ android {
   applicationId = if (production) "com.opencadcloud.dwgviewer" else "com.opencadcloud.acadrust.lab"
   buildConfigField("boolean", "PRODUCTION", production.toString())
   testInstrumentationRunner = "com.opencadcloud.bench.DrawingDeviceChecks"
-  manifestPlaceholders["appLabel"] = if (production) "OpenCadCloud" else "OpenCadCloud ACadRust"
+  manifestPlaceholders["appLabel"] = "OpenCadCloud DWG Viewer"
   minSdk = 26
   targetSdk = 36
   versionCode = if (production) 10102 else 2

@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
@@ -26,6 +27,7 @@ import kotlin.math.hypot
 // RAM drawings have no journal. Keep only the coordinate list for this open drawing.
 internal class RamCoordinates {
     val points = mutableStateOf<List<MeasurePoint>>(emptyList())
+    val names = mutableStateOf<List<String?>>(emptyList())
     val importedHeights = mutableStateMapOf<Long, Boolean>()
 }
 
@@ -33,6 +35,7 @@ private data class MeasurementDraft(
     val points: List<MeasurePoint>,
     val completed: Boolean,
     val importedZ: Boolean,
+    val names: List<String?>,
     val placement: TablePlacement?,
 )
 
@@ -70,7 +73,7 @@ internal fun MeasurementOverlay(
     val display = MeasurementUnits.resolve(unitCode, 0, 0)
     val language = AppLanguage.code
     val format = remember(display, precision, language) {
-        MeasurementUnits.Formatter(display, precision, Locale.forLanguageTag(language))
+        MeasurementUnits.Formatter(display, precision, Locale.forLanguageTag(language), showUnits = false)
     }
     if (snapSettings) {
         SnapSettings(
@@ -107,6 +110,10 @@ internal fun MeasurementOverlay(
         mutableStateOf(table?.let { recoveredRows?.getOrNull() ?: it.rows } ?: runCatching { DraftSession.points(restored?.optJSONArray("points")) }.getOrDefault(emptyList()))
     }
     var points by pointState
+    val nameState: MutableState<List<String?>> = memory?.names ?: remember(pointState, table, journal, mode) {
+        mutableStateOf<List<String?>>(if (coordinates) restored.pointNames(points.size) else emptyList())
+    }
+    var names by nameState
     LaunchedEffect(tableKey, points.isEmpty()) {
         if (table == null && points.isEmpty()) placement = null
     }
@@ -122,6 +129,7 @@ internal fun MeasurementOverlay(
             confirmButton = {
                 if (invalid) TextButton(onClick = onClose) { Text(ui("Geri")) }
                 else DraftChoiceActions(resume = { reviewed.add(table.handle); review = false }, discard = {
+                    names = emptyList()
                     points = table.rows
                     placement = null
                     importedHeights[tableKey] = false
@@ -132,12 +140,12 @@ internal fun MeasurementOverlay(
         return
     }
     if (!saving) key(tableKey) {
-        PersistOverlayDraft(journal, MeasurementDraft(points, completed, coordinates && importedZ, placement)) { draft ->
+        PersistOverlayDraft(journal, MeasurementDraft(points, completed, coordinates && importedZ, names, placement)) { draft ->
             if (table != null) {
-                table.storeRows(state, draft.points, draft.importedZ, draft.placement)
+                table.storeRows(state, draft.points, draft.importedZ, draft.placement, draft.names)
                 reviewed.add(table.handle)
                 state
-            } else org.json.JSONObject().put("points", DraftSession.points(draft.points))
+            } else org.json.JSONObject().putPointNames(draft.names).put("points", DraftSession.points(draft.points))
                 .put("completed", draft.completed).put("placement", draft.placement?.encode()).apply {
                     if (draft.importedZ && draft.points.any { it.z != null }) put("importedZ", true)
                 }
@@ -180,8 +188,8 @@ internal fun MeasurementOverlay(
         activePoint = source
         lens.capture(source) { lensFrame = it }
     }
-    var preview by remember(mode, scene, lens, binding, snapOptions, measurementSession) { mutableStateOf<MeasurePoint?>(null) }
-    fun pick(position: Offset): MeasurePoint {
+    var preview by remember(mode, scene, lens, binding, snapOptions, measurementSession) { mutableStateOf<List<MeasurePoint>?>(null) }
+    fun pick(position: Offset, anchor: MeasurePoint? = points.measurementAnchor(areaMode, movingIndex, completed)): MeasurePoint {
         val t = view.transform
         val raw = t.model(position.x, position.y)
         val radius = t.modelLength(snapRadius.toDouble())
@@ -191,7 +199,7 @@ internal fun MeasurementOverlay(
                 radius,
                 snapped,
                 snapOptions,
-                points.measurementAnchor(areaMode, movingIndex, completed),
+                anchor,
             )
         snapped = hit
         val point = hit?.point ?: raw
@@ -203,10 +211,12 @@ internal fun MeasurementOverlay(
     var placing by remember(mode, scene, tableKey, binding) { mutableStateOf(false) }
     val preferZ = remember(context) { coordinatePrefs(context).getBoolean("showZ", false) }
     val showZ = coordinates && (table?.hasZ == true || preferZ || (importedZ && points.any { it.z != null }))
-    val heightLabels = remember(points, showZ) {
-        if (showZ) points.map { "Z " + (it.z?.let(::xyValue) ?: "—") } else emptyList()
+    val heightLabels = remember(points, showZ, names) {
+        if (showZ || names.isNotEmpty()) points.mapIndexed { i, point ->
+            if (showZ || names.getOrNull(i) != null) "Z " + (point.z?.let(::xyValue) ?: "—") else null
+        } else emptyList()
     }
-    val visible = preview?.takeIf { points.size == 1 }?.let { points + it } ?: points
+    val visible = preview ?: points
     val valid = points.size >= if (areaMode) 3 else 2
     // Camera motion only moves the labels. Recalculate values when the model points change.
     val labels = remember(visible, scale, format, mode) {
@@ -227,6 +237,7 @@ internal fun MeasurementOverlay(
     Box(Modifier.fillMaxSize().drawingKeyboard {
         if (placing || saving || points.isEmpty()) false else {
             points = points.dropLast(1)
+            names = names.take(points.size)
             completed = false
             snapped = null
             true
@@ -254,7 +265,8 @@ internal fun MeasurementOverlay(
                     val handleRadius = with(handleDensity) {
                         when (down.type) {
                             PointerType.Mouse -> 12.dp
-                            else -> Measurement.HANDLE_RADIUS_DP.dp
+                            PointerType.Touch -> Measurement.FINGER_RADIUS_DP.dp
+                            else -> 24.dp
                         }.toPx()
                     }
                     snapped = null
@@ -264,22 +276,15 @@ internal fun MeasurementOverlay(
                     var multi = false
                     var moved = false
                     val index =
-                        if (wasCompleted || placing) -1
+                        if (placing) -1
                         else if (coordinates) coordinateHandle(
                             points, transform, down.position.x, down.position.y, handleDensity.density,
-                            down.type == PointerType.Mouse
+                            down.type == PointerType.Mouse, down.type == PointerType.Touch
                         )
-                        else
-                            points.indices
-                                .minByOrNull { i ->
-                                    val screen = transform.screen(points[i])
-                                    hypot(screen.x - down.position.x, screen.y - down.position.y)
-                                }
-                                ?.takeIf { i ->
-                                    val screen = transform.screen(points[i])
-                                    hypot(screen.x - down.position.x, screen.y - down.position.y) <=
-                                        handleRadius
-                                } ?: -1
+                        else Measurement.handle(points, transform, down.position.x, down.position.y, handleRadius)
+                    val moveThreshold = if (index >= 0 && !coordinates)
+                        minOf(viewConfiguration.touchSlop, with(handleDensity) { 3.dp.toPx() })
+                    else viewConfiguration.touchSlop
                     // Keep the original finger-to-handle offset, so nearby grabs do not jump.
                     val grabOffset =
                         if (index >= 0)
@@ -290,12 +295,26 @@ internal fun MeasurementOverlay(
                     movingIndex = index
                     val coordinatePick = coordinates && !placing
                     val second = !coordinates && !areaMode && !wasCompleted && original.size == 1 && index < 0
-                    preview = if (second) pick(down.position) else null
-                    var aiming = false
-                    if (coordinatePick) {
-                        if (index >= 0) magnify(original[index])
-                        else if (original.size < 255) pick(down.position)
+                    // A feature can start a one-gesture distance. Projected hits on
+                    // arbitrary line interiors must leave ordinary panning available.
+                    val startHit = if (!coordinates && !areaMode && index < 0 && !second) {
+                        view.snapIndex?.pick(transform.model(down.position.x, down.position.y),
+                            transform.modelLength(snapRadius.toDouble()), null, snapOptions, null)
+                            ?.takeIf { it.kind in 0..4 || it.kind == 6 || it.kind == 7 || it.kind == 11 }
+                    } else null
+                    if (startHit != null) {
+                        snapped = startHit
+                        magnify(startHit.point)
                     }
+                    preview = when {
+                        second -> original + pick(down.position)
+                        startHit != null -> listOf(startHit.point)
+                        else -> null
+                    }
+                    var aiming = false
+                    // Activate on contact, before crossing the drag threshold.
+                    if (index >= 0) magnify(original[index])
+                    else if (coordinatePick && original.size < 255) pick(down.position)
                     do {
                         val event = awaitPointerEvent()
                         if (cancellation.cancelled) {
@@ -311,6 +330,7 @@ internal fun MeasurementOverlay(
                                 completed = wasCompleted
                                 preview = null
                                 multi = true
+                                movingIndex = -1
                                 activePoint = null
                                 lensFrame = null
                                 snapped = null
@@ -333,7 +353,7 @@ internal fun MeasurementOverlay(
                         } else if (change != null) {
                             val travel = change.position - down.position
                             val justMoved =
-                                !moved && travel.getDistance() > viewConfiguration.touchSlop
+                                !moved && travel.getDistance() > moveThreshold
                             if (justMoved) {
                                 moved = true
                                 if (coordinatePick && index < 0) {
@@ -347,18 +367,22 @@ internal fun MeasurementOverlay(
                                     }
                                 }
                             }
-                            if (second) {
-                                val tip = pick(change.position)
-                                if (change.pressed) preview = tip
+                            if (second || (startHit != null && moved)) {
+                                val start = startHit?.point ?: original.first()
+                                val tip = pick(change.position, start)
+                                val line = if (tip == start) listOf(start) else listOf(start, tip)
+                                if (change.pressed) preview = line
                                 else {
-                                    points = original + tip
+                                    points = line
+                                    completed = false
                                     preview = null
                                 }
                             } else if (moved) {
                                 if (index >= 0) {
                                     val p = pick(change.position + grabOffset)
-                                    points =
-                                        points.mapIndexed { i, old -> if (i == index) p else old }
+                                    val adjusted = original.mapIndexed { i, old -> if (i == index) p else old }
+                                    // Do not serialize intermediate finger positions to the draft journal.
+                                    if (change.pressed) preview = adjusted else points = adjusted
                                 } else if (aiming) {
                                     val p = pick(change.position)
                                     if (!change.pressed) points = original + p
@@ -375,15 +399,17 @@ internal fun MeasurementOverlay(
                                     )
                                 }
                             } else if (
-                                !change.pressed &&
+                                index < 0 && !change.pressed &&
                                     change.previousPressed &&
                                     (coordinatePick || change.uptimeMillis - down.uptimeMillis <
                                         viewConfiguration.longPressTimeoutMillis)
                             ) {
-                                // A tap on a coordinate handle must not append a duplicate row.
+                                // A handle tap must neither clear a distance nor add an area vertex.
                                 movingIndex = -1
                                 if (placing) Unit else if (coordinates) {
-                                    if (index < 0 && points.size < 255) points = points + pick(change.position)
+                                    if (points.size < 255) points = points + pick(change.position)
+                                } else if (startHit != null && original.isEmpty()) {
+                                    points = listOf(startHit.point)
                                 } else if (wasCompleted || (!areaMode && points.size == 2)) {
                                     points = emptyList()
                                     snapped = null
@@ -433,23 +459,7 @@ internal fun MeasurementOverlay(
             if (!coordinates && !areaMode && screens.size == 2) {
                 val a = screens[0]
                 val b = screens[1]
-                var angle = Math.toDegrees(kotlin.math.atan2(b.y - a.y, b.x - a.x)).toFloat()
-                if (angle > 90f) angle -= 180f else if (angle < -90f) angle += 180f
-                val label = labels.first
-                val canvas = drawContext.canvas.nativeCanvas
-                canvas.save()
-                canvas.rotate(angle, ((a.x + b.x) / 2).toFloat(), ((a.y + b.y) / 2).toFloat())
-                labelPaint.textSize = 14.sp.toPx()
-                val x = ((a.x + b.x) / 2).toFloat()
-                val y = ((a.y + b.y) / 2).toFloat() - 9.dp.toPx()
-                labelPaint.style = android.graphics.Paint.Style.STROKE
-                labelPaint.strokeWidth = 4.dp.toPx()
-                labelPaint.color = labelBackground.toArgb()
-                canvas.drawText(label, x, y, labelPaint)
-                labelPaint.style = android.graphics.Paint.Style.FILL
-                labelPaint.color = accent.toArgb()
-                canvas.drawText(label, x, y, labelPaint)
-                canvas.restore()
+                drawLineLength(a, b, labels.first, labelPaint, labelBackground, accent)
             }
             if (areaMode && screens.size >= 3) {
                 // Polygon centroid relative to the first vertex avoids cancellation at large
@@ -497,19 +507,46 @@ internal fun MeasurementOverlay(
                     drawCircle(coordinateInk(index), 14.dp.toPx(), badge)
                     drawContext.canvas.nativeCanvas.drawText((index+1).toString(), badge.x, badge.y+4.dp.toPx(), labelPaint)
                     heightLabels.getOrNull(index)?.let { label ->
-                        val half = labelPaint.measureText(label) / 2
-                        val side = if (badge.x + 18.dp.toPx() + half * 2 < size.width) 1 else -1
-                        val x = badge.x + side * (18.dp.toPx() + half)
-                        val y = badge.y - (labelPaint.ascent() + labelPaint.descent()) / 2
-                        val canvas = drawContext.canvas.nativeCanvas
-                        labelPaint.style = android.graphics.Paint.Style.STROKE
-                        labelPaint.strokeWidth = 4.dp.toPx()
-                        labelPaint.color = labelBackground.toArgb()
-                        canvas.drawText(label, x, y, labelPaint)
-                        labelPaint.style = android.graphics.Paint.Style.FILL
-                        labelPaint.color = coordinateInk(index).toArgb()
-                        canvas.drawText(label, x, y, labelPaint)
+                        val name = names.getOrNull(index)
+                        if (name != null) {
+                            val title = name.ifEmpty { "#${index + 1}" }
+                            val canvas = drawContext.canvas.nativeCanvas
+                            val pad = 5.dp.toPx()
+                            val step = labelPaint.descent() - labelPaint.ascent() + 2.dp.toPx()
+                            val halfWidth = (maxOf(labelPaint.measureText(title), labelPaint.measureText(label)) / 2 + pad)
+                                .coerceAtMost(size.width / 2)
+                            val x = at.x.coerceIn(halfWidth, size.width - halfWidth)
+                            val top = at.y + 12.dp.toPx()
+                            val bottom = top + 2 * step + pad
+                            if (bottom >= 0f && top < size.height && at.x in 0f..size.width) {
+                                labelPaint.color = 0xe6202833.toInt()
+                                canvas.drawRoundRect(x - halfWidth, top, x + halfWidth, bottom, pad, pad, labelPaint)
+                                labelPaint.color = android.graphics.Color.WHITE
+                                val baseline = top + pad / 2 - labelPaint.ascent()
+                                canvas.drawText(title, x, baseline, labelPaint)
+                                canvas.drawText(label, x, baseline + step, labelPaint)
+                            }
+                        } else {
+                            val half = labelPaint.measureText(label) / 2
+                            val side = if (badge.x + 18.dp.toPx() + half * 2 < size.width) 1 else -1
+                            val x = badge.x + side * (18.dp.toPx() + half)
+                            val y = badge.y - (labelPaint.ascent() + labelPaint.descent()) / 2
+                            val canvas = drawContext.canvas.nativeCanvas
+                            labelPaint.style = android.graphics.Paint.Style.STROKE
+                            labelPaint.strokeWidth = 4.dp.toPx()
+                            labelPaint.color = labelBackground.toArgb()
+                            canvas.drawText(label, x, y, labelPaint)
+                            labelPaint.style = android.graphics.Paint.Style.FILL
+                            labelPaint.color = coordinateInk(index).toArgb()
+                            canvas.drawText(label, x, y, labelPaint)
+                        }
                     }
+                }
+                if (!coordinates && index == movingIndex) {
+                    val radius = Measurement.FINGER_RADIUS_DP.dp.toPx()
+                    drawCircle(accent.copy(alpha = .16f), radius, at)
+                    drawCircle(Color.White.copy(alpha = .82f), radius, at, style = Stroke(3.dp.toPx()))
+                    drawCircle(accent, radius, at, style = Stroke(1.5.dp.toPx()))
                 }
                 drawCircle(if(coordinates) coordinateInk(index) else accent, 8.dp.toPx(), at)
                 drawCircle(androidx.compose.ui.graphics.Color.White, 3.dp.toPx(), at)
@@ -536,22 +573,31 @@ internal fun MeasurementOverlay(
                         androidx.compose.ui.geometry.Size(r * 2, r * 2),
                         style = Stroke(1.5.dp.toPx()),
                     )
+                snapCross(at)
             }
         }
         if (coordinates) key(table?.handle) { CoordinatePanel(binding, modelFrame, points, view, placing, saving, showZ,
             placement, { placement = it }, { center(it.center, it) }, table, catalog, { selected ->
                 selectTable(selected)
                 if (selected != null) center(selected.center, selected)
-            }, { center(it) }, { points = emptyList(); placement = null; importedHeights[tableKey] = false },
-            { points = points.filterIndexed { i, _ -> i != it }; snapped = null },
+            }, { center(it) }, { points = emptyList(); names = emptyList(); placement = null; importedHeights[tableKey] = false },
+            { removed ->
+                points = points.filterIndexed { i, _ -> i != removed }
+                names = names.filterIndexed { i, _ -> i != removed }
+                snapped = null
+            },
             { active ->
                 travelJob?.cancel()
                 placing = active
-            }, { from, to -> points = points.moveCoordinate(from, to) },
+            }, { from, to ->
+                if (names.isNotEmpty()) names = List(points.size) { names.getOrNull(it) }.moveCoordinate(from, to)
+                points = points.moveCoordinate(from, to)
+            },
             { snapSettings = true }, onClose, saveTable) { incoming ->
                 if (!saving && points.size + incoming.size <= 255) {
-                    if (incoming.any { it.z != null }) importedHeights[tableKey] = true
-                    points = points + incoming
+                    if (incoming.any { it.point.z != null }) importedHeights[tableKey] = true
+                    names = List(points.size) { names.getOrNull(it) } + incoming.map { it.sourceNo.orEmpty() }
+                    points = points + incoming.map { it.point }
                     snapped = null
                 }
             }
@@ -593,4 +639,27 @@ internal fun MeasurementOverlay(
             canAnnotate = binding != null && !saving,
         )
     }
+}
+
+
+internal fun DrawScope.drawLineLength(
+    a: MeasurePoint, b: MeasurePoint, label: String, labelPaint: android.graphics.Paint,
+    labelBackground: Color, accent: Color,
+) {
+    var angle = Math.toDegrees(kotlin.math.atan2(b.y - a.y, b.x - a.x)).toFloat()
+    if (angle > 90f) angle -= 180f else if (angle < -90f) angle += 180f
+    val canvas = drawContext.canvas.nativeCanvas
+    canvas.save()
+    canvas.rotate(angle, ((a.x + b.x) / 2).toFloat(), ((a.y + b.y) / 2).toFloat())
+    labelPaint.textSize = 14.sp.toPx()
+    val x = ((a.x + b.x) / 2).toFloat()
+    val y = ((a.y + b.y) / 2).toFloat() - 9.dp.toPx()
+    labelPaint.style = android.graphics.Paint.Style.STROKE
+    labelPaint.strokeWidth = 4.dp.toPx()
+    labelPaint.color = labelBackground.toArgb()
+    canvas.drawText(label, x, y, labelPaint)
+    labelPaint.style = android.graphics.Paint.Style.FILL
+    labelPaint.color = accent.toArgb()
+    canvas.drawText(label, x, y, labelPaint)
+    canvas.restore()
 }

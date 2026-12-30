@@ -30,14 +30,29 @@ internal data class TablePlacement(val origin: MeasurePoint?, val height: Double
     }
 }
 
+// Keep labels out of geometry and DWG payloads. Null denotes a manual pick,
+// while an empty string denotes an imported row with no supplied point name.
+internal fun JSONObject.putPointNames(names: List<String?>): JSONObject = apply {
+    if (names.any { it != null }) put("pointNames", JSONArray(names))
+}
+
+internal fun JSONObject?.pointNames(count: Int): List<String?> {
+    val names = this?.optJSONArray("pointNames") ?: return emptyList()
+    if (names.length() > count || count > 255) return emptyList()
+    return List(names.length()) { i ->
+        (names.opt(i) as? String)?.takeIf { it.length <= 80 && it.none(Char::isISOControl) }
+    }
+}
+
 internal fun tableDraftKey(handle: Long) = "table-$handle"
 
 internal fun CoordinateTable.storeRows(state: JSONObject, points: List<MeasurePoint>, imported: Boolean,
     placement: TablePlacement? = null,
+    names: List<String?> = emptyList(),
 ) {
     require(handle > 0 && points.size <= 255)
     val key = tableDraftKey(handle)
-    if (points == rows && placement == null) {
+    if (points == rows && placement == null && names.none { it != null }) {
         state.remove(key)
         return
     }
@@ -46,7 +61,7 @@ internal fun CoordinateTable.storeRows(state: JSONObject, points: List<MeasurePo
     rows.forEachIndexed { index, row -> indices[row] = index }
     val order = JSONArray()
     points.forEach { order.put(indices[it] ?: -1) }
-    state.put(key, JSONObject().put("points", DraftSession.points(points))
+    state.put(key, JSONObject().putPointNames(names).put("points", DraftSession.points(points))
         .put("placement", placement?.encode()).put("order", order).put("importedZ", imported && points.any { it.z != null }))
 }
 

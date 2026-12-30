@@ -60,7 +60,7 @@ internal fun SupportEntry(dock: Modifier? = null) {
     }
     if (open) AlertDialog(
         onDismissRequest = { open = false },
-        title = { Text(support) },
+        title = { SettingsDialogTitle(support, { open = false }) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 SelectionContainer { Text("info@opencadcloud.com") }
@@ -70,6 +70,6 @@ internal fun SupportEntry(dock: Modifier? = null) {
                 DeleteAccountEntry()
             }
         },
-        confirmButton = { TextButton(onClick = { open = false }) { Text(ui("Kapat")) } },
+        confirmButton = {},
     )
 }

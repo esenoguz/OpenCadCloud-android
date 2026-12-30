@@ -8,7 +8,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -20,7 +19,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun CoordinateImportButton(
-    frame: List<Double>, existing: Int, enabled: Boolean, append: (List<MeasurePoint>) -> Unit,
+    frame: List<Double>, existing: Int, enabled: Boolean, append: (List<CoordinateImport.Row>) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -67,7 +66,7 @@ internal fun CoordinateImportButton(
         },
     ) {
         if (reading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-        else Box(Modifier.size(18.dp).rotate(180f)) { Glyph("download") }
+        else Box(Modifier.size(18.dp)) { Glyph("download") }
     }
     if (previews.isEmpty()) return
     var selection by remember(previews) { mutableIntStateOf(if (previews.size == 1) 0 else -1) }
@@ -108,7 +107,7 @@ internal fun CoordinateImportButton(
             TextButton(enabled = enabled && current != null, onClick = {
                 if (current != null) {
                     dismiss()
-                    append(current.rows.map { it.point })
+                    append(current.rows)
                 }
             }) { Text(ui("Taslağa ekle")) }
         },

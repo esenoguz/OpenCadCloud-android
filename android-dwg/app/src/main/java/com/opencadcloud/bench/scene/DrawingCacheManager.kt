@@ -6,7 +6,7 @@ import java.io.File
 /** The cache version covers the on-disk scene, point and curve layouts. */
 internal class DrawingCacheManager(private val context: Context) {
     private val noBackupFilesDir = context.noBackupFilesDir
-    private val version = "dwg-v149-import"
+    private val version = "dwg-v150-import"
 
     // Run on the serial drawing worker, after scene publication and before the next open.
     // Unlinking generated files leaves the displayed scene's read-only mappings intact.

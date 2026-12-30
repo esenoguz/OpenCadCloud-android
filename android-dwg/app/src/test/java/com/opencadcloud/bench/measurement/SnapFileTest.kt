@@ -19,6 +19,30 @@ class SnapFileTest {
         return SnapIndex.read(file)
     }
 
+    @Test fun denseCellRefinementPreservesHitsAndAmbiguousHeights() {
+        val data = ByteBuffer.allocate(28 * 8200).order(ByteOrder.LITTLE_ENDIAN)
+        fun add(x: Double, y: Double, z: Double) {
+            data.putDouble(x).putDouble(y).putInt(0).putDouble(z)
+        }
+        // A distant point collapses every local feature into a single outer cell.
+        add(1e8, 1e8, 0.0)
+        repeat(8192) { i -> add(i % 128 + 1e-9, (i / 128).toDouble(), i.toDouble()) }
+        add(1e-9, 0.0, -1.0)
+        data.flip()
+        val index = SnapIndex(data, 28)
+        val queries = listOf(MeasurePoint(1e-9, 0.0), MeasurePoint(.5 + 1e-9, 30.0),
+            MeasurePoint(1e8, 1e8), MeasurePoint(72.25, 63.0), MeasurePoint(80.0, 10.2))
+        val before = queries.map { index.nearest(it, .6) }
+        assertNotNull(before.first())
+        assertNull(before.first()!!.z)
+        index.refineDenseCells()
+        assertEquals(before, queries.map { index.nearest(it, .6) })
+        assertNull(index.nearest(MeasurePoint(5.4, 4.4), .2))
+        assertEquals(320.0, index.crossing(MeasurePoint(64.0, 2.0), .1, listOf(
+            doubleArrayOf(63.0, 2.0, 65.0, 2.0, 0.0),
+            doubleArrayOf(64.0, 1.0, 64.0, 3.0, 0.0)), SnapOptions())!!.z!!, 1e-8)
+    }
+
     @Test fun sharedCoordinateBitsAreExact() {
         val n = 97
         val raw = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN)

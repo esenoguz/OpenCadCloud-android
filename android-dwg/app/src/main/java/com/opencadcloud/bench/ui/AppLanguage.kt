@@ -99,7 +99,7 @@ internal fun uiMessage(source: String) = AppLanguage.message(source)
 internal fun LanguagePreference() {
     val context = androidx.compose.ui.platform.LocalContext.current
     var open by remember { mutableStateOf(false) }
-    val label = AppLanguage.choices.find { it.code == AppLanguage.selected }?.name ?: ui("Telefon dili")
+    val label = AppLanguage.choices.find { it.code == AppLanguage.selected }?.name ?: ui("Cihaz dili")
     Entry(ui("Dil"), label, "settings") { open = true }
     if (!open) return
     val height = LocalWindowInfo.current.containerSize.height
@@ -107,10 +107,11 @@ internal fun LanguagePreference() {
         if (height > 0) height.toDp() else 480.dp
     }
     AlertDialog(
-        onDismissRequest = { open = false }, title = { Text(ui("Dil")) },
+        onDismissRequest = { open = false },
+        title = { SettingsDialogTitle(ui("Dil"), { open = false }) },
         text = {
             Column(Modifier.fillMaxWidth()) {
-                LanguageChoice(ui("Telefon dili"), AppLanguage.selected.isEmpty()) {
+                LanguageChoice(ui("Cihaz dili"), AppLanguage.selected.isEmpty()) {
                     AppLanguage.select(context, ""); open = false
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -124,7 +125,7 @@ internal fun LanguagePreference() {
                     }
                 }
             }
-        }, confirmButton = { TextButton(onClick = { open = false }) { Text(ui("Kapat")) } },
+        }, confirmButton = {},
     )
 }
 

@@ -57,7 +57,7 @@ internal object CoordinateImport {
         val fields = rows.first()
         val names = fields.map {
             when (val key = it.uppercase(Locale.ROOT)) {
-                "NO", "ID", "NOKTA", "NOKTA NO" -> "No"
+                "NO", "ID", "NOKTA", "NOKTA NO", "NAME", "POINT NAME", "AD", "ADI", "NOKTA ADI", "NOKTA İSMİ" -> "No"
                 "KOT" -> "Z"
                 else -> key
             }

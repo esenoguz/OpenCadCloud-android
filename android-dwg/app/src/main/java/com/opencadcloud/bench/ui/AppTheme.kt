@@ -3,6 +3,8 @@ package com.opencadcloud.bench
 import androidx.compose.material3.*
 import androidx.compose.ui.graphics.Color
 
+internal const val DARK_BACKGROUND_ARGB = 0xff2a343e.toInt()
+
 internal fun appColors(light: Boolean): ColorScheme =
     if (light)
         lightColorScheme(
@@ -35,6 +37,6 @@ internal fun appColors(light: Boolean): ColorScheme =
             surfaceVariant = Color(0xff203147),
             onSurfaceVariant = Color(0xffa2aebf),
             outline = Color(0xff344456),
-            background = Color(0xff101720),
+            background = Color(DARK_BACKGROUND_ARGB),
             onBackground = Color(0xffe9f0f8),
         )

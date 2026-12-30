@@ -30,6 +30,7 @@ object MeasurementUnits {
         private val display: Display,
         precision: Int,
         locale: Locale,
+        private val showUnits: Boolean = true,
     ) {
         private val suffix = if (meters(display.code) == null) "" else " " + Measurement.unit(display.code)
         private val numbers = NumberFormat.getNumberInstance(locale).apply {
@@ -39,7 +40,7 @@ object MeasurementUnits {
         }
 
         private fun format(value: Double?, unit: String): String =
-            if (value == null || !value.isFinite()) "—" else numbers.format(value) + unit
+            if (value == null || !value.isFinite()) "—" else numbers.format(value) + if (showUnits) unit else ""
 
         fun length(value: Double?) = format(value?.let(display::length), suffix)
         fun distance(value: Double) =

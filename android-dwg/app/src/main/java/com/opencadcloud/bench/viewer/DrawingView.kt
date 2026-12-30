@@ -89,7 +89,7 @@ class DrawingView(
     val renderSurface: SurfaceView
         get() = vk
 
-    internal fun clearColor() = if (light) 0xfff3f6fa.toInt() else 0xff101720.toInt()
+    internal fun clearColor() = if (light) 0xfff3f6fa.toInt() else DARK_BACKGROUND_ARGB
 
     init {
         setBackgroundColor(clearColor())

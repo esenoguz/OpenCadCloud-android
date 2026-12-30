@@ -108,7 +108,7 @@ internal data class CoordinateTable(
     }
 }
 
-internal fun List<MeasurePoint>.moveCoordinate(from: Int, to: Int): List<MeasurePoint> {
+internal fun <T> List<T>.moveCoordinate(from: Int, to: Int): List<T> {
     if (from !in indices || to !in indices || from == to) return this
     return toMutableList().apply { add(to, removeAt(from)) }
 }
@@ -139,7 +139,7 @@ internal fun BoxScope.CoordinatePanel(
     remove: (Int) -> Unit, place: (Boolean) -> Unit,
     move: (Int, Int) -> Unit,
     snap: () -> Unit, close: () -> Unit, save: (CoordinateTable, (String?) -> Unit) -> Unit,
-    append: (List<MeasurePoint>) -> Unit,
+    append: (List<CoordinateImport.Row>) -> Unit,
 ) {
     var listing by remember { mutableStateOf<List<CoordinateTable>?>(null) }
     var confirm by remember { mutableStateOf(false) }
@@ -526,7 +526,7 @@ internal fun BoxScope.CoordinatePanel(
 // Hit-test both the numbered badge and its tip in screen units, independent of zoom.
 internal fun coordinateHandle(
     points: List<MeasurePoint>, camera: DrawingTransform, x: Float, y: Float,
-    density: Float, mouse: Boolean,
+    density: Float, mouse: Boolean, finger: Boolean = !mouse,
 ): Int {
     var best = -1
     var nearest = Double.POSITIVE_INFINITY
@@ -536,7 +536,7 @@ internal fun coordinateHandle(
         val dy = (y - p.y) / density
         val tip = kotlin.math.hypot(dx, dy)
         val badge = kotlin.math.hypot(dx, dy + 20)
-        if (tip <= (if (mouse) 10 else 28) || badge <= (if (mouse) 14 else 20)) {
+        if (tip <= (if (mouse) 10 else if (finger) 36 else 28) || badge <= (if (mouse) 14 else 20)) {
             val distance = minOf(tip, badge + 2)
             if (distance < nearest) {
                 best = i

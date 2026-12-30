@@ -27,6 +27,15 @@ class CoordinateImportTest {
         assertEquals(MeasurePoint(.25, .5, 0.0), rows("x,y,z\n102.5,205,0").single().point)
     }
 
+    @Test fun namesFollowDuplicateRowsAcrossReorderAndDraftRecovery() {
+        val imported = rows("Nokta Adı;X;Y;Z\nA-17;102.5;205;0\nB-07;102.5;205;")
+        val names = listOf<String?>(null) + imported.map { it.sourceNo }
+        val saved = org.json.JSONObject().putPointNames(names.moveCoordinate(2, 0))
+        assertEquals(listOf("B-07", null, "A-17"), org.json.JSONObject(saved.toString()).pointNames(3))
+        assertEquals(0.0, imported.first().point.z!!, 0.0)
+        assertNull(imported.last().point.z)
+    }
+
     @Test fun ambiguousUnlabeledCsvRequiresLayoutSelection() {
         val options = CoordinateImport.parse("1,102.5,205", frame, 0)
         assertEquals(2, options.size)

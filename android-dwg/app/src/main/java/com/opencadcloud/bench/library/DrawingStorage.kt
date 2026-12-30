@@ -75,7 +75,7 @@ internal fun DrawingStorageEntry(idle: Boolean, clearSceneCache: suspend () -> U
     }
     AlertDialog(
         onDismissRequest = { open = false },
-        title = { Text(ui("Depolama yönetimi")) },
+        title = { SettingsDialogTitle(ui("Depolama yönetimi"), { open = false }) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (report == null || clearing) LinearProgressIndicator()
@@ -103,6 +103,6 @@ internal fun DrawingStorageEntry(idle: Boolean, clearSceneCache: suspend () -> U
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { open = false }) { Text(ui("Kapat")) } },
+        confirmButton = {},
     )
 }

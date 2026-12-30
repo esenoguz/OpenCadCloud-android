@@ -3,7 +3,10 @@ package com.opencadcloud.bench
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -11,6 +14,7 @@ import androidx.compose.ui.unit.sp
 
 @Composable
 internal fun DrawingSettings(
+    theme: DrawingTheme,
     recentCount: Int,
     idle: Boolean,
     clearSceneCache: suspend () -> Unit,
@@ -45,7 +49,7 @@ internal fun DrawingSettings(
     var instantMarkup by remember {
         mutableStateOf(markupOptions.getBoolean("automatic-save", false))
     }
-    Entry(ui("Uygulama görünümü"), ui("Koyu") + " / " + ui("Açık"), "palette") {
+    Entry(ui("Uygulama görünümü"), theme.label(), "palette") {
         onBackground()
     }
     Entry(
@@ -99,4 +103,17 @@ internal fun DrawingSettings(
     }
     SupportEntry()
     DeleteAccountEntry()
+}
+
+@Composable
+internal fun SettingsDialogTitle(label: String, onClose: () -> Unit) {
+    val close = ui("Kapat")
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+        Text(label, Modifier.fillMaxWidth().absolutePadding(right = 52.dp))
+        IconButton(
+            onClick = onClose,
+            modifier = Modifier.align(AbsoluteAlignment.CenterRight)
+                .semantics { contentDescription = close },
+        ) { Glyph("close") }
+    }
 }

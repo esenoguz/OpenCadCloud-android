@@ -46,47 +46,34 @@ internal fun RecordDetails(
         scope.launch {
             busy = true
             try {
-                val file =
-                    withContext(Dispatchers.IO) {
-                        val directory =
-                            java.io
-                                .File(
-                                    context.cacheDir,
-                                    "shared-drawings/${java.util.UUID.randomUUID()}",
+                openSharedAttachment(
+                    context.cacheDir,
+                    attachment.optString("name", "attachment"),
+                    download = { file ->
+                        activeClient.downloadAttachment(record.project, attachment.getString("id"), file)
+                    },
+                ) { file ->
+                    val uri =
+                        androidx.core.content.FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.files",
+                            file,
+                        )
+                    context.startActivity(
+                        android.content.Intent.createChooser(
+                            android.content
+                                .Intent(android.content.Intent.ACTION_VIEW)
+                                .setDataAndType(
+                                    uri,
+                                    attachment.optString("mime", "application/octet-stream"),
                                 )
-                                .apply { mkdirs() }
-                        val name =
-                            attachment
-                                .optString("name", "attachment")
-                                .substringAfterLast('/')
-                                .substringAfterLast('\\')
-                                .ifBlank { "attachment" }
-                        java.io.File(directory, name).also {
-                            activeClient.downloadAttachment(
-                                record.project,
-                                attachment.getString("id"),
-                                it,
-                            )
-                        }
-                    }
-                val uri =
-                    androidx.core.content.FileProvider.getUriForFile(
-                        context,
-                        "${context.packageName}.files",
-                        file,
+                                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                            ui("Aç"),
+                        )
                     )
-                context.startActivity(
-                    android.content.Intent.createChooser(
-                        android.content
-                            .Intent(android.content.Intent.ACTION_VIEW)
-                            .setDataAndType(
-                                uri,
-                                attachment.optString("mime", "application/octet-stream"),
-                            )
-                            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION),
-                        ui("Aç"),
-                    )
-                )
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 error = e.message.orEmpty()
             } finally {
