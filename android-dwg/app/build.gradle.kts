@@ -27,8 +27,8 @@ android {
   manifestPlaceholders["appLabel"] = "OpenCadCloud DWG Viewer"
   minSdk = 26
   targetSdk = 36
-  versionCode = if (production) 10102 else 2
-  versionName = "1.1.2"
+  versionCode = if (production) 10105 else 2
+  versionName = "1.1.5"
   val readerBench = !production && providers.gradleProperty("readerBench").orNull == "true"
   buildConfigField("boolean", "READER_BENCH", readerBench.toString())
   buildConfigField("boolean", "RAM_FIRST", providers.gradleProperty("ramFirst").orElse("true").get())
@@ -60,7 +60,9 @@ android {
  buildTypes {
   getByName("release") {
    isDebuggable = providers.gradleProperty("profileReader").orNull == "true"
-   isMinifyEnabled = false
+   isMinifyEnabled = true
+   isShrinkResources = true
+   proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
    if (production) ndk.debugSymbolLevel = "SYMBOL_TABLE"
    // Optional release-mode benchmark, signed only with the isolated lab key.
    if (providers.gradleProperty("labRelease").orNull == "true") {

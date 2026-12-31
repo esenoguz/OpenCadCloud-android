@@ -135,7 +135,7 @@ internal class DrawingOpenCoordinator(
     }
 
     data class Staged(val hash: String, val key: String, val bytes: Long, val fallbackFile: File?,
-                      val tryExternalReader: Boolean)
+                      val tryExternalReader: Boolean, val signature: String)
 
     fun describe(uri: Uri, sourceName: String?, ramRetry: Boolean): Source {
         val localFile = if (uri.scheme == "file") File(uri.path!!) else null
@@ -312,7 +312,7 @@ internal class DrawingOpenCoordinator(
         }
         val key = hash.digest().digestHex()
         val tryExternal = tryExternalReader(signature, size, header)
-        return Staged(originalHash, key, size, usedFallback.takeUnless { saved?.retainedOutput == true }, tryExternal)
+        return Staged(originalHash, key, size, usedFallback.takeUnless { saved?.retainedOutput == true }, tryExternal, signature)
     }
 
     fun rememberSource(

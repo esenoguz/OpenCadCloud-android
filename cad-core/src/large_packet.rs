@@ -31,7 +31,7 @@ fn color(c: Color) -> u32 {
 fn scalars(out: &mut Vec<u8>, values: &[f64]) -> Result<(), String> {
     for value in values {
         if !value.is_finite() {
-            return Err("Nonfinite large scene geometry".into());
+            return Err(NONFINITE.into());
         }
         out.extend_from_slice(&value.to_le_bytes());
     }
@@ -44,7 +44,7 @@ fn point(out: &mut Vec<u8>, p: Vector3) -> Result<(), String> {
 
 fn normal(out: &mut Vec<u8>, v: Vector3) -> Result<(), String> {
     if v.x == 0. && v.y == 0. && v.z == 0. {
-        return Err("Invalid zero normal".into());
+        return Err(ZERO_NORMAL.into());
     }
     point(out, v)
 }
@@ -54,7 +54,53 @@ fn offset(drawing: &Drawing, handle: u64) -> Result<usize, String> {
         .ok_or_else(|| format!("Missing large scene handle {handle:x}"))
 }
 
-const RECORD_ROOM: usize = 14 + 88 + 20 + 8; // MINSERT including the label span
+const HEADER_BYTES: usize = 14;
+const RECORD_ROOM: usize = HEADER_BYTES + 88 + 20 + 8; // MINSERT including the label span
+
+const NONFINITE: &str = "Nonfinite large scene geometry";
+const ZERO_NORMAL: &str = "Invalid zero normal";
+const INVALID_GEOMETRY: u8 = 46;
+
+// A bulge belongs to the segment starting at this vertex. Only discard an
+// undefined value when there is no segment or its endpoints coincide exactly.
+fn display_bulge(points: &[entities::LwPolylineVertex], i: usize, closed: bool, repairs: &mut u32) -> f64 {
+    let p = &points[i];
+    if p.bulge.is_finite() { return p.bulge; }
+    let next = points.get(i + 1).or_else(|| closed.then(|| &points[0]));
+    if next.is_some_and(|q| p.x != q.x || p.y != q.y) { return p.bulge; }
+    *repairs += 1;
+    0.0
+}
+
+// The directory and common header must already be verified. Each entity has
+// its own bounded cursor. Never recover a budget, index or writer failure.
+#[cold]
+fn invalid_geometry(out: &mut Vec<u8>, start: usize, code: i16, handle: u64, reason: u8) -> u8 {
+    out.truncate(start + HEADER_BYTES);
+    out.extend_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&handle.to_le_bytes());
+    out.push(reason);
+    INVALID_GEOMETRY
+}
+
+fn finish_geometry(
+    result: Result<u8, String>, record_valid: bool, display: bool,
+    out: &mut Vec<u8>, start: usize, code: i16, handle: u64,
+) -> Result<u8, String> {
+    match result {
+        Ok(kind) if record_valid => Ok(kind),
+        Err(e) if !display || !matches!(e.as_str(), NONFINITE | ZERO_NORMAL) => Err(e),
+        problem if display => {
+            let reason = match problem.err().as_deref() {
+                Some(NONFINITE) => 1,
+                Some(ZERO_NORMAL) => 2,
+                _ => 3,
+            };
+            Ok(invalid_geometry(out, start, code, handle, reason))
+        }
+        _ => Err(format!("Invalid geometry {handle:x} type {code}")),
+    }
+}
 
 fn entity_header(
     drawing: &Drawing, layers: &HashSet<u64>, last_layer: &mut Option<u64>,
@@ -133,10 +179,10 @@ pub(crate) fn encode_checked(drawing: &Drawing, required: &[u64]) -> Result<Vec<
 }
 
 pub(crate) fn encode_scene(drawing: &Drawing) -> Result<Vec<u8>, String> {
-    encode_mode(drawing, &[], drawing.records >= 65536)
+    encode_mode(drawing, &[], true)
 }
 
-fn encode_mode(drawing: &Drawing, required: &[u64], parallel: bool) -> Result<Vec<u8>, String> {
+fn encode_mode(drawing: &Drawing, required: &[u64], display: bool) -> Result<Vec<u8>, String> {
     let reader = &drawing.objects;
     let version = reader.version();
     // Planar LINE records use 46 bytes. Allow for a mix of curves and
@@ -188,16 +234,17 @@ fn encode_mode(drawing: &Drawing, required: &[u64], parallel: bool) -> Result<Ve
     if drawing.current_layer != 0 && !layers.contains(&drawing.current_layer) {
         return Err("Unknown large scene current layer".into());
     }
-    primitives::with_pool(drawing, &layers, parallel && drawing.scene_data.is_some(), |pool| {
-        encode_blocks(drawing, required, &layers, out, pool)
+    primitives::with_pool(drawing, &layers, display && drawing.records >= 65536 && drawing.scene_data.is_some(), |pool| {
+        encode_blocks(drawing, required, &layers, out, pool, display)
     })
 }
 
 fn encode_blocks(
     drawing: &Drawing, required: &[u64], layers: &HashSet<u64>,
-    mut out: Vec<u8>, pool: &primitives::Pool,
+    mut out: Vec<u8>, pool: &primitives::Pool, display: bool,
 ) -> Result<Vec<u8>, String> {
     let mut remaining = required.len();
+    let mut repairs = 0u32;
     let mut proxy_layers = None;
     let mut preview_curves_left = 128;
     let reader = &drawing.objects;
@@ -259,588 +306,623 @@ fn encode_blocks(
                 }
                 Ok(())
             };
-            let kind = match code {
-                OBJ_LINE | OBJ_CIRCLE | OBJ_ARC | OBJ_POINT => primitive_body(drawing, code, &mut record, &mut out)?,
-                OBJ_ATTDEF => {
-                    let attr = entities::read_attribute_definition(&mut record,version,reader.dxf_version());
-                    record.check_error().map_err(|e| e.to_string())?;
-                    let Some(kind) = attributes::definition(drawing,handle,attr,&mut out,&mut text_styles)? else {
-                        // Variable definitions are templates, not additional visible strings.
-                        out.truncate(start);
-                        continue;
-                    };
-                    kind
-                }
-                tag if matches!(tag, OBJ_DIMENSION_ORDINATE | OBJ_DIMENSION_LINEAR | OBJ_DIMENSION_ALIGNED |
-                    OBJ_DIMENSION_ANG_3PT | OBJ_DIMENSION_ANG_2LN | OBJ_DIMENSION_RADIUS | OBJ_DIMENSION_DIAMETER)
-                    || Some(tag) == drawing.arc_dimension_class => {
-                    // The anonymous picture contains the author's actual arrows,
-                    // overrides and text. Its coordinates belong to this space.
-                    let dim = entities::read_common_dimension_data(&mut record,version,reader.dxf_version());
-                    let picture = dim.block_handle;
-                    if picture == id || picture == drawing.model || !drawing.blocks.get(&picture)
-                        .is_some_and(|block| !block.external && !block.members.is_empty()) {
-                        0
-                    } else {
-                        schedule(picture)?;
-                        out.extend_from_slice(&picture.to_le_bytes());
-                        20
-                    }
-                }
-                OBJ_TEXT | OBJ_MTEXT => {
-                    let mut mask_padding = None;
-                    let mut single_span = None;
-                    let label = if code == OBJ_TEXT {
-                        LargeLabel::single(entities::read_text(&mut record, version))
-                    } else {
-                        let mut t = entities::read_mtext(&mut record, version, reader.dxf_version());
-                        // A background mask uses the canvas, not the stored fallback color.
-                        if t.background_flags == 3 && t.background_transparency == 0 &&
-                            (1.0..=5.0).contains(&t.background_scale) && !t.value.is_empty() {
-                            mask_padding = Some((t.background_scale - 1.) * 0.5);
-                            t.background_flags = 0;
-                        }
-                        // Only the first column has content. Keep its own wrapping width.
-                        if t.column_count > 1 && t.column_heights.len() == t.column_count as usize &&
-                            t.column_heights[0] > 0. && t.column_heights[1..].iter().all(|&h| h == 0.) &&
-                            t.column_width > 0. && !t.column_flow_reversed && !t.value.contains("\\N") &&
-                            matches!(t.attachment_point, 1 | 4 | 7) {
-                            t.rectangle_width = t.column_width;
-                            t.column_count = 1;
-                        }
-                        if t.attachment_point == 1 && !t.value.contains(['\\', '{', '}', '\n', '\r', '\t']) &&
-                            t.extents_height > 0. && t.extents_height <= 1.6 * t.height &&
-                            t.extents_width > 0. && t.extents_width <= t.rectangle_width &&
-                            t.extents_width <= 1e12 && t.column_count == 0 {
-                            single_span = Some(t.extents_width);
-                        }
-                        LargeLabel::multi(t)
-                    };
-                    if let Some(mut label) = label {
-                        let style = match text_styles.entry(label.style) {
-                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                entry.insert(read_label_style(drawing, label.style)?)
-                            }
+            // A single solid may emit multiple records. Roll back the entire
+            // contribution, including its extra record count, on local failure.
+            let count_before = count;
+            let repairs_before = repairs;
+            let body = (|| -> Result<Option<u8>, String> {
+                let kind = match code {
+                    OBJ_LINE | OBJ_CIRCLE | OBJ_ARC | OBJ_POINT => primitive_body(drawing, code, &mut record, &mut out)?,
+                    OBJ_ATTDEF => {
+                        let attr = entities::read_attribute_definition(&mut record,version,reader.dxf_version());
+                        record.check_error().map_err(|e| e.to_string())?;
+                        let Some(kind) = attributes::definition(drawing,handle,attr,&mut out,&mut text_styles)? else {
+                            // Variable definitions are templates, not additional visible strings.
+                            out.truncate(start);
+                            return Ok(None);
                         };
-                        let editable = if code == OBJ_MTEXT && id == drawing.model &&
-                            label.value.starts_with(crate::box_note::PREFIX) {
-                            crate::large_note::at(drawing,member_index).ok().flatten()
-                        } else { None };
-                        if code == OBJ_MTEXT {
-                            // Plain, single-line titles store the actual advance separately
-                            // from the paragraph width. Fit only X, preserving height/anchor.
-                            if let Some(span) = single_span.filter(|_| style.as_ref().is_some_and(|s|
-                                s.width_factor != 1. && s.width_factor > 0. && s.width_factor.is_finite())) {
-                                label.horizontal = 5;
-                                label.span = span;
-                                label.wrap = 0.;
-                            }
-                        }
-                        let pos = out.len();
-                        if let Some(pad) = mask_padding {
-                            if pos + 12 > LIMIT { return Err(TOO_LARGE.into()); }
-                            out.extend_from_slice(&0u32.to_le_bytes());
-                            scalars(&mut out, &[pad])?;
-                        }
-                        let mut kind = label.write_record(&mut out, handle, style.as_ref())?;
-                        if mask_padding.is_some() {
-                            if kind == 14 {
-                                let size = (out.len() - pos - 4) as u32;
-                                out[pos..pos+4].copy_from_slice(&size.to_le_bytes());
-                                kind = 44;
-                            } else { out.truncate(pos); }
-                        }
-                        if let Some(note) = editable.filter(|_| kind == 14) {
-                            if order.is_none() && note.len() == 2 { pending_frame = Some(handle); }
-                            18
-                        } else { kind }
-                    } else {
-                        0
+                        kind
                     }
-                }
-                tag if matches!(tag, OBJ_RAY | OBJ_XLINE | OBJ_PROXY_ENTITY)
-                    || Some(tag) == drawing.aec_class || Some(tag) == drawing.image_class => {
-                    let graphics = meta.graphic_data.and_then(|bytes| {
-                        saved_graphics(bytes, &mut preview_curves_left, |slot| {
-                            proxy_layers.get_or_insert_with(|| saved_layers(drawing))
-                                .get(slot).copied().flatten()
-                        })
-                    });
-                    if Some(tag) == drawing.image_class {
-                        // Diagnostic data only. Never open a path supplied by the drawing.
-                        let mut image = record.clone();
-                        let raster = entities::read_raster_image(&mut image, version);
-                        let name = image.check_error().ok()
-                            .and_then(|_| image_basename(drawing, raster.definition_handle))
-                            .unwrap_or_default();
-                        let bytes = graphics.as_deref().unwrap_or_default();
-                        let size = 1 + name.len() + bytes.len();
-                        if 4 + size > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
-                        out.extend_from_slice(&(size as u32).to_le_bytes());
-                        out.push(name.len() as u8);
-                        out.extend_from_slice(name.as_bytes());
-                        out.extend_from_slice(bytes);
-                        45
-                    } else if let Some(bytes) = graphics {
-                        if 4 + bytes.len() > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
-                        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                        out.extend_from_slice(&bytes);
-                        33
-                    } else { 0 }
-                }
-                tag if tag == OBJ_WIPEOUT || Some(tag) == drawing.wipeout_class => {
-                    let mut copy = record.clone();
-                    let mask = entities::read_wipeout(&mut copy, version);
-                    if copy.check_error().is_ok() && write_mask(&mut out, mask)? { 32 } else { 0 }
-                }
-                OBJ_REGION | OBJ_3DSOLID | OBJ_BODY if meta.has_ds_data => {
-                    if let Some(body) = drawing.regions.body(handle).filter(|b| b.len() + 4 <= LIMIT - out.len()) {
-                        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-                        out.extend_from_slice(body);
-                        31
-                    } else { 0 }
-                }
-                OBJ_REGION | OBJ_3DSOLID | OBJ_BODY if !meta.has_ds_data
-                    && record.remaining_bytes() <= 1 << 20 => {
-                    // Decode on a separate cursor. An unsupported modeler payload
-                    // must not prevent the remaining drawing from opening.
-                    let mut body = record.clone();
-                    let data = entities::read_acis_entity(
-                        &mut body, version, reader.dxf_version(), false,
-                    );
-                    if body.check_error().is_err() { 0 }
-                    else if !data.wires.is_empty() {
-                        if data.wires.len() > 100_000 || data.wires.iter().any(|w|
-                            !(2..=1_000_000).contains(&w.points.len())) { 0 }
-                        else {
-                            let header = start..out.len();
-                            out[start] = 15;
-                            for (i, w) in data.wires.iter().enumerate() {
-                                if header.len() + 5 + 24 * w.points.len() > LIMIT - out.len() {
-                                    return Err(TOO_LARGE.into());
-                                }
-                                if i > 0 {
-                                    out.extend_from_within(header.clone());
-                                    count = count.checked_add(1).ok_or(TOO_LARGE)?;
-                                }
-                                out.push(0);
-                                out.extend_from_slice(&(w.points.len() as u32).to_le_bytes());
-                                for &p in &w.points {
-                                    let q = if w.has_transform {
-                                        w.translation + w.x_axis * (p.x * w.scale.x)
-                                            + w.y_axis * (p.y * w.scale.y)
-                                            + w.z_axis * (p.z * w.scale.z)
-                                    } else { p };
-                                    point(&mut out, q)?;
-                                }
-                            }
-                            15
-                        }
-                    } else if (31..=1 << 20).contains(&data.sab_data.len()) {
-                        if 4 + data.sab_data.len() > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
-                        out.extend_from_slice(&(data.sab_data.len() as u32).to_le_bytes());
-                        out.extend_from_slice(&data.sab_data);
-                        31
-                    } else { 0 }
-                }
-                OBJ_MLINE => {
-                    if write_mline(drawing, &mut record, &mut out)? { 42 } else { 0 }
-                }
-                OBJ_HATCH => {
-                    let data = entities::read_hatch(&mut record, version);
-                    let background = if !data.is_solid && drawing.fill_mode {
-                        hatch_background(drawing.hatch_background_app, &meta.common.eed_raw)
-                    } else { None };
-                    if let Some(bytes) = visible_hatch(data, drawing.scene_data.is_some()) {
-                        let transparency = meta.transparency.alpha();
-                        let size = bytes.len() + if background.is_some() { 4 } else { 0 }
-                            + usize::from(transparency != 0);
-                        if 4 + size > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
-                        out.extend_from_slice(&(size as u32).to_le_bytes());
-                        out.extend_from_slice(&bytes);
-                        if let Some(rgb) = background { out.extend_from_slice(&rgb.to_le_bytes()); }
-                        if transparency != 0 { out.push(transparency); }
-                        13
-                    } else { 0 }
-                }
-                tag if Some(tag) == drawing.multileader_class => {
-                    let mut body = record.clone();
-                    let data = entities::read_multileader(&mut body, version, reader.dxf_version());
-                    let mark = out.len();
-                    if body.check_error().is_err() { 0 }
-                    else if let Some(refs) = multileader::write(
-                        &mut out, drawing, handle, id, data, &mut text_styles, &mut attribute_budget,
-                    ) {
-                        for target in refs {
-                            schedule(target)?;
-                        }
-                        40
-                    } else {
-                        out.truncate(mark);
-                        0
-                    }
-                }
-                tag if Some(tag) == drawing.tch_dimension_class => {
-                    if let Some((payload, arrow)) = tch_dimension(drawing, handle, record.clone()) {
-                        if payload.len() + 4 > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
-                        if arrow != 0 { schedule(arrow)?; }
-                        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-                        out.extend_from_slice(&payload);
-                        43
-                    } else { 0 }
-                }
-                OBJ_OLE2FRAME => {
-                    // Read the bounded presentation directly from the ACadRust main stream.
-                    // Building a second structured-storage model would duplicate the payload.
-                    let mut body = record.clone();
-                    let _version = body.read_bit_short();
-                    if version.r2000_plus() { body.read_bit_short(); }
-                    let size = usize::try_from(body.read_bit_long()).unwrap_or(0);
-                    let trailer = usize::from(version.r2000_plus());
-                    if !(128..=16 << 20).contains(&size) || size > ole_bytes_left ||
-                        size + trailer > body.remaining_bytes() || size + 4 > LIMIT - out.len() {
-                        0
-                    } else {
-                        let bytes = body.read_bytes(size);
-                        if trailer != 0 { body.read_byte(); }
-                        if body.check_error().is_err() || bytes.len() != size ||
-                            !matches!(bytes[..2], [0x80 | 0x81, 0x55]) {
+                    tag if matches!(tag, OBJ_DIMENSION_ORDINATE | OBJ_DIMENSION_LINEAR | OBJ_DIMENSION_ALIGNED |
+                        OBJ_DIMENSION_ANG_3PT | OBJ_DIMENSION_ANG_2LN | OBJ_DIMENSION_RADIUS | OBJ_DIMENSION_DIAMETER)
+                        || Some(tag) == drawing.arc_dimension_class => {
+                        // The anonymous picture contains the author's actual arrows,
+                        // overrides and text. Its coordinates belong to this space.
+                        let dim = entities::read_common_dimension_data(&mut record,version,reader.dxf_version());
+                        let picture = dim.block_handle;
+                        if picture == id || picture == drawing.model || !drawing.blocks.get(&picture)
+                            .is_some_and(|block| !block.external && !block.members.is_empty()) {
                             0
                         } else {
-                            ole_bytes_left -= size;
-                            out.extend_from_slice(&(size as u32).to_le_bytes());
-                            out.extend_from_slice(&bytes);
-                            41
+                            schedule(picture)?;
+                            out.extend_from_slice(&picture.to_le_bytes());
+                            20
                         }
                     }
-                }
-                OBJ_LEADER => {
-                    let mut body = record.clone();
-                    let leader = entities::read_leader(&mut body, version, reader.dxf_version());
-                    let style = leader_styles.entry(leader.dimstyle_handle)
-                        .or_insert_with(|| leader_style(drawing, leader.dimstyle_handle));
-                    let arrow = style.filter(|s| leader.arrowhead_on && s.arrow > 0.)
-                        .map_or(0, |s| s.arrow_block);
-                    let usable = arrow == 0 || (arrow != id && arrow != drawing.model &&
-                        drawing.blocks.get(&arrow).is_some_and(|b| !b.external && !b.members.is_empty()));
-                    if !usable || body.check_error().is_err() || !write_leader(&mut out, leader, *style)? {
-                        0
-                    } else if arrow == 0 {
-                        38
-                    } else {
-                        if out.len() > LIMIT - 8 { return Err(TOO_LARGE.into()); }
-                        schedule(arrow)?;
-                        out.extend_from_slice(&arrow.to_le_bytes());
-                        39
-                    }
-                }
-                // ACAD_TABLE starts with an INSERT. Its saved display block preserves
-                // merged cells, formatting, and nested symbols without rebuilding a grid.
-                tag if matches!(tag, OBJ_INSERT | OBJ_MINSERT) || Some(tag) == drawing.table_class => {
-                    let (ins, grid) = if code == OBJ_MINSERT {
-                        let a = entities::read_minsert(&mut record, version);
-                        // R14 can encode a zero count on an axis without a step.
-                        // The single coincident cell is the original INSERT.
-                        let legacy = reader.dxf_version() == acadrust::types::DxfVersion::AC1014;
-                        if (a.column_count < 1 && !(legacy && a.column_count == 0 && a.column_spacing == 0.))
-                            || (a.row_count < 1 && !(legacy && a.row_count == 0 && a.row_spacing == 0.)) {
-                            return Err("Invalid block array dimensions".into());
-                        }
-                        // Match compact placement. Coincident cells draw once.
-                        let cols = if a.column_spacing == 0. { 1 } else { a.column_count as u16 };
-                        let rows = if a.row_spacing == 0. { 1 } else { a.row_count as u16 };
-                        (a.insert, Some((cols, rows, a.column_spacing, a.row_spacing)))
-                    } else {
-                        (entities::read_insert(&mut record, version), None)
-                    };
-                    // A null pointer with only padding left has no drawable block.
-                    // Report the missing INSERT in the viewer. Keep verification strict.
-                    let null_reference = drawing.scene_data.is_some() && ins.block_handle == 0
-                        && !ins.has_attribs && record.handle_remaining_bits() < 8;
-                    let target = drawing.blocks.get(&ins.block_handle);
-                    let missing_picture = Some(code) == drawing.table_class
-                        && (ins.has_attribs || ins.block_handle == id || ins.block_handle == drawing.model
-                            || target.is_none_or(|b| b.members.is_empty()));
-                    if !missing_picture && !null_reference && target.is_none() { return Err("Invalid INSERT block".into()); }
-                    let boundary = match meta.xdictionary_handle {
-                        Some(ext) => clip::encode(drawing,handle,ext),
-                        None => Some(Vec::new()),
-                    };
-                    if missing_picture || null_reference || target.is_some_and(|b| b.external) || grid.is_some_and(|(cols,rows,_,_)|
-                        u32::from(cols)*u32::from(rows) > 8192) {
-                        0
-                    } else if boundary.is_none() || (grid.is_some() && !boundary.as_ref().unwrap().is_empty()) {
-                        27 // Report unsupported filters instead of exposing hidden geometry.
-                    } else {
-                        let boundary = boundary.unwrap();
-                        schedule(ins.block_handle)?;
-                        out.extend_from_slice(&ins.block_handle.to_le_bytes());
-                        point(&mut out, ins.insert_point)?;
-                        scalars(&mut out, &[ins.x_scale, ins.y_scale, ins.z_scale, ins.rotation])?;
-                        normal(&mut out, ins.normal)?;
-                        if let Some((cols, rows, dx, dy)) = grid {
-                            out.extend_from_slice(&cols.to_le_bytes());
-                            out.extend_from_slice(&rows.to_le_bytes());
-                            scalars(&mut out, &[dx,dy])?;
-                        }
-                        if !boundary.is_empty() {
-                            if boundary.len()+8 > LIMIT-out.len() { return Err(TOO_LARGE.into()); }
-                            out.extend_from_slice(&boundary);
-                        }
-                        if ins.has_attribs || grid.is_some() || !boundary.is_empty() {
-                            // A bounded substream keeps each attribute with its own INSERT.
-                            // The text is already placed in the parent coordinate system.
-                            let header = out.len();
-                            out.extend_from_slice(&[0;8]);
-                            let n = if ins.has_attribs {
-                                attributes::append(drawing,handle,&ins,&mut record,&mut out,&mut text_styles)?
-                            } else { 0 };
-                            attribute_budget = attribute_budget.checked_sub(n).ok_or(TOO_LARGE)?;
-                            let bytes = (out.len()-header-8) as u32;
-                            out[header..header+4].copy_from_slice(&bytes.to_le_bytes());
-                            out[header+4..header+8].copy_from_slice(&n.to_le_bytes());
-                            if grid.is_some() { 25 } else if !boundary.is_empty() { 26 } else { 21 }
-                        } else if id == drawing.model && target.is_some_and(|b| b.schedule)
-                            && crate::large_table::read_member(drawing,handle).ok().flatten().is_some() {
-                            out.extend_from_slice(&handle.to_le_bytes());
-                            23
-                        } else if id == drawing.model && ins.block_handle.checked_add(5) == Some(handle)
-                            && crate::large_cloud::candidate(drawing, handle).ok().flatten().is_some() {
-                            // Both children share the editable cloud outline's handle.
-                            out.extend_from_slice(&(ins.block_handle + 2).to_le_bytes());
-                            22
-                        } else { 5 }
-                    }
-                }
-                OBJ_POLYLINE_PFACE | OBJ_POLYLINE_MESH => {
-                    let before = out.len();
-                    if write_mesh(drawing, handle, code, &mut record, &mut out)? {
-                        16
-                    } else {
-                        out.truncate(before);
-                        0
-                    }
-                }
-                OBJ_ELLIPSE => {
-                    let ellipse = entities::read_ellipse(&mut record);
-                    point(&mut out, ellipse.center)?;
-                    point(&mut out, ellipse.major_axis)?;
-                    scalars(&mut out, &[ellipse.minor_axis_ratio, ellipse.start_parameter, ellipse.end_parameter])?;
-                    normal(&mut out, ellipse.normal)?;
-                    6
-                }
-                OBJ_POLYLINE_2D | OBJ_POLYLINE_3D => {
-                    // AC1024+ stores vertex order in the parent's handle stream.
-                    // A vertex is not a standalone model-space entity.
-                    let flat = code == OBJ_POLYLINE_2D;
-                    let (count, closed, supported, plane) = if flat {
-                        let p = entities::read_polyline2d(&mut record, version);
-                        (p.owned_count, p.flags & 1 != 0, p.flags & !135 == 0 && matches!(p.smooth_surface, 0 | 5 | 6),
-                            Some((p.elevation, p.normal, p.start_width, p.end_width)))
-                    } else {
-                        let p = entities::read_polyline3d(&mut record, version);
-                        (p.owned_count, p.closed_flag & 1 != 0, p.smooth_type == 0, None)
-                    };
-                    if !supported || count < 2 {
-                        0
-                    } else {
-                        if count > 1_000_000 || count as usize > (LIMIT - out.len() - 53) / 40 {
-                            return Err(TOO_LARGE.into());
-                        }
-                        let payload = out.len();
-                        out.push(u8::from(closed));
-                        if let Some((z, axis, _, _)) = plane {
-                            scalars(&mut out, &[z])?;
-                            normal(&mut out, axis)?;
-                            scalars(&mut out, &[0.])?;
-                        }
-                        out.extend_from_slice(&(count as u32).to_le_bytes());
-                        let mut valid = true;
-                        let mut emitted = 0u32;
-                        let count_pos = out.len() - 4;
-                        for _ in 0..count {
-                            let id = record.read_handle();
-                            let (tag, mut child) = reader.read_record_at(offset(drawing, id)?)
-                                .map_err(|e| e.to_string())?;
-                            if tag != if flat { OBJ_VERTEX_2D } else { OBJ_VERTEX_3D } {
-                                valid = false;
-                                break;
+                    OBJ_TEXT | OBJ_MTEXT => {
+                        let mut mask_padding = None;
+                        let mut single_span = None;
+                        let label = if code == OBJ_TEXT {
+                            LargeLabel::single(entities::read_text(&mut record, version))
+                        } else {
+                            let mut t = entities::read_mtext(&mut record, version, reader.dxf_version());
+                            // A background mask uses the canvas, not the stored fallback color.
+                            if t.background_flags == 3 && t.background_transparency == 0 &&
+                                (1.0..=5.0).contains(&t.background_scale) && !t.value.is_empty() {
+                                mask_padding = Some((t.background_scale - 1.) * 0.5);
+                                t.background_flags = 0;
                             }
-                            let child_meta = reader.read_common_entity_data(&mut child, tag);
-                            if child_meta.common.handle != id || child_meta.owner_handle != handle {
-                                valid = false;
-                                break;
+                            // Only the first column has content. Keep its own wrapping width.
+                            if t.column_count > 1 && t.column_heights.len() == t.column_count as usize &&
+                                t.column_heights[0] > 0. && t.column_heights[1..].iter().all(|&h| h == 0.) &&
+                                t.column_width > 0. && !t.column_flow_reversed && !t.value.contains("\\N") &&
+                                matches!(t.attachment_point, 1 | 4 | 7) {
+                                t.rectangle_width = t.column_width;
+                                t.column_count = 1;
                             }
-                            if let Some((_, _, sw, ew)) = plane {
-                                let v = entities::read_vertex2d(&mut child, version);
-                                let a = if v.start_width == 0. { sw } else { v.start_width };
-                                let b = if v.end_width == 0. { ew } else { v.end_width };
-                                // The saved curve-fit samples carry the visible geometry.
-                                // Spline frame vertices belong only to the control polygon.
-                                if v.flags & 16 != 0 {
-                                    child.check_error().map_err(|e| e.to_string())?;
-                                    continue;
+                            if t.attachment_point == 1 && !t.value.contains(['\\', '{', '}', '\n', '\r', '\t']) &&
+                                t.extents_height > 0. && t.extents_height <= 1.6 * t.height &&
+                                t.extents_width > 0. && t.extents_width <= t.rectangle_width &&
+                                t.extents_width <= 1e12 && t.column_count == 0 {
+                                single_span = Some(t.extents_width);
+                            }
+                            LargeLabel::multi_with_plane(t, display)
+                        };
+                        if let Some(mut label) = label {
+                            let style = match text_styles.entry(label.style) {
+                                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    entry.insert(read_label_style(drawing, label.style)?)
                                 }
-                                if a < 0. || b < 0. || v.flags & !11 != 0 {
+                            };
+                            let editable = if code == OBJ_MTEXT && id == drawing.model &&
+                                label.value.starts_with(crate::box_note::PREFIX) {
+                                crate::large_note::at(drawing,member_index).ok().flatten()
+                            } else { None };
+                            if code == OBJ_MTEXT {
+                                // Plain, single-line titles store the actual advance separately
+                                // from the paragraph width. Fit only X, preserving height/anchor.
+                                if let Some(span) = single_span.filter(|_| style.as_ref().is_some_and(|s|
+                                    s.width_factor != 1. && s.width_factor > 0. && s.width_factor.is_finite())) {
+                                    label.horizontal = 5;
+                                    label.span = span;
+                                    label.wrap = 0.;
+                                }
+                            }
+                            let pos = out.len();
+                            if let Some(pad) = mask_padding {
+                                if pos + 12 > LIMIT { return Err(TOO_LARGE.into()); }
+                                out.extend_from_slice(&0u32.to_le_bytes());
+                                scalars(&mut out, &[pad])?;
+                            }
+                            let mut kind = label.write_record(&mut out, handle, style.as_ref())?;
+                            if mask_padding.is_some() {
+                                if kind == 14 {
+                                    let size = (out.len() - pos - 4) as u32;
+                                    out[pos..pos+4].copy_from_slice(&size.to_le_bytes());
+                                    kind = 44;
+                                } else { out.truncate(pos); }
+                            }
+                            if let Some(note) = editable.filter(|_| kind == 14) {
+                                if order.is_none() && note.len() == 2 { pending_frame = Some(handle); }
+                                18
+                            } else { kind }
+                        } else {
+                            0
+                        }
+                    }
+                    tag if matches!(tag, OBJ_RAY | OBJ_XLINE | OBJ_PROXY_ENTITY)
+                        || Some(tag) == drawing.aec_class || Some(tag) == drawing.image_class => {
+                        let graphics = meta.graphic_data.and_then(|bytes| {
+                            saved_graphics(bytes, &mut preview_curves_left, |slot| {
+                                proxy_layers.get_or_insert_with(|| saved_layers(drawing))
+                                    .get(slot).copied().flatten()
+                            })
+                        });
+                        if Some(tag) == drawing.image_class {
+                            // Diagnostic data only. Never open a path supplied by the drawing.
+                            let mut image = record.clone();
+                            let raster = entities::read_raster_image(&mut image, version);
+                            let name = image.check_error().ok()
+                                .and_then(|_| image_basename(drawing, raster.definition_handle))
+                                .unwrap_or_default();
+                            let bytes = graphics.as_deref().unwrap_or_default();
+                            let size = 1 + name.len() + bytes.len();
+                            if 4 + size > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
+                            out.extend_from_slice(&(size as u32).to_le_bytes());
+                            out.push(name.len() as u8);
+                            out.extend_from_slice(name.as_bytes());
+                            out.extend_from_slice(bytes);
+                            45
+                        } else if let Some(bytes) = graphics {
+                            if 4 + bytes.len() > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
+                            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                            out.extend_from_slice(&bytes);
+                            33
+                        } else { 0 }
+                    }
+                    tag if tag == OBJ_WIPEOUT || Some(tag) == drawing.wipeout_class => {
+                        let mut copy = record.clone();
+                        let mask = entities::read_wipeout(&mut copy, version);
+                        if copy.check_error().is_ok() && write_mask(&mut out, mask)? { 32 } else { 0 }
+                    }
+                    OBJ_REGION | OBJ_3DSOLID | OBJ_BODY if meta.has_ds_data => {
+                        if let Some(body) = drawing.regions.body(handle).filter(|b| b.len() + 4 <= LIMIT - out.len()) {
+                            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                            out.extend_from_slice(body);
+                            31
+                        } else { 0 }
+                    }
+                    OBJ_REGION | OBJ_3DSOLID | OBJ_BODY if !meta.has_ds_data
+                        && record.remaining_bytes() <= 1 << 20 => {
+                        // Decode on a separate cursor. An unsupported modeler payload
+                        // must not prevent the remaining drawing from opening.
+                        let mut body = record.clone();
+                        let data = entities::read_acis_entity(
+                            &mut body, version, reader.dxf_version(), false,
+                        );
+                        if body.check_error().is_err() { 0 }
+                        else if !data.wires.is_empty() {
+                            if data.wires.len() > 100_000 || data.wires.iter().any(|w|
+                                !(2..=1_000_000).contains(&w.points.len())) { 0 }
+                            else {
+                                let header = start..out.len();
+                                out[start] = 15;
+                                for (i, w) in data.wires.iter().enumerate() {
+                                    if header.len() + 5 + 24 * w.points.len() > LIMIT - out.len() {
+                                        return Err(TOO_LARGE.into());
+                                    }
+                                    if i > 0 {
+                                        out.extend_from_within(header.clone());
+                                        count = count.checked_add(1).ok_or(TOO_LARGE)?;
+                                    }
+                                    out.push(0);
+                                    out.extend_from_slice(&(w.points.len() as u32).to_le_bytes());
+                                    for &p in &w.points {
+                                        let q = if w.has_transform {
+                                            w.translation + w.x_axis * (p.x * w.scale.x)
+                                                + w.y_axis * (p.y * w.scale.y)
+                                                + w.z_axis * (p.z * w.scale.z)
+                                        } else { p };
+                                        point(&mut out, q)?;
+                                    }
+                                }
+                                15
+                            }
+                        } else if (31..=1 << 20).contains(&data.sab_data.len()) {
+                            if 4 + data.sab_data.len() > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
+                            out.extend_from_slice(&(data.sab_data.len() as u32).to_le_bytes());
+                            out.extend_from_slice(&data.sab_data);
+                            31
+                        } else { 0 }
+                    }
+                    OBJ_MLINE => {
+                        if write_mline(drawing, &mut record, &mut out)? { 42 } else { 0 }
+                    }
+                    OBJ_HATCH => {
+                        let mut data = entities::read_hatch(&mut record, version);
+                        // Keep the source plane outside the planar hatch payload. The
+                        // viewer composes it once per INSERT, including the Z offset.
+                        let tilt = data.normal.x.hypot(data.normal.y);
+                        let plane = if display && tilt > 1e-12 && tilt <= 1e-8 &&
+                            (data.normal.z - 1.).abs() <= 1e-12 {
+                            let plane = (data.normal, data.elevation);
+                            data.normal = Vector3::UNIT_Z;
+                            data.elevation = 0.;
+                            Some(plane)
+                        } else { None };
+                        let background = if !data.is_solid && drawing.fill_mode {
+                            hatch_background(drawing.hatch_background_app, &meta.common.eed_raw)
+                        } else { None };
+                        if let Some(bytes) = visible_hatch(data, drawing.scene_data.is_some()) {
+                            let transparency = meta.transparency.alpha();
+                            let size = bytes.len() + if background.is_some() { 4 } else { 0 }
+                                + usize::from(transparency != 0) + if plane.is_some() { 32 } else { 0 };
+                            if 4 + size > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
+                            out.extend_from_slice(&(size as u32).to_le_bytes());
+                            if let Some((axis, elevation)) = plane {
+                                normal(&mut out, axis)?;
+                                scalars(&mut out, &[elevation])?;
+                            }
+                            out.extend_from_slice(&bytes);
+                            if let Some(rgb) = background { out.extend_from_slice(&rgb.to_le_bytes()); }
+                            if transparency != 0 { out.push(transparency); }
+                            if plane.is_some() { 47 } else { 13 }
+                        } else { 0 }
+                    }
+                    tag if Some(tag) == drawing.multileader_class => {
+                        let mut body = record.clone();
+                        let data = entities::read_multileader(&mut body, version, reader.dxf_version());
+                        let mark = out.len();
+                        if body.check_error().is_err() { 0 }
+                        else if let Some(refs) = multileader::write(
+                            &mut out, drawing, handle, id, data, &mut text_styles, &mut attribute_budget,
+                        ) {
+                            for target in refs {
+                                schedule(target)?;
+                            }
+                            40
+                        } else {
+                            out.truncate(mark);
+                            0
+                        }
+                    }
+                    tag if Some(tag) == drawing.tch_dimension_class => {
+                        if let Some((payload, arrow)) = tch_dimension(drawing, handle, record.clone()) {
+                            if payload.len() + 4 > LIMIT - out.len() { return Err(TOO_LARGE.into()); }
+                            if arrow != 0 { schedule(arrow)?; }
+                            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                            out.extend_from_slice(&payload);
+                            43
+                        } else { 0 }
+                    }
+                    OBJ_OLE2FRAME => {
+                        // Read the bounded presentation directly from the ACadRust main stream.
+                        // Building a second structured-storage model would duplicate the payload.
+                        let mut body = record.clone();
+                        let _version = body.read_bit_short();
+                        if version.r2000_plus() { body.read_bit_short(); }
+                        let size = usize::try_from(body.read_bit_long()).unwrap_or(0);
+                        let trailer = usize::from(version.r2000_plus());
+                        if !(128..=16 << 20).contains(&size) || size > ole_bytes_left ||
+                            size + trailer > body.remaining_bytes() || size + 4 > LIMIT - out.len() {
+                            0
+                        } else {
+                            let bytes = body.read_bytes(size);
+                            if trailer != 0 { body.read_byte(); }
+                            if body.check_error().is_err() || bytes.len() != size ||
+                                !matches!(bytes[..2], [0x80 | 0x81, 0x55]) {
+                                0
+                            } else {
+                                ole_bytes_left -= size;
+                                out.extend_from_slice(&(size as u32).to_le_bytes());
+                                out.extend_from_slice(&bytes);
+                                41
+                            }
+                        }
+                    }
+                    OBJ_LEADER => {
+                        let mut body = record.clone();
+                        let leader = entities::read_leader(&mut body, version, reader.dxf_version());
+                        let style = leader_styles.entry(leader.dimstyle_handle)
+                            .or_insert_with(|| leader_style(drawing, leader.dimstyle_handle));
+                        let arrow = style.filter(|s| leader.arrowhead_on && s.arrow > 0.)
+                            .map_or(0, |s| s.arrow_block);
+                        let usable = arrow == 0 || (arrow != id && arrow != drawing.model &&
+                            drawing.blocks.get(&arrow).is_some_and(|b| !b.external && !b.members.is_empty()));
+                        if !usable || body.check_error().is_err() || !write_leader(&mut out, leader, *style)? {
+                            0
+                        } else if arrow == 0 {
+                            38
+                        } else {
+                            if out.len() > LIMIT - 8 { return Err(TOO_LARGE.into()); }
+                            schedule(arrow)?;
+                            out.extend_from_slice(&arrow.to_le_bytes());
+                            39
+                        }
+                    }
+                    // ACAD_TABLE starts with an INSERT. Its saved display block preserves
+                    // merged cells, formatting, and nested symbols without rebuilding a grid.
+                    tag if matches!(tag, OBJ_INSERT | OBJ_MINSERT) || Some(tag) == drawing.table_class => {
+                        let (ins, grid) = if code == OBJ_MINSERT {
+                            let a = entities::read_minsert(&mut record, version);
+                            // R14 can encode a zero count on an axis without a step.
+                            // The single coincident cell is the original INSERT.
+                            let legacy = reader.dxf_version() == acadrust::types::DxfVersion::AC1014;
+                            if (a.column_count < 1 && !(legacy && a.column_count == 0 && a.column_spacing == 0.))
+                                || (a.row_count < 1 && !(legacy && a.row_count == 0 && a.row_spacing == 0.)) {
+                                return Err("Invalid block array dimensions".into());
+                            }
+                            // Match compact placement. Coincident cells draw once.
+                            let cols = if a.column_spacing == 0. { 1 } else { a.column_count as u16 };
+                            let rows = if a.row_spacing == 0. { 1 } else { a.row_count as u16 };
+                            (a.insert, Some((cols, rows, a.column_spacing, a.row_spacing)))
+                        } else {
+                            (entities::read_insert(&mut record, version), None)
+                        };
+                        // A null pointer with only padding left has no drawable block.
+                        // Report the missing INSERT in the viewer. Keep verification strict.
+                        let null_reference = drawing.scene_data.is_some() && ins.block_handle == 0
+                            && !ins.has_attribs && record.handle_remaining_bits() < 8;
+                        let target = drawing.blocks.get(&ins.block_handle);
+                        let missing_picture = Some(code) == drawing.table_class
+                            && (ins.has_attribs || ins.block_handle == id || ins.block_handle == drawing.model
+                                || target.is_none_or(|b| b.members.is_empty()));
+                        if !missing_picture && !null_reference && target.is_none() { return Err("Invalid INSERT block".into()); }
+                        let boundary = match meta.xdictionary_handle {
+                            Some(ext) => clip::encode(drawing,handle,ext),
+                            None => Some(Vec::new()),
+                        };
+                        if missing_picture || null_reference || target.is_some_and(|b| b.external) || grid.is_some_and(|(cols,rows,_,_)|
+                            u32::from(cols)*u32::from(rows) > 8192) {
+                            0
+                        } else if boundary.is_none() || (grid.is_some() && !boundary.as_ref().unwrap().is_empty()) {
+                            27 // Report unsupported filters instead of exposing hidden geometry.
+                        } else {
+                            let boundary = boundary.unwrap();
+                            schedule(ins.block_handle)?;
+                            out.extend_from_slice(&ins.block_handle.to_le_bytes());
+                            point(&mut out, ins.insert_point)?;
+                            scalars(&mut out, &[ins.x_scale, ins.y_scale, ins.z_scale, ins.rotation])?;
+                            normal(&mut out, ins.normal)?;
+                            if let Some((cols, rows, dx, dy)) = grid {
+                                out.extend_from_slice(&cols.to_le_bytes());
+                                out.extend_from_slice(&rows.to_le_bytes());
+                                scalars(&mut out, &[dx,dy])?;
+                            }
+                            if !boundary.is_empty() {
+                                if boundary.len()+8 > LIMIT-out.len() { return Err(TOO_LARGE.into()); }
+                                out.extend_from_slice(&boundary);
+                            }
+                            if ins.has_attribs || grid.is_some() || !boundary.is_empty() {
+                                // A bounded substream keeps each attribute with its own INSERT.
+                                // The text is already placed in the parent coordinate system.
+                                let header = out.len();
+                                out.extend_from_slice(&[0;8]);
+                                let n = if ins.has_attribs {
+                                    attributes::append(drawing,handle,&ins,&mut record,&mut out,&mut text_styles)?
+                                } else { 0 };
+                                attribute_budget = attribute_budget.checked_sub(n).ok_or(TOO_LARGE)?;
+                                let bytes = (out.len()-header-8) as u32;
+                                out[header..header+4].copy_from_slice(&bytes.to_le_bytes());
+                                out[header+4..header+8].copy_from_slice(&n.to_le_bytes());
+                                if grid.is_some() { 25 } else if !boundary.is_empty() { 26 } else { 21 }
+                            } else if id == drawing.model && target.is_some_and(|b| b.schedule)
+                                && crate::large_table::read_member(drawing,handle).ok().flatten().is_some() {
+                                out.extend_from_slice(&handle.to_le_bytes());
+                                23
+                            } else if id == drawing.model && ins.block_handle.checked_add(5) == Some(handle)
+                                && crate::large_cloud::candidate(drawing, handle).ok().flatten().is_some() {
+                                // Both children share the editable cloud outline's handle.
+                                out.extend_from_slice(&(ins.block_handle + 2).to_le_bytes());
+                                22
+                            } else { 5 }
+                        }
+                    }
+                    OBJ_POLYLINE_PFACE | OBJ_POLYLINE_MESH => {
+                        let before = out.len();
+                        if write_mesh(drawing, handle, code, &mut record, &mut out)? {
+                            16
+                        } else {
+                            out.truncate(before);
+                            0
+                        }
+                    }
+                    OBJ_ELLIPSE => {
+                        let ellipse = entities::read_ellipse(&mut record);
+                        point(&mut out, ellipse.center)?;
+                        point(&mut out, ellipse.major_axis)?;
+                        scalars(&mut out, &[ellipse.minor_axis_ratio, ellipse.start_parameter, ellipse.end_parameter])?;
+                        normal(&mut out, ellipse.normal)?;
+                        6
+                    }
+                    OBJ_POLYLINE_2D | OBJ_POLYLINE_3D => {
+                        // AC1024+ stores vertex order in the parent's handle stream.
+                        // A vertex is not a standalone model-space entity.
+                        let flat = code == OBJ_POLYLINE_2D;
+                        let (count, closed, supported, plane) = if flat {
+                            let p = entities::read_polyline2d(&mut record, version);
+                            (p.owned_count, p.flags & 1 != 0, p.flags & !135 == 0 && matches!(p.smooth_surface, 0 | 5 | 6),
+                                Some((p.elevation, p.normal, p.start_width, p.end_width)))
+                        } else {
+                            let p = entities::read_polyline3d(&mut record, version);
+                            (p.owned_count, p.closed_flag & 1 != 0, p.smooth_type == 0, None)
+                        };
+                        if !supported || count < 2 {
+                            0
+                        } else {
+                            if count > 1_000_000 || count as usize > (LIMIT - out.len() - 53) / 40 {
+                                return Err(TOO_LARGE.into());
+                            }
+                            let payload = out.len();
+                            out.push(u8::from(closed));
+                            if let Some((z, axis, _, _)) = plane {
+                                scalars(&mut out, &[z])?;
+                                normal(&mut out, axis)?;
+                                scalars(&mut out, &[0.])?;
+                            }
+                            out.extend_from_slice(&(count as u32).to_le_bytes());
+                            let mut valid = true;
+                            let mut emitted = 0u32;
+                            let count_pos = out.len() - 4;
+                            for _ in 0..count {
+                                let id = record.read_handle();
+                                let (tag, mut child) = reader.read_record_at(offset(drawing, id)?)
+                                    .map_err(|e| e.to_string())?;
+                                if tag != if flat { OBJ_VERTEX_2D } else { OBJ_VERTEX_3D } {
                                     valid = false;
                                     break;
                                 }
-                                scalars(&mut out, &[v.x, v.y, v.bulge, a, b])?;
-                            } else {
-                                point(&mut out, entities::read_vertex3d(&mut child).position)?;
-                            }
-                            child.check_error().map_err(|e| e.to_string())?;
-                            emitted += 1;
-                        }
-                        out[count_pos..count_pos + 4].copy_from_slice(&emitted.to_le_bytes());
-                        if !valid || emitted < 2 { out.truncate(payload); 0 } else if flat { 7 } else { 15 }
-                    }
-                }
-                OBJ_LWPOLYLINE => {
-                    let path = entities::read_lwpolyline(&mut record, version);
-                    let n = path.vertices.len();
-                    if n < 2 {
-                        0
-                    } else {
-                        if n > 1_000_000 { return Err(TOO_LARGE.into()); }
-                        let marked = id == drawing.model &&
-                            !meta.common.eed_raw.is_empty() && drawing.acad_app.is_some_and(|app|
-                                crate::large_pen::stroke(drawing, handle, app).is_ok());
-                        // A sort table may put a border before or far from its text.
-                        // Ownership is defined by the original model list.
-                        if order.is_some() && id == drawing.model && member_index > 0 && n == 4
-                            && path.flag & 0x200 != 0 && block.members[member_index-1].checked_add(1)==Some(handle)
-                            && crate::large_note::at(drawing,member_index-1).ok().flatten().is_some_and(|v|v.len()==2) {
-                            frame_of=Some(handle-1);
-                        }
-                        // Omit only exact default attributes. Keep all XY ordinates
-                        // and nonzero bulges in the original double precision.
-                        if frame_of.is_none() && !marked && path.elevation == 0.
-                            && path.normal == Vector3::UNIT_Z && path.constant_width == 0.
-                            && path.vertices.iter().all(|v| v.start_width == 0. && v.end_width == 0.) {
-                            let curved = path.vertices.iter().any(|v| v.bulge != 0.);
-                            let stride = if curved { 24 } else { 16 };
-                            if n > (LIMIT - out.len() - 5) / stride { return Err(TOO_LARGE.into()); }
-                            out.push(u8::from(path.flag & 0x200 != 0));
-                            out.extend_from_slice(&(n as u32).to_le_bytes());
-                            for v in path.vertices {
-                                scalars(&mut out, &[v.x, v.y])?;
-                                if curved { scalars(&mut out, &[v.bulge])?; }
-                            }
-                            if curved { 37 } else { 36 }
-                        } else {
-                            if n > (LIMIT - out.len() - 53) / 40 { return Err(TOO_LARGE.into()); }
-                            if let Some(owner) = frame_of {
-                                if owner.checked_add(1) != Some(handle) || marked {
-                                    return Err("Invalid frame identity".into());
+                                let child_meta = reader.read_common_entity_data(&mut child, tag);
+                                if child_meta.common.handle != id || child_meta.owner_handle != handle {
+                                    valid = false;
+                                    break;
                                 }
-                                out.extend_from_slice(&owner.to_le_bytes());
-                            } else if marked { out.extend_from_slice(&handle.to_le_bytes()); }
-                            out.push(u8::from(path.flag & 0x200 != 0));
-                            scalars(&mut out, &[path.elevation])?;
-                            normal(&mut out, path.normal)?;
-                            scalars(&mut out, &[path.constant_width])?;
-                            out.extend_from_slice(&(n as u32).to_le_bytes());
-                            for v in path.vertices {
-                                scalars(&mut out, &[v.x, v.y, v.bulge, v.start_width, v.end_width])?;
+                                if let Some((_, _, sw, ew)) = plane {
+                                    let v = entities::read_vertex2d(&mut child, version);
+                                    let a = if v.start_width == 0. { sw } else { v.start_width };
+                                    let b = if v.end_width == 0. { ew } else { v.end_width };
+                                    // The saved curve-fit samples carry the visible geometry.
+                                    // Spline frame vertices belong only to the control polygon.
+                                    if v.flags & 16 != 0 {
+                                        child.check_error().map_err(|e| e.to_string())?;
+                                        continue;
+                                    }
+                                    if a < 0. || b < 0. || v.flags & !11 != 0 {
+                                        valid = false;
+                                        break;
+                                    }
+                                    scalars(&mut out, &[v.x, v.y, v.bulge, a, b])?;
+                                } else {
+                                    point(&mut out, entities::read_vertex3d(&mut child).position)?;
+                                }
+                                child.check_error().map_err(|e| e.to_string())?;
+                                emitted += 1;
                             }
-                            if frame_of.is_some() { 19 } else if marked { 17 } else { 7 }
+                            out[count_pos..count_pos + 4].copy_from_slice(&emitted.to_le_bytes());
+                            if !valid || emitted < 2 { out.truncate(payload); 0 } else if flat { 7 } else { 15 }
                         }
                     }
-                }
-                OBJ_3DFACE => {
-                    let face = entities::read_face3d(&mut record, version);
-                    if !(0..=15).contains(&face.invisible_edges) {
-                        0
-                    } else {
-                        for p in [face.first_corner, face.second_corner, face.third_corner, face.fourth_corner] {
-                            point(&mut out, p)?;
-                        }
-                        out.push(face.invisible_edges as u8);
-                        8
-                    }
-                }
-                OBJ_SOLID | OBJ_TRACE => {
-                    let solid = entities::read_solid(&mut record);
-                    // Project the base face only. A tilted extrusion can change the outline.
-                    if !solid.thickness.is_finite()
-                        || (solid.thickness != 0. && solid.normal != Vector3::UNIT_Z) {
-                        0
-                    } else {
-                        for p in [solid.first_corner, solid.second_corner, solid.third_corner, solid.fourth_corner] {
-                            scalars(&mut out, &[p.x, p.y])?;
-                        }
-                        scalars(&mut out, &[solid.elevation])?;
-                        normal(&mut out, solid.normal)?;
-                        if code == OBJ_SOLID { 9 } else { 10 }
-                    }
-                }
-                OBJ_SPLINE => {
-                    let spline = entities::read_spline(&mut record, version, reader.dxf_version());
-                    let n = spline.control_points.len();
-                    let k = spline.knots.len();
-                    let degree = spline.degree as usize;
-                    if spline.scenario == 2 {
-                        let points = &spline.fit_points;
-                        let start = spline.begin_tangent;
-                        let end = spline.end_tangent;
-                        let closed = spline.closed;
-                        if degree != 3 || spline.periodic || spline.knot_param != 0
-                            || spline.flags1 & 2 != 0 || !(2..=100000).contains(&points.len())
-                            || (closed && (points.len() < 4 || points.first() != points.last()))
-                            || points.windows(2).any(|p| (p[1] - p[0]).length() < 1e-12)
-                        {
+                    OBJ_LWPOLYLINE => {
+                        let path = entities::read_lwpolyline(&mut record, version);
+                        let n = path.vertices.len();
+                        if n < 2 {
                             0
-                        } else if closed || start.z != 0. || end.z != 0.
-                            || points.iter().any(|p| p.z != points[0].z)
-                        {
-                            if 53 + points.len() * 24 > LIMIT - out.len() {
-                                return Err(TOO_LARGE.into());
-                            }
-                            out.push(closed as u8);
-                            out.extend_from_slice(&(points.len() as u32).to_le_bytes());
-                            point(&mut out, start)?;
-                            point(&mut out, end)?;
-                            for &p in points { point(&mut out, p)?; }
-                            24
                         } else {
-                            if 44 + points.len() * 16 > LIMIT - out.len() {
-                                return Err(TOO_LARGE.into());
+                            if n > 1_000_000 { return Err(TOO_LARGE.into()); }
+                            let marked = id == drawing.model &&
+                                !meta.common.eed_raw.is_empty() && drawing.acad_app.is_some_and(|app|
+                                    crate::large_pen::stroke(drawing, handle, app).is_ok());
+                            // A sort table may put a border before or far from its text.
+                            // Ownership is defined by the original model list.
+                            if order.is_some() && id == drawing.model && member_index > 0 && n == 4
+                                && path.flag & 0x200 != 0 && block.members[member_index-1].checked_add(1)==Some(handle)
+                                && crate::large_note::at(drawing,member_index-1).ok().flatten().is_some_and(|v|v.len()==2) {
+                                frame_of=Some(handle-1);
                             }
-                            out.extend_from_slice(&(points.len() as u32).to_le_bytes());
-                            scalars(&mut out, &[points[0].z, start.x, start.y, end.x, end.y])?;
-                            for p in points {
+                            // Omit only exact default attributes. Keep all XY ordinates
+                            // and nonzero bulges in the original double precision.
+                            if frame_of.is_none() && !marked && path.elevation == 0.
+                                && path.normal == Vector3::UNIT_Z && path.constant_width == 0.
+                                && path.vertices.iter().all(|v| v.start_width == 0. && v.end_width == 0.) {
+                                let curved = path.vertices.iter().any(|v| v.bulge != 0.);
+                                let stride = if curved { 24 } else { 16 };
+                                if n > (LIMIT - out.len() - 5) / stride { return Err(TOO_LARGE.into()); }
+                                out.push(u8::from(path.flag & 0x200 != 0));
+                                out.extend_from_slice(&(n as u32).to_le_bytes());
+                                for (i, v) in path.vertices.iter().enumerate() {
+                                    scalars(&mut out, &[v.x, v.y])?;
+                                    if curved {
+                                        let bulge = display_bulge(&path.vertices, i, path.flag & 0x200 != 0, &mut repairs);
+                                        scalars(&mut out, &[bulge])?;
+                                    }
+                                }
+                                if curved { 37 } else { 36 }
+                            } else {
+                                if n > (LIMIT - out.len() - 53) / 40 { return Err(TOO_LARGE.into()); }
+                                if let Some(owner) = frame_of {
+                                    if owner.checked_add(1) != Some(handle) || marked {
+                                        return Err("Invalid frame identity".into());
+                                    }
+                                    out.extend_from_slice(&owner.to_le_bytes());
+                                } else if marked { out.extend_from_slice(&handle.to_le_bytes()); }
+                                out.push(u8::from(path.flag & 0x200 != 0));
+                                scalars(&mut out, &[path.elevation])?;
+                                normal(&mut out, path.normal)?;
+                                scalars(&mut out, &[path.constant_width])?;
+                                out.extend_from_slice(&(n as u32).to_le_bytes());
+                                for (i, v) in path.vertices.iter().enumerate() {
+                                    let bulge = display_bulge(&path.vertices, i, path.flag & 0x200 != 0, &mut repairs);
+                                    scalars(&mut out, &[v.x, v.y, bulge, v.start_width, v.end_width])?;
+                                }
+                                if frame_of.is_some() { 19 } else if marked { 17 } else { 7 }
+                            }
+                        }
+                    }
+                    OBJ_3DFACE => {
+                        let face = entities::read_face3d(&mut record, version);
+                        if !(0..=15).contains(&face.invisible_edges) {
+                            0
+                        } else {
+                            for p in [face.first_corner, face.second_corner, face.third_corner, face.fourth_corner] {
+                                point(&mut out, p)?;
+                            }
+                            out.push(face.invisible_edges as u8);
+                            8
+                        }
+                    }
+                    OBJ_SOLID | OBJ_TRACE => {
+                        let solid = entities::read_solid(&mut record);
+                        // Project the base face only. A tilted extrusion can change the outline.
+                        if !solid.thickness.is_finite()
+                            || (solid.thickness != 0. && solid.normal != Vector3::UNIT_Z) {
+                            0
+                        } else {
+                            for p in [solid.first_corner, solid.second_corner, solid.third_corner, solid.fourth_corner] {
                                 scalars(&mut out, &[p.x, p.y])?;
                             }
-                            12
+                            scalars(&mut out, &[solid.elevation])?;
+                            normal(&mut out, solid.normal)?;
+                            if code == OBJ_SOLID { 9 } else { 10 }
                         }
-                    } else if spline.scenario != 1 || !(1..=15).contains(&degree)
-                        || n <= degree || n > 262144 || k != n + degree + 1
-                        || (!spline.weights.is_empty() && spline.weights.len() != n)
-                        || spline.weights.iter().any(|w| !w.is_finite() || *w < 1e-14)
-                        || spline.knots.windows(2).any(|p| p[0] > p[1])
-                        || spline.knots[degree] >= spline.knots[n]
-                    {
-                        0
-                    } else {
-                        if 10 + k * 8 + n * 32 > LIMIT - out.len() {
-                            return Err(TOO_LARGE.into());
-                        }
-                        out.extend_from_slice(&(degree as u16).to_le_bytes());
-                        out.extend_from_slice(&(k as u32).to_le_bytes());
-                        out.extend_from_slice(&(n as u32).to_le_bytes());
-                        scalars(&mut out, &spline.knots)?;
-                        for (i, p) in spline.control_points.into_iter().enumerate() {
-                            let weight = spline.weights.get(i).copied().unwrap_or(1.);
-                            scalars(&mut out, &[p.x, p.y, p.z, weight])?;
-                        }
-                        11
                     }
-                }
-                _ => 0,
+                    OBJ_SPLINE => {
+                        let spline = entities::read_spline(&mut record, version, reader.dxf_version());
+                        let n = spline.control_points.len();
+                        let k = spline.knots.len();
+                        let degree = spline.degree as usize;
+                        if spline.scenario == 2 {
+                            let points = &spline.fit_points;
+                            let start = spline.begin_tangent;
+                            let end = spline.end_tangent;
+                            let closed = spline.closed;
+                            if degree != 3 || spline.periodic || spline.knot_param != 0
+                                || spline.flags1 & 2 != 0 || !(2..=100000).contains(&points.len())
+                                || (closed && (points.len() < 4 || points.first() != points.last()))
+                                || points.windows(2).any(|p| (p[1] - p[0]).length() < 1e-12)
+                            {
+                                0
+                            } else if closed || start.z != 0. || end.z != 0.
+                                || points.iter().any(|p| p.z != points[0].z)
+                            {
+                                if 53 + points.len() * 24 > LIMIT - out.len() {
+                                    return Err(TOO_LARGE.into());
+                                }
+                                out.push(closed as u8);
+                                out.extend_from_slice(&(points.len() as u32).to_le_bytes());
+                                point(&mut out, start)?;
+                                point(&mut out, end)?;
+                                for &p in points { point(&mut out, p)?; }
+                                24
+                            } else {
+                                if 44 + points.len() * 16 > LIMIT - out.len() {
+                                    return Err(TOO_LARGE.into());
+                                }
+                                out.extend_from_slice(&(points.len() as u32).to_le_bytes());
+                                scalars(&mut out, &[points[0].z, start.x, start.y, end.x, end.y])?;
+                                for p in points {
+                                    scalars(&mut out, &[p.x, p.y])?;
+                                }
+                                12
+                            }
+                        } else if spline.scenario != 1 || !(1..=15).contains(&degree)
+                            || n <= degree || n > 262144 || k != n + degree + 1
+                            || (!spline.weights.is_empty() && spline.weights.len() != n)
+                            || spline.weights.iter().any(|w| !w.is_finite() || *w < 1e-14)
+                            || spline.knots.windows(2).any(|p| p[0] > p[1])
+                            || spline.knots[degree] >= spline.knots[n]
+                        {
+                            0
+                        } else {
+                            if 10 + k * 8 + n * 32 > LIMIT - out.len() {
+                                return Err(TOO_LARGE.into());
+                            }
+                            out.extend_from_slice(&(degree as u16).to_le_bytes());
+                            out.extend_from_slice(&(k as u32).to_le_bytes());
+                            out.extend_from_slice(&(n as u32).to_le_bytes());
+                            scalars(&mut out, &spline.knots)?;
+                            for (i, p) in spline.control_points.into_iter().enumerate() {
+                                let weight = spline.weights.get(i).copied().unwrap_or(1.);
+                                scalars(&mut out, &[p.x, p.y, p.z, weight])?;
+                            }
+                            11
+                        }
+                    }
+                    _ => 0,
+                };
+                Ok(Some(kind))
+            })();
+            let encoded = match body.transpose() {
+                None => continue,
+                Some(result) => result,
             };
-            record.check_error().map_err(|e| format!("Invalid geometry {handle:x} type {code}: {e}"))?;
+            let kind = finish_geometry(encoded, record.check_error().is_ok(), display,
+                &mut out, start, code, handle)?;
+            if kind == INVALID_GEOMETRY {
+                count = count_before;
+                repairs = repairs_before;
+                pending_frame = None;
+            }
             if !required.is_empty() && required.binary_search(&handle).is_ok() {
                 if matches!(kind,0|27) || (id == drawing.model && code == OBJ_MTEXT && kind != 18)
                     || (id == drawing.model && code == OBJ_INSERT && !matches!(kind,22|23)) {
@@ -855,6 +937,12 @@ fn encode_blocks(
         out[members_offset..members_offset + 4].copy_from_slice(&count.to_le_bytes());
     }
     if remaining != 0 { return Err("Missing added geometry".into()); }
+    // Optional, aggregate-only diagnostic. Valid packets remain byte-identical.
+    if display && repairs != 0 {
+        if out.len() > LIMIT - 8 { return Err(TOO_LARGE.into()); }
+        out.extend_from_slice(b"FIX1");
+        out.extend_from_slice(&repairs.to_le_bytes());
+    }
     // A zero visible count alone can also mean all members were filtered.
     if drawing.blocks[&drawing.model].members.is_empty() { out.extend_from_slice(b"EMP1"); }
     out[count_offset..count_offset + 4].copy_from_slice(&(blocks.len() as u32).to_le_bytes());
@@ -947,7 +1035,11 @@ impl LargeLabel {
         })
     }
 
-    fn multi(mut t: entities::MTextData) -> Option<Self> {
+    fn multi(t: entities::MTextData) -> Option<Self> {
+        Self::multi_with_plane(t, false)
+    }
+
+    fn multi_with_plane(mut t: entities::MTextData, display: bool) -> Option<Self> {
         // The empty formatting group is an on-disk standalone marker. The
         // Android font selector expects the explicit Arial group at byte zero.
         if let Some(value) = t.value.strip_prefix(crate::box_note::STANDALONE) {
@@ -961,7 +1053,8 @@ impl LargeLabel {
             (t.insertion_point, t.x_direction)
         } else {
             let deviation = (t.normal - Vector3::UNIT_Z).length();
-            if !deviation.is_finite() || deviation > 1e-12 { return None; }
+            let tolerance = if display { 1e-8 } else { 1e-12 };
+            if !deviation.is_finite() || deviation > tolerance { return None; }
             let to_ocs = acadrust::types::Matrix3::arbitrary_axis(t.normal).transpose();
             (to_ocs * t.insertion_point, to_ocs * t.x_direction)
         };

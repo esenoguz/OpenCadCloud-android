@@ -158,8 +158,9 @@ fn prepare(d: &Drawing, layers: &HashSet<u64>, jobs: Vec<Job>) -> Answer {
             let Some((_, start)) = entity_header(d, layers, &mut last_layer, handle, code,
                 &mut record, out)? else { continue; };
             run.last_start = start - run.bytes.start;
-            out[start] = primitive_body(d, code, &mut record, out)?;
-            record.check_error().map_err(|e| format!("Invalid geometry {handle:x} type {code}: {e}"))?;
+            let body = primitive_body(d, code, &mut record, out);
+            out[start] = finish_geometry(body, record.check_error().is_ok(), true,
+                out, start, code, handle)?;
             run.bytes.end = out.len();
             run.visible += 1;
         }

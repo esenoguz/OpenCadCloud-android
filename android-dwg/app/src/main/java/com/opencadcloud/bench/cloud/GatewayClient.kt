@@ -753,6 +753,39 @@ class GatewayClient(
     fun attachmentLimit(project: String): Long =
         JSONObject(text("/api/project-options", project)).getLong("attachmentLimitMB") * 1024 * 1024
 
+    private fun moderationDirectory(project: String, path: String): List<RecordPrincipal> {
+        require(project.isNotBlank())
+        val users = JSONObject(text(path, project)).getJSONArray("users")
+        return (0 until users.length()).mapNotNull { index ->
+            val row = users.getJSONObject(index)
+            if (path == "/api/directory" && row.optBoolean("blockedByMe")) return@mapNotNull null
+            val id = row.getString("id")
+            RecordPrincipal("user", id, row.optString("name").ifBlank { id })
+        }.filter { it.id.isNotBlank() && it.id != accountId }.distinctBy { it.id }
+    }
+
+    internal fun moderationUsers(project: String) = moderationDirectory(project, "/api/directory")
+
+    internal fun blockedUsers(project: String) = moderationDirectory(project, "/api/chat-blocks")
+
+    internal fun setUserBlocked(project: String, user: String, blocked: Boolean) {
+        require(project.isNotBlank() && user.isNotBlank() && user != accountId)
+        val body = JSONObject().put("user", user).put("blocked", blocked)
+        check(JSONObject(text("/api/chat-blocks", project, body)).getBoolean("ok"))
+    }
+
+    internal fun reportContent(
+        project: String, kind: String, target: String, reason: String,
+        version: String = "", parent: String = "", resource: String = "",
+    ) {
+        require(project.isNotBlank() && target.isNotBlank() && reason.trim().length in 1..1000)
+        val body = JSONObject().put("kind", kind).put("target", target).put("reason", reason.trim())
+        if (version.isNotBlank()) body.put("version", version)
+        if (parent.isNotBlank()) body.put("parent", parent)
+        if (resource.isNotBlank()) body.put("resource", resource)
+        check(JSONObject(text("/api/chat-reports", project, body)).getString("id").isNotBlank())
+    }
+
     internal fun photoDirectory(project: String): List<PhotoRecipient> =
         photoRecipients(JSONObject(text("/api/directory", project)), accountId)
 

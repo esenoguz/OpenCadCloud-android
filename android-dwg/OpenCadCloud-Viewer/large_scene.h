@@ -1,5 +1,8 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdio>
 #include "simple_plan.h"
 #include "platform_log.h"
 #include "text/cad_tch_layout.h"
@@ -10,11 +13,14 @@
 #include <new>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 // OCL5 is borrowed from the read-only ACadRust decoder for the duration of
 // cadDecode. Repeated INSERTs share immutable records, retaining their own
 // placement and material ancestry.
 class LargeScene {
+  static constexpr uint8_t invalidGeometry = 46;
+  static constexpr uint8_t orientedHatch = 47;
   static constexpr uint32_t foreground = 0x01ffffff;
   static constexpr size_t maxPacket = 192ull << 20;
   static constexpr size_t maxSegments = 40000000;
@@ -56,6 +62,7 @@ class LargeScene {
       return read<uint32_t>();
     }
     void skipPayload(uint8_t kind) {
+      if (kind == invalidGeometry) { take(sizeof(int16_t) + sizeof(uint64_t) + 1); return; }
       if (kind == 38 || kind == 39) {
         require(read<uint8_t>() <= 1);
         take(12);
@@ -123,7 +130,7 @@ class LargeScene {
         take(40 + size_t(n) * 16);
         return;
       }
-      if (kind == 13 || kind == 14 || kind == 16 || kind == 31 || kind == 33 || kind == 34 || kind == 40 || kind == 41 || kind == 42 || kind == 43 || kind == 44 || kind == 45) {
+      if (kind == 13 || kind == orientedHatch || kind == 14 || kind == 16 || kind == 31 || kind == 33 || kind == 34 || kind == 40 || kind == 41 || kind == 42 || kind == 43 || kind == 44 || kind == 45) {
         take(read<uint32_t>());
         return;
       }
@@ -181,6 +188,7 @@ class LargeScene {
   double pointSize = 0;
   uint64_t model = 0;
   bool blankExternal = false;
+  uint32_t repairedBulges = 0;
   // Scratch space reused between polylines, never retained by the renderer.
   std::vector<ScenePoint2> points;
   std::vector<double> bulges;
@@ -938,7 +946,7 @@ class LargeScene {
     }
   }
 
-  static std::string missingType(uint16_t type) {
+  static std::string missingType(int type, bool includeCode = true) {
     if (type >= 20 && type <= 26) return "DIMENSION";
     switch (type) {
       case 1: return "TEXT";
@@ -947,19 +955,57 @@ class LargeScene {
       case 7: return "INSERT";
       case 8: return "MINSERT";
       case 15: case 16: case 29: case 30: return "POLYLINE";
+      case 17: return "ARC";
+      case 18: return "CIRCLE";
+      case 19: return "LINE";
+      case 27: return "POINT";
       case 28: return "3DFACE";
       case 31: return "SOLID";
       case 32: return "TRACE";
+      case 33: return "SHAPE";
+      case 34: return "VIEWPORT";
+      case 35: return "ELLIPSE";
       case 36: return "SPLINE";
       case 37: return "REGION";
       case 38: return "3DSOLID";
+      case 39: return "BODY";
+      case 40: return "RAY";
+      case 41: return "XLINE";
+      case 43: return "OLEFRAME";
       case 44: return "MTEXT";
       case 45: return "LEADER";
-      case 74: return "OLE2FRAME";
+      case 46: return "TOLERANCE";
       case 47: return "MLINE";
+      case 74: return "OLE2FRAME";
+      case 77: return "LWPOLYLINE";
       case 78: return "HATCH";
-      default: return "DWG_" + std::to_string(type);
+      default: return includeCode ? "DWG_" + std::to_string(type) : "DWG";
     }
+  }
+
+  // Count every visible placement exactly once. Only the first eight distinct
+  // records retain handles and numeric class IDs in the diagnostic keys.
+  std::array<std::pair<int16_t, uint64_t>, 8> invalidSamples{};
+  size_t invalidSampleCount = 0;
+
+  void reportInvalid(Scene& scene, Cursor item) {
+    const auto type = item.read<int16_t>();
+    const auto handle = item.read<uint64_t>();
+    const auto reason = item.read<uint8_t>();
+    require(handle && item.p == item.end && reason >= 1 && reason <= 3);
+    const std::string prefix = reason == 1 ? "NONFINITE_" : reason == 2 ? "NORMAL_" : "RECORD_";
+    const auto record = std::make_pair(type, handle);
+    const auto end = invalidSamples.begin() + invalidSampleCount;
+    if (std::find(invalidSamples.begin(), end, record) == end) {
+      if (invalidSampleCount == invalidSamples.size()) {
+        ++scene.skipped[prefix + missingType(type, false)];
+        return;
+      }
+      invalidSamples[invalidSampleCount++] = record;
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%llX", static_cast<unsigned long long>(handle));
+    ++scene.skipped[prefix + missingType(type) + "_0x" + hex];
   }
 
   void indexedMesh(Scene& scene, Mat frame, Cursor item) {
@@ -1122,7 +1168,7 @@ class LargeScene {
     for (uint32_t i = 0; i < block.count; ++i) {
       require(++scene.visited <= maxVisits);
       const auto kind = input.read<uint8_t>();
-      require(!attributes || kind == 0 || kind == 14);
+      require(!attributes || kind == 0 || kind == 14 || kind == invalidGeometry);
       const auto id = input.read<uint64_t>();
       const auto encoded = input.read<uint32_t>();
       const auto weight = input.read<uint8_t>();
@@ -1149,6 +1195,10 @@ class LargeScene {
       }
       if (hidden) {
         ++scene.skipped["hidden_layer"];
+        continue;
+      }
+      if (kind == invalidGeometry) {
+        reportInvalid(scene, item);
         continue;
       }
       if (!kind) {
@@ -1362,10 +1412,16 @@ class LargeScene {
           else scene.drawEllipse(&ellipse, frame);
           break;
         }
+        case orientedHatch:
         case 13: {
           item.take(4);
+          auto hatchFrame = frame;
+          if (kind == orientedHatch) {
+            const auto axis = item.normal();
+            hatchFrame = scene.projectedOcs(frame, axis, item.number());
+          }
           const auto beginHatch = std::chrono::steady_clock::now();
-          drawHatch(scene, frame, item, repeated || block.references >= 2);
+          drawHatch(scene, hatchFrame, item, repeated || block.references >= 2);
           scene.hatchNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now() - beginHatch).count();
           break;
@@ -1515,7 +1571,11 @@ public:
       if (found != blocks.end()) ++found->second.references;
     }
     require(blocks.count(model));
-    if (input.p != input.end) {
+    if (input.end - input.p == 8 && std::memcmp(input.p, "FIX1", 4) == 0) {
+      input.take(4);
+      repairedBulges = input.read<uint32_t>();
+      require(repairedBulges > 0 && repairedBulges <= maxPacket / 16);
+    } else if (input.p != input.end) {
       require(count == 1 && blocks.at(model).count == 0 && input.end - input.p == 4 &&
               std::memcmp(input.take(4), "EMP1", 4) == 0);
       blankExternal = true;
@@ -1541,7 +1601,9 @@ public:
       if (images.back() != '[') images += ',';
       images += '"' + name + '"';
     }
-    return images + R"(],"lineweightDisplay":)" + (lineweightDisplay ? "true" : "false") +
+    if (repairedBulges) images += R"(],"repairedBulges":)" + std::to_string(repairedBulges);
+    else images += ']';
+    return images + R"(,"lineweightDisplay":)" + (lineweightDisplay ? "true" : "false") +
            R"(,"fillMode":)" + (fillMode ? "true" : "false") +
            R"(,"linePlacements":)" + std::to_string(linePlacements) +
            R"(,"emptyTextPlacements":)" + std::to_string(emptyTextPlacements) +

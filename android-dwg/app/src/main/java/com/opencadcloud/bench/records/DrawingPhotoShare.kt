@@ -20,8 +20,9 @@ internal data class PhotoRecipient(val id: String, val name: String, val company
 internal fun photoRecipients(directory: JSONObject, self: String): List<PhotoRecipient> {
     val users = directory.getJSONArray("users")
     val labels = directory.optJSONObject("roleLabels")
-    return List(users.length()) {
+    return (0 until users.length()).mapNotNull {
         val row = users.getJSONObject(it)
+        if (row.optBoolean("chatBlocked")) return@mapNotNull null
         val role = row.optString("role")
         PhotoRecipient(row.getString("id"), row.getString("name"), row.optString("company"),
             role, labels?.optString(role, role) ?: role)
@@ -163,7 +164,13 @@ internal fun DrawingPhotoShare(
                                 items(rows) { option ->
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(option in selected, { if (it) selected.add(option) else selected.remove(option) })
-                                        Text(option.label)
+                                        Text(option.label, Modifier.weight(1f))
+                                        if (option.type == "user" && client != null) {
+                                            PersonActions(client, current.id, option.id, option.label) {
+                                                selected.remove(option)
+                                                people = people.filterNot { it.id == option.id }
+                                            }
+                                        }
                                     }
                                 }
                             }

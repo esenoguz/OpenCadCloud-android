@@ -970,7 +970,10 @@ fun GatewayFiles(
             } else {
                 if (state.project!!.name != "Mevcut proje")
                     Text(state.project!!.uiName() + state.path.joinToString("") { " / ${it.name}" })
-                Spacer(Modifier.height(16.dp))
+                val selectedProject = state.project!!.id
+                val activeClient = state.client
+                if (!state.offlineSelection && activeClient != null) CloudPeople(activeClient, selectedProject)
+                else Spacer(Modifier.height(16.dp))
                 val parent = state.path.lastOrNull()?.id ?: "root"
                 val children = state.folders.filter {
                     it.parent == parent || (parent == "root" && it.parent.isEmpty())
@@ -1026,6 +1029,8 @@ fun GatewayFiles(
                                 )
                             else {
                                 val status = state.fileStates[d.id]
+                                if (activeClient != null)
+                                    ReportContent(activeClient, selectedProject, ReportTarget("file", d.id, d.name))
                                 val label =
                                     when (status) {
                                         "offline" -> ui("Çevrimdışı hazır")

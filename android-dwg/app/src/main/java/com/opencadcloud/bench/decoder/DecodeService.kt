@@ -8,6 +8,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 
+// Phase metadata belongs to the drawing job. Log only known pipeline states.
+internal fun diagnosticPhase(phase: String): String = when (phase) {
+    "decode", "geometry", "cache" -> phase
+    else -> "unknown"
+}
+
 object NativeEngine {
     init {
         System.loadLibrary("opencadcloud")
@@ -172,12 +178,12 @@ open class DecodeService : Service() {
                         if (!BuildConfig.PRODUCTION && ++memorySample % 20 == 0)
                             android.util.Log.i(
                                 "OpenCadCloudMemory",
-                                "phase=$phase usedMb=${used/1048576} budgetMb=${budgetMb.get()} availableMb=${info.availMem/1048576} lowMemory=${info.lowMemory}",
+                                "phase=${diagnosticPhase(phase)} usedMb=${used/1048576} budgetMb=${budgetMb.get()} availableMb=${info.availMem/1048576} lowMemory=${info.lowMemory}",
                             )
                         if (info.lowMemory || used > budgetMb.get() * 1024L * 1024L) {
                             android.util.Log.e(
                                 "OpenCadCloudMemory",
-                                "STOP phase=$phase usedMb=${used/1048576} budgetMb=${budgetMb.get()} availableMb=${info.availMem/1048576} lowMemory=${info.lowMemory}",
+                                "STOP phase=${diagnosticPhase(phase)} usedMb=${used/1048576} budgetMb=${budgetMb.get()} availableMb=${info.availMem/1048576} lowMemory=${info.lowMemory}",
                             )
                             val phase =
                                 when (

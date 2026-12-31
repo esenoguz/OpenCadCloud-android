@@ -34,6 +34,7 @@ internal fun AttachmentPreview(
     previews: List<Pair<String, String>>? = null,
     onView: ((String) -> Unit)? = null,
     downloads: Map<String, () -> Unit> = emptyMap(),
+    report: (@Composable (String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var viewing by remember(uris) { mutableStateOf<String?>(null) }
@@ -97,6 +98,7 @@ internal fun AttachmentPreview(
                             name, Modifier.weight(1f), if (photo) uri else null,
                             action, editing = photo && onEdit != null,
                             remove = onRemove?.let { callback -> { callback(uri) } },
+                            report = { report?.invoke(uri) },
                         )
                     }
                     if (row.size < columns) Spacer(Modifier.weight(1f))
@@ -130,6 +132,7 @@ internal fun AttachmentCard(
     editing: Boolean = false,
     remove: (() -> Unit)? = null,
     showType: Boolean = true,
+    report: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(modifier, shape = RoundedCornerShape(16.dp), color = colors.surfaceVariant) {
@@ -156,6 +159,7 @@ internal fun AttachmentCard(
                 val type = name.substringAfterLast('.', "").takeIf { it.length in 1..8 }
                 if (showType) Text(type?.uppercase(java.util.Locale.ROOT) ?: ui("Dosya"),
                     fontSize = 12.sp, color = colors.onSurfaceVariant)
+                report?.invoke()
             }
             if (editing) Glyph("edit", colors.primary)
             else if (open != null && photo == null) Glyph("download", colors.primary)

@@ -10,6 +10,7 @@ import org.junit.Test
 class DrawingPhotoShareTest {
     @Test fun overlappingGroupsAndCompanyNeverRepeatRecipientsOrIncludeSender() {
         val data = JSONObject("""{"roleLabels":{"engineer":"Engineer"},"users":[
+            {"id":"blocked","name":"Blocked","company":"A","role":"engineer","chatBlocked":true},
             {"id":"own","name":"Own","company":"A","role":"engineer"},
             {"id":"1","name":"One","company":"A","role":"engineer"},
             {"id":"2","name":"Two","company":"B","role":"engineer"},

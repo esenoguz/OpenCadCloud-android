@@ -1,4 +1,4 @@
-# OpenCadCloud Android 1.1.2 | Corresponding source
+# OpenCadCloud Android 1.1.5 | Corresponding source
 
 Original OpenCadCloud code in this release is licensed under MPL-2.0.
 See LICENSE, NOTICE.md and android-dwg/app/src/main/assets/licenses/INDEX.txt.
@@ -6,12 +6,19 @@ Individual components retain their own notices and terms. The DWG and font
 provenance records are in verification/. The source archive includes the
 pinned ACadRust library sources and Rust dependency archives.
 
-This release follows Android 1.1.1. It updates pen snapping, inline markup
-editing, navigation and preferences. Earlier releases retain their original
-licenses. The ACadRust revision and font inputs are unchanged.
+This release adds display recovery for damaged geometry, support for
+near-planar multiline text and hatch planes, and calibrated Arial Narrow
+fallback widths. Write verification remains strict. Keep the R8 mapping
+with the signed bundle for crash analysis.
 
-The Play build uses com.opencadcloud.dwgviewer 1.1.2 (10102). The lab
-package is com.opencadcloud.acadrust.lab 1.1.2 (2). The lab and Play
+Fresh DWG opens with selected failures or omissions may send automatic
+diagnostic counts over HTTPS, including for local files. Each payload
+contains only the app version, format revision, object category, issue
+code and capped count. The service keeps daily totals for 30 days.
+See https://opencadcloud.com/privacy for details.
+
+The Play build uses com.opencadcloud.dwgviewer 1.1.5 (10105). The lab
+package is com.opencadcloud.acadrust.lab 1.1.5 (2). The lab and Play
 application IDs, signing keys and diagnostic capabilities differ.
 
 ## Build and install

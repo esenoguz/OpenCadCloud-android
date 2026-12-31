@@ -28,8 +28,17 @@ class LabTransfers : Instrumentation() {
         val report = Bundle()
         try {
             check(targetContext.packageName == "com.opencadcloud.acadrust.lab")
+            if (sceneCheck == "diagnostic-phase") {
+                for (value in listOf("decode", "geometry", "cache")) check(diagnosticPhase(value) == value)
+                for (value in listOf("", "source.dwg", "decode\r\ncache", "cache\u2028extra", "a\tb")) {
+                    check(diagnosticPhase(value) == "unknown")
+                }
+                report.putString("diagnosticPhase", "PASS")
+                finish(Activity.RESULT_OK, report)
+                return
+            }
             if (sessionStorageOnly) {
-                checkSessionStorage(targetContext)
+                report.putString("sessionProvider", checkSessionStorage(targetContext))
                 report.putString("sessionStorage", "PASS")
                 finish(Activity.RESULT_OK, report)
                 return

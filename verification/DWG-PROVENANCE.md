@@ -1,4 +1,4 @@
-# DWG source provenance for Android 1.1.2
+# DWG source provenance for Android 1.1.5
 
 The 587 snapshot (`30412bc4`) pins [ACadRust 855065a2](https://github.com/hakanaktt/acadrust/tree/855065a2b1edf520de254648a0af27902e5f1392) in `cad-core/Cargo.lock`. The upstream manifest declares MPL-2.0. The following observations cover that revision and the viewer sources. They do not establish clearance for relicensing.
 

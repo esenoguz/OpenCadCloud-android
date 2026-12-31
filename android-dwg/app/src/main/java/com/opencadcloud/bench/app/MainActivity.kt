@@ -1459,8 +1459,13 @@ class MainActivity : ComponentActivity() {
             drawing?.clear(keepFrame = keepTab)
             if (!keepTab && !ramRetry) drawing?.prepareDevice()
         }
+        var diagnosticVersion: String? = null
+        fun decodeFailure(reason: String) {
+            diagnosticVersion?.let { AnonymousDwg.failed(it, reason) }
+        }
         val timedOut = Runnable {
             if (id == serial && busy) {
+                decodeFailure("timeout")
                 requests.cancel()
                 releaseDecoder()
                 busy = false
@@ -1470,6 +1475,7 @@ class MainActivity : ComponentActivity() {
         }
         var retireDecode: ((Boolean) -> Unit)? = null
         val connection = DecodeConnection(this, { retireDecode?.invoke(it) }, lost = { reason ->
+            if (id == serial && busy) decodeFailure("decoder")
             decoder = null
             main.removeCallbacks(timedOut)
             requests.cancel()
@@ -1792,6 +1798,7 @@ class MainActivity : ComponentActivity() {
                     val broker = DecodeFileBroker(this@MainActivity, input, output, ram, outlines)
                     val packetWriter = if (ram == null && staged.tryExternalReader)
                         ModelPackets.writer(originalHash) else null
+                    if (!quiet && layerRequest == null) diagnosticVersion = staged.signature
                     val layerData = StringBuilder()
                     fun receive(code: Int, b: Bundle?) {
                         if (id != serial) return
@@ -1821,12 +1828,16 @@ class MainActivity : ComponentActivity() {
                             busy = false
                             finishOpen()
                             status = b?.getString("error") ?: "Motor hatası"
+                            if (!exhausted) decodeFailure(status)
                             return
                         }
                         worker.execute {
                             try {
                                 val json = JSONObject(b!!.getString("json")!!)
-                                if (json.has("error")) error(json.getString("error"))
+                                if (json.has("error")) {
+                                    if (id == serial) decodeFailure("scene")
+                                    error(json.getString("error"))
+                                }
                                 if (layerData.isNotEmpty()) {
                                     val metadata = JSONObject(layerData.toString())
                                     for (key in listOf("layers", "gpuMaterials", "gpuMasks")) {
@@ -1840,6 +1851,7 @@ class MainActivity : ComponentActivity() {
                                 json.put("responseMs", responseMs)
                                 json.put("prepareStartMs", SystemClock.elapsedRealtime() - started)
                                 val snaps = display(json, false)
+                                if (id == serial) diagnosticVersion?.let { AnonymousDwg.decoded(it, json) }
                                 if (metadata != null && id == serial) {
                                     broker.commitOutlines()
                                     if (json.optString("dwgReader") == "ACadRust") packetWriter?.publish()

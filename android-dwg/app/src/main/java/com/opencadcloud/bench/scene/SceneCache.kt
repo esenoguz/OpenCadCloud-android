@@ -17,7 +17,7 @@ internal fun ByteArray.digestHex(): String {
 
 /** Evict complete content-addressed groups, never a single file from a valid scene. */
 object SceneCache {
-    internal const val BLOCK_FORMAT = 55
+    internal const val BLOCK_FORMAT = 57
     // Only a scheduling hint. A recent folder may still carry its old digest
     // after editing, and the sidecar is not known until the DWG has been read.
     internal fun candidateKey(recentRoot: File, aliases: List<File>, size: Long, speculate: Boolean = false): String? {

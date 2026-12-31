@@ -277,7 +277,17 @@ internal fun RecordDetails(
             Text(ui("Yeniden dene"))
         }
     }
+    val kind = when (record.kind) {
+        "Görev" -> "task"
+        "Not" -> "note"
+        else -> "issue"
+    }
+    val version = if (kind == "issue") record.fields["_version"].orEmpty() else ""
     if (!activity) {
+        if (connected && client != null) {
+            val title = remote?.optString("title").orEmpty().ifBlank { record.fields["Başlık"].orEmpty() }
+            ReportContent(client, record.project, ReportTarget(kind, record.remote, title, version))
+        }
         val localNote = record.kind == "Not" && record.remote.isBlank()
         val fields = if (localNote) {
             listOf("Başlık" to "", "Not metni" to "")
@@ -383,6 +393,12 @@ internal fun RecordDetails(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(event.optString("text"))
+                        if (connected && client != null && kind != "note") {
+                            val label = event.optString("author") + " · " + event.optString("text")
+                            ReportContent(client, record.project, ReportTarget(
+                                "comment", event.optString("id"), label, version, kind, record.remote,
+                            ))
+                        }
                         val attachments = event.optJSONArray("attachments")
                         if (attachments != null)
                             ServerAttachments(attachments, record, client, ::openAttachment)

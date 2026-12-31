@@ -150,7 +150,6 @@ class MarkupService : Service() {
                             android.util.Log.w(
                                 "OpenCadCloudMarkup",
                                 "Preservation gate rejected output",
-                                error,
                             )
                         if (finished.compareAndSet(false, true))
                             reply.send(

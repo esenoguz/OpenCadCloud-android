@@ -150,6 +150,11 @@ internal fun ServerAttachments(
                     "",
                     previews = files.toList(),
                     onView = { path -> selected = File(path) },
+                    report = { path ->
+                        // Failed downloads leave gaps, so use the original page index.
+                        val item = visible[current][File(path).name.toInt()]
+                        ReportAttachment(client, record, item)
+                    },
                 )
             if (failed) TextButton({ retry++ }) { Text(ui("Yeniden dene")) }
         }
@@ -163,6 +168,14 @@ internal fun ServerAttachments(
             }
     }
     attachments.filterNot { isPhotoAttachment(it) || it.optString("id") in hiddenDocuments }.forEach { item ->
-        AttachmentCard(item.optString("name"), Modifier.padding(top = 10.dp), open = { open(item) })
+        AttachmentCard(item.optString("name"), Modifier.padding(top = 10.dp), open = { open(item) },
+            report = { ReportAttachment(client, record, item) })
     }
+}
+
+@Composable
+private fun ReportAttachment(client: GatewayClient?, record: LocalRecord, item: JSONObject) {
+    if (client == null || client.accountId != record.owner || record.remote.isBlank()) return
+    ReportContent(client, record.project,
+        ReportTarget("attachment", item.optString("id"), item.optString("name")))
 }

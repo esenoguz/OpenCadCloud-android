@@ -295,6 +295,7 @@ object NativeText {
         }
         val char = key.char
         paint.typeface = key.face
+        if (paint.textScaleX != key.width) paint.textScaleX = key.width
         val path = Path()
         val originalAdvance: Float
         if (key.gbcBig) {
@@ -478,6 +479,9 @@ object NativeText {
             // A scoped TrueType request falls through to the Unicode renderer.
             val runFont = style.font ?: declaredFont
             val inheritsFont = !useBoxFace && runFont == declaredFont
+            val narrow = !useBoxFace && (runFont == "arialn.ttf" || runFont == "arial narrow" ||
+                runFont == "arialn" || runFont == "arialnb.ttf" || runFont == "arialni.ttf" ||
+                runFont == "arialnbi.ttf")
             val gbcBig = inheritsFont && hasBigFont
             fun stroke(char: String): CadTextGlyphs.Glyph? {
                 if (useBoxFace) return null
@@ -522,7 +526,16 @@ object NativeText {
                             }
                             else -> defaultFace
                         }
-                    return glyph(GlyphKey(char, face, size, widthScale, spacing, bigCell))
+                    // The bundled sans fallback is wider than Arial Narrow. Use the
+                    // same calibrated advance and outline for word layout and drawing.
+                    val width = if (narrow && face === defaultFace && code <= 0x024f) {
+                        widthScale * when {
+                            Character.isUpperCase(code) -> .83f
+                            Character.isLowerCase(code) -> .75f
+                            else -> .80f
+                        }
+                    } else widthScale
+                    return glyph(GlyphKey(char, face, size, width, spacing, bigCell))
                 }
                 // Measure whole words only for bounded paragraphs. Keep the original
                 // double sum for wrap decisions and float accumulation for placement.
