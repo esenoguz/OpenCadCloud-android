@@ -1,4 +1,4 @@
-# OpenCadCloud Android 1.1.5 | Corresponding source
+# OpenCadCloud Android 1.1.7 | Corresponding source
 
 Original OpenCadCloud code in this release is licensed under MPL-2.0.
 See LICENSE, NOTICE.md and android-dwg/app/src/main/assets/licenses/INDEX.txt.
@@ -6,10 +6,18 @@ Individual components retain their own notices and terms. The DWG and font
 provenance records are in verification/. The source archive includes the
 pinned ACadRust library sources and Rust dependency archives.
 
-This release adds display recovery for damaged geometry, support for
+The main action bar hides while the keyboard is visible. The cloud
+browser excludes the current folder from its own children. Temporary
+cloud downloads and photo previews have tighter lifecycle controls.
+
+The viewer includes display recovery for damaged geometry, support for
 near-planar multiline text and hatch planes, and calibrated Arial Narrow
 fallback widths. Write verification remains strict. Keep the R8 mapping
 with the signed bundle for crash analysis.
+
+Automatic diagnostic reporting is on by default. To disable it, turn off
+Settings > Privacy > Send anonymous error reports. This also cancels
+pending reports. It does not affect manual submissions.
 
 Fresh DWG opens with selected failures or omissions may send automatic
 diagnostic counts over HTTPS, including for local files. Each payload
@@ -17,14 +25,14 @@ contains only the app version, format revision, object category, issue
 code and capped count. The service keeps daily totals for 30 days.
 See https://opencadcloud.com/privacy for details.
 
-The Play build uses com.opencadcloud.dwgviewer 1.1.5 (10105). The lab
-package is com.opencadcloud.acadrust.lab 1.1.5 (2). The lab and Play
+The Play build uses com.opencadcloud.dwgviewer 1.1.7 (10107). The lab
+package is com.opencadcloud.acadrust.lab 1.1.7 (2). The lab and Play
 application IDs, signing keys and diagnostic capabilities differ.
 
 ## Build and install
 
 On Windows use PowerShell 7.3+, JDK 17, Gradle 8.11.1, Android SDK 36,
-build tools 35.0.0, CMake 3.22.1, NDK 27.2.12479018 and Rust/Cargo
+build tools 35.0.0, CMake 3.22.1, NDK 30.0.16248370 and Rust/Cargo
 1.100.0 with the aarch64-linux-android target. Set JAVA_HOME, GRADLE_HOME,
 ANDROID_HOME and put cargo and rustc on PATH. Use a short checkout path.
 From android-dwg run:
@@ -63,6 +71,12 @@ installing rust-docs. To check Maven licenses with Python 3.11+, make a
 
     gradle -q -PplayProduction=true -I ../verification/runtime-licenses.gradle :app:runtimeLicenseInputs > ../.local/license-inputs.txt
     python ../verification/android-notices.py --check
+
+For lab packages only, use separate inputs and an asset overlay. Omit
+--check to regenerate the lab inventory without changing Play notices.
+
+    gradle -q -I ../verification/runtime-licenses.gradle :app:runtimeLicenseInputs > ../.local/license-inputs-lab.txt
+    python ../verification/android-notices.py --lab --check
 
 Make the matching archive available with each distributed binary at
 no extra charge. Provide the actual source download link alongside the

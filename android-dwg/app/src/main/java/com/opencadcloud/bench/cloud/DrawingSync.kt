@@ -1348,7 +1348,7 @@ internal class DrawingSync(
             val service = ComponentName(context, DrawingSyncService::class.java)
             if (replace) {
                 scheduler.cancel(7401)
-                scheduler.cancel(7402)
+                scheduler.cancel(PERIODIC_SYNC_JOB)
                 scheduler.cancel(PHOTO_JOB)
             }
             fun network(builder: JobInfo.Builder): JobInfo.Builder {
@@ -1375,9 +1375,9 @@ internal class DrawingSync(
                         .setPersisted(true)
                         .build()
                 )
-            if (scheduler.getPendingJob(7402) == null)
+            if (scheduler.getPendingJob(PERIODIC_SYNC_JOB) == null)
                 scheduler.schedule(
-                    network(JobInfo.Builder(7402, service))
+                    network(JobInfo.Builder(PERIODIC_SYNC_JOB, service))
                         .setPeriodic(15 * 60_000L)
                         .setPersisted(true)
                         .build()
@@ -1385,6 +1385,8 @@ internal class DrawingSync(
         }
     }
 }
+
+private const val PERIODIC_SYNC_JOB = 7402
 
 class DrawingSyncService : JobService() {
     private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -1397,6 +1399,14 @@ class DrawingSyncService : JobService() {
         worker.execute {
             var retry = false
             try {
+                // A previous process's downloads may still be too new at startup.
+                if (params.jobId == PERIODIC_SYNC_JOB && !cancelled.get()) {
+                    try {
+                        DrawingDownloadScratch.expire(cacheDir)
+                    } catch (_: SecurityException) {
+                        // Retry on the next periodic run without disrupting sync.
+                    }
+                }
                 val sessions = CloudSessionStore(this)
                 val revision = sessions.sessionRevision()
                 val client = GatewayClient(CLOUD_ORIGIN)

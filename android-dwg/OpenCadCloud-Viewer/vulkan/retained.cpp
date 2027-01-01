@@ -2677,7 +2677,7 @@ public:
 #endif
 };
 void error(JNIEnv *e, const std::exception &x) {
-  __android_log_print(ANDROID_LOG_ERROR, "RetainedVulkan", "%s", x.what());
+  __android_log_write(ANDROID_LOG_ERROR, "RetainedVulkan", "Vulkan operation failed");
   e->ThrowNew(e->FindClass("java/lang/IllegalStateException"), x.what());
 }
 } // namespace

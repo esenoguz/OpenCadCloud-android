@@ -28,6 +28,66 @@ class LabTransfers : Instrumentation() {
         val report = Bundle()
         try {
             check(targetContext.packageName == "com.opencadcloud.acadrust.lab")
+            if (sceneCheck == "glyph-path") {
+                val probe = java.io.File.createTempFile("glyph-check-", ".dwg", targetContext.cacheDir)
+                try {
+                    NativeText.initialize(targetContext.assets, probe, org.json.JSONObject())
+                    val edges = NativeText.outline("Ö8Ç", 0.0, "fixture", 10.0)
+                    check(edges.size > 4 && (edges.size - 4) % 6 == 0 && edges.all { it.isFinite() })
+                    check(edges[2] > edges[0] && edges[3] > edges[1])
+                    val path = android.graphics.Path()
+                    for (i in 4 until edges.size step 6) {
+                        path.moveTo(edges[i], edges[i + 1])
+                        path.lineTo(edges[i + 2], edges[i + 3])
+                    }
+                    val bitmap = android.graphics.Bitmap.createBitmap(256, 128, android.graphics.Bitmap.Config.ARGB_8888)
+                    try {
+                        val matrix = android.graphics.Matrix()
+                        matrix.setRectToRect(android.graphics.RectF(edges[0], edges[1], edges[2], edges[3]),
+                            android.graphics.RectF(4f, 4f, 252f, 124f), android.graphics.Matrix.ScaleToFit.CENTER)
+                        path.transform(matrix)
+                        android.graphics.Canvas(bitmap).drawPath(path, android.graphics.Paint().apply {
+                            style = android.graphics.Paint.Style.STROKE
+                            strokeWidth = 2f
+                        })
+                        val pixels = IntArray(256 * 128)
+                        bitmap.getPixels(pixels, 0, 256, 0, 0, 256, 128)
+                        check(pixels.count { it != 0 } > 100)
+                        report.putInt("glyphEdges", (edges.size - 4) / 6)
+                    } finally {
+                        bitmap.recycle()
+                    }
+                } finally {
+                    probe.delete()
+                }
+                report.putString("glyphPath", "PASS")
+                finish(Activity.RESULT_OK, report)
+                return
+            }
+            if (sceneCheck == "pending-dialog") {
+                checkPendingDialog()
+                report.putString("pendingDialog", "PASS")
+                finish(Activity.RESULT_OK, report)
+                return
+            }
+            if (sceneCheck == "pending-acceptance") {
+                checkPendingAcceptance()
+                report.putString("pendingAcceptance", "PASS")
+                finish(Activity.RESULT_OK, report)
+                return
+            }
+            if (sceneCheck == "pending-drawing") {
+                runOnMainSync { checkPendingDrawing(targetContext.cacheDir) }
+                report.putString("pendingDrawing", "PASS")
+                finish(Activity.RESULT_OK, report)
+                return
+            }
+            if (sceneCheck == "download-scratch") {
+                checkDownloadScratch(targetContext.cacheDir)
+                report.putString("downloadScratch", "PASS")
+                finish(Activity.RESULT_OK, report)
+                return
+            }
             if (sceneCheck == "diagnostic-phase") {
                 for (value in listOf("decode", "geometry", "cache")) check(diagnosticPhase(value) == value)
                 for (value in listOf("", "source.dwg", "decode\r\ncache", "cache\u2028extra", "a\tb")) {

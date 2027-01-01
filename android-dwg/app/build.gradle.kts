@@ -5,7 +5,7 @@ import kotlin.math.abs
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id("org.jetbrains.kotlin.plugin.compose") }
 val production = providers.gradleProperty("playProduction").orNull == "true"
 if (production) {
-    val labOptions = listOf("labRelease", "labTransfers", "readerBench", "profileReader",
+    val labOptions = listOf("labNdk30", "labRelease", "labTransfers", "readerBench", "profileReader",
         "rustDev", "sceneChecks", "snapReplay", "ramFirst", "parallelPrepare")
     check(labOptions.none { providers.gradleProperty(it).isPresent }) {
         "Build Play bundles without lab or profiling overrides"
@@ -19,7 +19,8 @@ android {
  sourceSets.getByName("main").jniLibs.setSrcDirs(emptyList<String>())
  namespace = "com.opencadcloud.bench"
  compileSdk = 36
- ndkVersion = "27.2.12479018"
+ ndkVersion = if (production || providers.gradleProperty("labNdk30").orNull == "true")
+     "30.0.16248370" else "27.2.12479018"
  defaultConfig {
   applicationId = if (production) "com.opencadcloud.dwgviewer" else "com.opencadcloud.acadrust.lab"
   buildConfigField("boolean", "PRODUCTION", production.toString())
@@ -27,8 +28,8 @@ android {
   manifestPlaceholders["appLabel"] = "OpenCadCloud DWG Viewer"
   minSdk = 26
   targetSdk = 36
-  versionCode = if (production) 10105 else 2
-  versionName = "1.1.5"
+  versionCode = if (production) 10107 else 2
+  versionName = "1.1.7"
   val readerBench = !production && providers.gradleProperty("readerBench").orNull == "true"
   buildConfigField("boolean", "READER_BENCH", readerBench.toString())
   buildConfigField("boolean", "RAM_FIRST", providers.gradleProperty("ramFirst").orElse("true").get())
@@ -55,6 +56,11 @@ android {
 
  sourceSets.getByName("main").java.srcDirs("../OpenCadCloud-Viewer/text/java", "../OpenCadCloud-Viewer/text/android")
  sourceSets.getByName("main").java.srcDir(if (production) "src/play/java" else "src/lab/java")
+ if (!production) {
+  for (variant in listOf("debug", "release")) {
+   sourceSets.getByName(variant).assets.srcDir("src/lab/assets")
+  }
+ }
  sourceSets.getByName("debug").jniLibs.setSrcDirs(emptyList<String>())
  externalNativeBuild { cmake { path = file("../OpenCadCloud-Viewer/CMakeLists.txt"); version = "3.22.1" } }
  buildTypes {
@@ -75,10 +81,12 @@ android {
  kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
- implementation("androidx.camera:camera-camera2:1.4.2")
- implementation("androidx.camera:camera-view:1.4.2")
+ val cameraVersion = if (production) "1.4.2" else "1.7.0"
+ val graphicsPathVersion = if (production) "1.0.1" else "1.1.0"
+ implementation("androidx.camera:camera-camera2:$cameraVersion")
+ implementation("androidx.camera:camera-view:$cameraVersion")
  implementation("androidx.exifinterface:exifinterface:1.3.7")
- implementation("androidx.graphics:graphics-path:1.0.1")
+ implementation("androidx.graphics:graphics-path:$graphicsPathVersion")
  testImplementation("junit:junit:4.13.2")
  testImplementation("org.json:json:20240303")
  implementation("androidx.activity:activity-compose:1.10.1")
@@ -201,7 +209,7 @@ android.sourceSets.getByName("main").jniLibs.srcDir(rustOutput)
 val cadTarget = rootProject.file("../cad-core/target")
 val buildCadCore = tasks.register<Exec>("buildCadCore") {
     workingDir(rootProject.file("../cad-core"))
-    val ndk = android.sdkDirectory.resolve("ndk/27.2.12479018")
+    val ndk = android.sdkDirectory.resolve("ndk/" + requireNotNull(android.ndkVersion))
     val linker = ndk.resolve("toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang.cmd")
     // Use the same physical NDK path as direct ARM64 builds. A junction
     // spelling change invalidates Cargo's linker fingerprint for all crates.

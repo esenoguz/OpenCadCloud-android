@@ -2,6 +2,9 @@
     <application>
         <activity android:name="com.opencadcloud.bench.LoginCheckActivity" android:exported="false" />
         <activity android:name="com.opencadcloud.bench.AttachmentReviewActivity" android:exported="false" />
+        <activity android:name="com.opencadcloud.bench.PendingAcceptanceActivity" android:exported="false"
+            android:excludeFromRecents="true" android:taskAffinity="${applicationId}.pendingAcceptance"
+            android:showWhenLocked="true" android:turnScreenOn="true" />
     </application>
     <instrumentation
         android:name="com.opencadcloud.bench.LabTransfers"

@@ -163,7 +163,7 @@ internal class FolderSync(
                     throw java.io.InterruptedIOException("Klasör eşitlemesi durduruldu.")
                 checkAccount()
                 if (sync.cached(project, drawing.id, client.accountId) != null) continue
-                val target = File.createTempFile("folder-", ".dwg", context.cacheDir)
+                val target = DrawingDownloadScratch.create(context.cacheDir)
                 try {
                     client.download(project, drawing, target) {}
                     sync.bind(client, project, drawing, target, id,

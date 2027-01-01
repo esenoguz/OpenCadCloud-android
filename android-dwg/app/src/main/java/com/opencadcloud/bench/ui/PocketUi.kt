@@ -70,6 +70,7 @@ private fun BoxScope.DockPanels(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PocketUi(
     filename: String,
@@ -148,6 +149,7 @@ internal fun PocketUi(
     }
     var history by rememberSaveable { mutableStateOf(listOf<String>()) }
     val layout = LocalAppLayout.current
+    val keyboardVisible = WindowInsets.isImeVisible
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     val filesLocation = rememberFilesLocation()
@@ -957,7 +959,7 @@ internal fun PocketUi(
                             start = if (cloudTab) 18.dp else layout.edge * 1.8f,
                             end = if (cloudTab) 18.dp else layout.edge * 1.8f,
                             top = if (cloudTab) 18.dp else layout.gap * 2,
-                            bottom = layout.contentBottom,
+                            bottom = if (keyboardVisible) layout.gap else layout.contentBottom,
                         )
                 ) {
                     if (cloudTab) LibraryHeader(LibraryTab.CLOUD, ::selectLibraryTab)
@@ -1306,7 +1308,8 @@ internal fun PocketUi(
                 DrawingBackgroundDialog(theme, onTheme) { backgroundDialog = false }
             val trackingActions = popup && page == "viewer" && loaded && !busy && !saving
             val fileActions = page == "viewer" && tool == "fileActions"
-            val noticeBottom = if (trackingActions || fileActions) layout.popupBottom + layout.actionHeight
+            val noticeBottom = if (keyboardVisible) 0.dp
+                else if (trackingActions || fileActions) layout.popupBottom + layout.actionHeight
                 else layout.dockHeight + layout.dockBottom
             if (page == "viewer" && !loaded && !busy && status != "DWG seçerek başlayın")
                 Text(
@@ -1364,7 +1367,7 @@ internal fun PocketUi(
                     onPinShortcut = onPinShortcut,
                 )
             if (
-                !LocalMarkupCanvas.current.value && !measuring && !(page == "viewer" &&
+                !keyboardVisible && !LocalMarkupCanvas.current.value && !measuring && !(page == "viewer" &&
                     (tool == "cloudMarkup" || tool == "mtext" || tool == "pen" || tool == "drawMenu" ||
                         tool == "edit" || tool == "photos" || draftTool != null))
             ) DockPanels(page, retainMenu, { route == "hub" }) { dockPage ->

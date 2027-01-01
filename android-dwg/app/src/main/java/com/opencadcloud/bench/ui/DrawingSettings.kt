@@ -1,6 +1,8 @@
 package com.opencadcloud.bench
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.AbsoluteAlignment
@@ -100,6 +102,25 @@ internal fun DrawingSettings(
                     .apply()
             },
         )
+    }
+    Text(ui("Gizlilik"), Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleMedium)
+    var reports by remember { mutableStateOf(AnonymousDwg.enabled) }
+    Row(
+        Modifier.fillMaxWidth().toggleable(value = reports, role = Role.Switch) {
+            AnonymousDwg.setEnabled(context, it)
+            reports = it
+        }.padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(ui("Anonim hata raporları gönder"))
+            Text(
+                ui("DWG sorunlarını çözmek için teknik veriler otomatik gönderilir. Çizimler ve kişisel bilgiler rapora eklenmez."),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = reports, onCheckedChange = null)
     }
     SupportEntry()
     DeleteAccountEntry()

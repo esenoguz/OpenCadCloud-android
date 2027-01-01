@@ -55,14 +55,16 @@ internal fun BoxScope.DrawingPhotos(
     var sharing by remember { mutableStateOf(emptyList<DrawingPhoto>()) }
     var error by remember { mutableStateOf(false) }
     var pending by remember { mutableIntStateOf(0) }
-    val shots = remember { mutableStateMapOf<String, DrawingPhoto>() }
+    val previews = remember(cameraTarget) { CameraPreviews() }
+    DisposableEffect(previews) { onDispose { previews.close() } }
+    val shots = remember(previews) { mutableStateMapOf<String, DrawingPhoto>() }
 
     var edits by remember(store) { mutableIntStateOf(0) }
     var status by remember(store) { mutableStateOf<String?>(null) }
     val epoch by photoChanges.collectAsState()
-    fun update(change: () -> Unit) {
+    fun update(change: () -> Unit): kotlinx.coroutines.Job {
         pending++
-        scope.launch {
+        return scope.launch {
             try {
                 lock.withLock {
                     photos = withContext(Dispatchers.IO) {
@@ -144,23 +146,21 @@ internal fun BoxScope.DrawingPhotos(
         angle = target.angle
         return true
     }
-    fun add(target: PhotoImportTarget, values: List<String>) {
+    fun add(target: PhotoImportTarget, values: List<String>, capture: java.io.File? = null) {
         gallery = true
+        var imported = false
         update {
             val publication = PhotoPublication(sessions, account, target, binding)
             for (value in values) {
                 val saved = store.add(target.x, target.y, value, target.angle, publication)
-                if (value.startsWith("/")) {
+                if (capture != null) {
                     androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { shots[value] = saved }
+                    imported = true
                 }
             }
-        }
-    }
-    // Only camera captures use private temporary paths. Picker results are content URIs.
-    LaunchedEffect(camera, pending) {
-        if (!camera && pending == 0) {
-            shots.keys.toList().forEach { java.io.File(it).delete() }
-            shots.clear()
+        }.invokeOnCompletion {
+            // Also runs when cancelled before the lock or before launch.
+            if (capture != null) previews.finish(capture, imported)
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
@@ -215,7 +215,7 @@ internal fun BoxScope.DrawingPhotos(
     val activeCamera = cameraTarget
     if (activeCamera != null) {
         PhotoCamera(shots.size + pending, 100, { _, uri ->
-            if (accept(activeCamera)) add(activeCamera, listOf(uri))
+            if (accept(activeCamera)) add(activeCamera, listOf(uri), java.io.File(uri))
             else {
                 cameraTarget = null
                 java.io.File(uri).delete()
@@ -230,7 +230,7 @@ internal fun BoxScope.DrawingPhotos(
             dismiss = { choosing = false },
             capture = {
                 choosing = false
-                shots.clear()
+
                 permissionTarget = captureTarget()
                 if (permissionTarget == null) error = true
                 else try {
@@ -263,9 +263,9 @@ internal fun BoxScope.DrawingPhotos(
     val photo = editing
     if (photo != null) {
         PhotoViewer(photo.path, { editing = null },
-            replace = { uri -> update {
-                try { store.replace(photo.id, uri) } finally { java.io.File(uri).delete() }
-            } },
+            replace = { uri ->
+                update { store.replace(photo.id, uri) }.invokeOnCompletion { java.io.File(uri).delete() }
+            },
             remove = { update { store.remove(photo.id) } }, temporary = true)
         return
     }

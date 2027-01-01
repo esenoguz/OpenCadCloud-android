@@ -37,6 +37,12 @@ foreach ($probe in $probes) {
 $probes += 'CadFixtures'
 $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $apk).Path)
 try {
+    $notice = $zip.GetEntry('assets/licenses/Android-runtime.txt').Open()
+    try {
+        $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($notice))
+        $expected = Get-FileHash "$PSScriptRoot/../android-dwg/app/src/lab/assets/licenses/Android-runtime.txt"
+        if ($actual -ne $expected.Hash) { throw 'Lab dependency notices mismatch' }
+    } finally { $notice.Dispose() }
     if ($LabRelease) {
         if ($manifest -match 'android:debuggable\([^)]+\)=\(type 0x12\)0xffffffff') { throw 'Debuggable lab release' }
         if (!$zip.GetEntry('assets/dexopt/baseline.prof')) { throw 'Missing lab baseline profile' }

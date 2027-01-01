@@ -162,7 +162,7 @@ internal fun resolvePin(
     check(client != null && client.accountId == record.owner && version.isNotBlank()) {
         ui("İlgili çizime erişilemiyor.")
     }
-    val file = File.createTempFile("pin-", ".dwg", context.cacheDir)
+    val file = DrawingDownloadScratch.create(context.cacheDir)
     try {
         client.download(record.project, CloudDrawing("", version, name, 0L), file) {}
         return PinTarget(

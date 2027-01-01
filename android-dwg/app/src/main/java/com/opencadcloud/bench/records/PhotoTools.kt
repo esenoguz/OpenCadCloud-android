@@ -32,7 +32,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal fun photoFile(context: Context, temporary: Boolean = false): File {
-    val folder = if (temporary) context.cacheDir else File(context.filesDir, "attachments")
+    if (temporary) return DrawingPhotoScratch.create(context.cacheDir)
+    val folder = File(context.filesDir, "attachments")
     return File.createTempFile("Foto-", ".jpg", folder.apply { mkdirs() })
 }
 
@@ -129,7 +130,8 @@ internal fun PhotoViewer(
                             {
                                 busy = true
                                 scope.launch {
-                                    val result = runCatching {
+                                    var unpublished: File? = null
+                                    try {
                                         withContext(Dispatchers.IO) {
                                             val out =
                                                 if (lines.isEmpty()) src
@@ -152,30 +154,30 @@ internal fun PhotoViewer(
                                                 }
                                             }
                                             val file = photoFile(context, temporary)
-                                            try {
-                                                file.outputStream().use {
-                                                    check(
-                                                        out.compress(
-                                                            Bitmap.CompressFormat.JPEG,
-                                                            94,
-                                                            it,
-                                                        )
+                                            unpublished = file
+                                            file.outputStream().use {
+                                                check(
+                                                    out.compress(
+                                                        Bitmap.CompressFormat.JPEG,
+                                                        94,
+                                                        it,
                                                     )
-                                                }
-                                                if (temporary) file.absolutePath else photoUri(context, file)
-                                            } catch (e: Exception) {
-                                                file.delete()
-                                                throw e
+                                                )
                                             }
-                                        }
-                                    }
-                                    busy = false
-                                    result
-                                        .onSuccess {
-                                            replace(it)
+                                            if (temporary) file.absolutePath else photoUri(context, file)
+                                        }.let { uri ->
+                                            unpublished = null
+                                            replace(uri)
                                             close()
                                         }
-                                        .onFailure { failed = true }
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        failed = true
+                                    } finally {
+                                        unpublished?.delete()
+                                        busy = false
+                                    }
                                 }
                             },
                             colors =

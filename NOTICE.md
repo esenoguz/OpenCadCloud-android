@@ -1,4 +1,4 @@
-# OpenCadCloud Android 1.1.5
+# OpenCadCloud Android 1.1.7
 
 SPDX-License-Identifier: MPL-2.0
 

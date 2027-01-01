@@ -275,7 +275,7 @@ class GatewayState(
                         val sync = DrawingSync(context)
                         if (!selected) sync.stopOffline(p.id, drawing.id, c.accountId)
                         else {
-                            val target = File.createTempFile("offline-", ".dwg", cache)
+                            val target = DrawingDownloadScratch.create(cache)
                             try {
                                 c.download(p.id, drawing, target) {}
                                 sync.bind(c, p.id, drawing, target, folder)
@@ -678,8 +678,7 @@ class GatewayState(
         downloadSignal = signal
         val folder = path.lastOrNull()?.id ?: "root"
         val uri = withContext(Dispatchers.IO) {
-            val dir = File(cache, "cloud-input").apply { mkdirs() }
-            val target = File.createTempFile("drawing-", ".dwg", dir)
+            val target = DrawingDownloadScratch.create(cache)
             try {
                 c.download(p.id, d, target, onBytes = bytes::set, transfer = signal) { value ->
                     scope.launch { if (downloadBytes === bytes) progress = value }
@@ -976,7 +975,8 @@ fun GatewayFiles(
                 else Spacer(Modifier.height(16.dp))
                 val parent = state.path.lastOrNull()?.id ?: "root"
                 val children = state.folders.filter {
-                    it.parent == parent || (parent == "root" && it.parent.isEmpty())
+                    it.id != "root" && it.id != parent &&
+                        (it.parent == parent || (parent == "root" && it.parent.isEmpty()))
                 }
                 children.forEach { f ->
                     Entry(

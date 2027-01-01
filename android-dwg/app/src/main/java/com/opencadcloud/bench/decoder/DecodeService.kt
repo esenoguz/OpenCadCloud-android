@@ -313,7 +313,7 @@ open class DecodeService : Service() {
                 }
                 // A rejected packet may contain an untranslated native diagnostic.
                 if (json.optString("error").isNotEmpty()) {
-                    if (BuildConfig.DEBUG) android.util.Log.w("OccScene", json.optString("error").take(160))
+                    if (BuildConfig.DEBUG) android.util.Log.w("OccScene", "Scene packet rejected")
                     json.put("error", "Sahne hatası")
                 }
                 json.put("nativeCallWallMs", SystemClock.elapsedRealtime() - nativeStarted)

@@ -275,7 +275,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Pending choices are not restored with tabs. Accepted requests have already cleared choice.
+        lifecycle.cancelPendingDrawing {
+            val pending = choice
+            choice = null
+            pending?.cancelled()
+        }
         AppLanguage.initialize(applicationContext)
+        AnonymousDwg.initialize(applicationContext)
         if (!supportsVulkan) {
             android.app.AlertDialog.Builder(this)
                 .setTitle("OpenCadCloud · Vulkan 1.1+")
@@ -285,7 +292,11 @@ class MainActivity : ComponentActivity() {
                 .show()
             return
         }
-        lifecycleScope.launch(Dispatchers.IO) { expireSharedAttachments(cacheDir) }
+        lifecycleScope.launch(Dispatchers.IO) {
+            expireSharedAttachments(cacheDir)
+            DrawingPhotoScratch.expire(cacheDir)
+            DrawingDownloadScratch.expire(cacheDir)
+        }
         DrawingSync.schedule(applicationContext)
         PhotoReconnect.start(applicationContext)
         lifecycleScope.launch {
@@ -747,12 +758,8 @@ class MainActivity : ComponentActivity() {
     private fun createDrawingView(light: Boolean): DrawingView =
         DrawingView(
                 this,
-                { error ->
-                    if (BuildConfig.PRODUCTION) {
-                        android.util.Log.e("OpenCadCloudRenderer", "Vulkan failure")
-                    } else {
-                        android.util.Log.e("OpenCadCloudRenderer", "Vulkan failure", error)
-                    }
+                { _ ->
+                    android.util.Log.e("OpenCadCloudRenderer", "Vulkan failure")
                     rendererFailed = true
                     busy = false
                     finishOpen()
